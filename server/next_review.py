@@ -173,6 +173,11 @@ def dispatch(packet,doc):
             "Keep frozen definitions and bounds. No permission to submit. "
             +("Propose one falsifiable next check using the observed rejection and saved evidence. Identify missing data."
               if role=="propose" else "Independently challenge the proposed check. Identify confounding and unsupported changes."))
+        if "untried" in packet:
+            prompt+=(" Compare each reopened response with its common parent. Distinguish active CAS settings "
+                     "from field observations. Identify a discriminating new mechanism or an eligible unused "
+                     "asset by exact hash. Retain vetoes. State what independent evidence would be needed "
+                     "to revisit them. Never treat a new hypothesis as an authorized input.")
         payload=dict(role=role,diagnosis=packet,metrics=doc.get("metrics",{}),prior=results)
         try:
             answer=research_agent.consult(payload,until,prompt=prompt,schema=schema,watch_end_tick=tick)
@@ -191,6 +196,17 @@ def attach(folder,doc,report,out,execute):
             or not trial_policy.requested(doc) or out.get("next_review")):
         return
     packet=brief(doc,report,out)
+    if out.get("prepared_review"):
+        from . import numerical_verification as nv, prepared_review
+        prior=out["prepared_review"]
+        packet["vetoes"]=prior["vetoes"]
+        packet["trials"]=[prepared_review.response(t) for t in out["history"]]
+        used={t["asset"] for t in out["history"]}
+        packet["untried"]={i["sha256"]:dict(source=i["source"],
+            experiment=nv.experiment(doc["numerical_verification"],i["sha256"]),
+            eligible_for_review=prior["review"]["decision"]!="HOLD" and i["sha256"] not in packet["vetoes"]
+                and nv.permitted(doc["numerical_verification"],i["sha256"],i,out["verification"]))
+            for i in doc["improvement"]["corrections"] if i["sha256"] not in used}
     if out.get("verification") or report.get("verification"):
         packet["verification"]=out.get("verification") or report["verification"]
     cfg=doc.get("improvement",{})

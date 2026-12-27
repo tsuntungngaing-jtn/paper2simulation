@@ -63,7 +63,16 @@ def flux_signals(plan):
 
 
 def read_from(plan,row,observed):
+    settings={}
+    if row["solver"]=="fluent" and row.get("input_sha256"):
+        from .fluent_settings import bind
+        settings=bind(plan,row,observed)
     def read(key,unit):
+        if row["solver"]=="fluent" and key.startswith("setting_"):
+            if settings.get(key) is None:
+                raise ValueError(key+": "+observed.get(key,{}).get("missing","no bound CAS setting"))
+            require(observed[key]["unit"]==unit,"wrong CAS setting unit")
+            return settings[key]
         spec=plan["signals"][key]
         require(text_fields(spec,"source","selection","window","unit","expression") and spec["unit"]==unit,
                 "missing selection, time window or unit mismatch: "+key)
@@ -124,6 +133,8 @@ def condition(out,spec,read,build,name):
         if "mass" in spec:
             out["measured_mass_in_kg_s"]=read(spec["mass"],"kg/s")*(-1 if spec["normal"]=="outward" else 1)
     else:
+        if role=="input":
+            require(not str(spec.get("observed","")).startswith("setting_"),"setting reused as measured response")
         actual=read(spec["observed"],out["unit"])
     out["actual"]=actual
     if role=="response":
