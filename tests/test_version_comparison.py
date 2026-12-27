@@ -1,10 +1,12 @@
 """Ordinary R7 CLI with an expired historical point and synthetic Windows Jobs."""
+import hashlib
 import json
 import os
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -12,6 +14,51 @@ import zipfile
 import test_case_revision as fx
 from server import case_flow, local_cases as local, science_workflow as wf
 from server import version_comparison as vc
+
+
+def patched_checkout(root, archive):
+    with zipfile.ZipFile(archive) as z:
+        old={n.removeprefix("paper2simu/"):z.read(n) for n in z.namelist()
+             if n=="paper2simu/paper2simu/SKILL.md" or
+             (n.startswith(("paper2simu/server/","paper2simu/scripts/")) and n.endswith(".py"))}
+    new=dict(old)
+    new["server/version_comparison.py"]+=b"\n# synthetic fix\n"
+    for name,data in new.items():
+        (root/name).parent.mkdir(parents=True,exist_ok=True)
+        (root/name).write_bytes(data)
+    (root/"RELEASE_MANIFEST.json").write_text(json.dumps(dict(files=[
+        dict(path=n,sha256=hashlib.sha256(data).hexdigest()) for n,data in new.items()])))
+    # The fixture has no self-referencing release digest.
+    with patch.object(vc,"_REPAIR_TO","0"*64):
+        source,target=vc._runtime(old),vc._runtime(new)
+    return patch.multiple(vc,__file__=str(root/"server/version_comparison.py"),
+                          _REPAIR_FROM=source,_REPAIR_TO=target)
+
+
+class Repair(unittest.TestCase):
+    def test_exact_patch_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            archive=root/"old.zip"
+            with zipfile.ZipFile(archive,"w") as z:
+                z.writestr("paper2simu/server/version_comparison.py",b"# baseline")
+                z.writestr("paper2simu/paper2simu/SKILL.md",b"skill")
+                z.writestr("paper2simu/RELEASE_MANIFEST.json",b"{}")
+            pin=local.fr._hash(archive)
+            with patched_checkout(root,archive):
+                with self.assertRaisesRegex(ValueError,"differs"):
+                    vc._version(archive,pin)
+                with self.assertRaisesRegex(ValueError,"archive digest"):
+                    vc._version(archive,"0"*64,repair={})
+                receipt={}
+                self.assertEqual(vc._version(archive,pin,repair=receipt),receipt["original_code"])
+                self.assertNotEqual(receipt["active_code"],receipt["original_code"])
+                (root/"RELEASE_MANIFEST.json").write_text('{"files":[]}')
+                with self.assertRaisesRegex(ValueError,"manifest"):
+                    vc._version(archive,pin,repair={})
+                (root/"paper2simu/SKILL.md").write_text("other")
+                with self.assertRaisesRegex(ValueError,"differs"):
+                    vc._version(archive,pin,repair={})
 
 
 @unittest.skipUnless(os.name == "nt", "Windows synthetic Job")
@@ -258,6 +305,15 @@ session.transcript.register_callback.side_effect=register""",
                 self.assertEqual(result["native"]["state"],{"veto":"DIAGNOSE","budget":"INSUFFICIENT_TIME","omitted":"DIAGNOSE",
                     "no-axis":"DIAGNOSE_ONLY"}[verify])
                 calls=launch.call_count
+                if verify=="veto":
+                    with tempfile.TemporaryDirectory() as d, patched_checkout(Path(d),self.archive):
+                        asyncio.run(api.call_tool("workflow_run",args))
+                        resumed=service.future.result(timeout=30)
+                        self.assertIn("case",resumed,str(resumed)[:500])
+                        self.assertEqual(resumed["case"]["comparison_repair"]["original_archive"],
+                                         local.fr._hash(self.archive))
+                        self.assertFalse(resumed["scientific_pass"])
+                        self.assertEqual(resumed["native"]["state"],"DIAGNOSE")
                 asyncio.run(api.call_tool("workflow_status",args))
                 self.assertEqual(launch.call_count,calls)
                 self.assertEqual(rows,m.campaign.ledger_rows(self.task))

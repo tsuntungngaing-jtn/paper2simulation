@@ -177,6 +177,8 @@ class Enrollment:
             self.check(base,base)
             for child in history:
                 self.check(child,base)
+            if getattr(self,"comparison_repair",None):
+                row["comparison_repair"]=self.comparison_repair
         if base is not None:
             require(self.boot is not None,"BOOT_EVIDENCE_UNAVAILABLE")
             if self.recovery:
@@ -511,7 +513,11 @@ class Service:
     def dispatch(self,owner):
         if "comparison_fyp_sha256" in owner.cfg:
             from .fyp import dispatch
-            return dispatch(run,"compare",owner.task,True,None,owner=owner)
+            token=managed_job.binding.set(owner)
+            try:
+                return dispatch(run,"compare",owner.task,True,None,owner=owner)
+            finally:
+                managed_job.binding.reset(token)
         if "fyp_sha256" in owner.cfg:
             from .fyp import dispatch
             return dispatch(run,"new",owner.task,True,None,owner=owner)

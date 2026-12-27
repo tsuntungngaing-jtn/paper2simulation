@@ -138,6 +138,8 @@ def dispatch(run, mode, path, execute, observations, *, owner=None):
         def save(event):
             if owner is not None:
                 event["owner"]=owner.key
+                if getattr(owner,"comparison_repair",None):
+                    event["comparison_repair"]=owner.comparison_repair
                 if event["action"]=="EXPIRED_UNMET":
                     retain_expired_evidence(event,done.get(path.name),[base,*rows])
             done[path.name]=event

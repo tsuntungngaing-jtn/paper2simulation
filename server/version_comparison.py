@@ -78,7 +78,23 @@ def _inside(root, name):
     return path
 
 
-def _version(archive, expected):
+# Only this reviewed runtime transition can continue an enrolled experiment.
+# Hash all runtime sources, allowing Git's Windows checkout line endings. The
+# original ZIP, registry and actual runtime identities remain byte-exact.
+_REPAIR_FROM = "35c1cb56139bc534b537f59e8a5a21807efa4449d6f431454d069cd4c44c8959"
+_REPAIR_TO = "f47f190c15209e729470b1c7e3f77ad37a9e1e269290d4d85260f1b78e8b9ece"
+
+
+def _runtime(files):
+    def normalized(name,data):
+        if name=="server/version_comparison.py":
+            # Exclude just the digest literal from its own input.
+            data=data.replace(b'_REPAIR_TO = "'+_REPAIR_TO.encode()+b'"',b'_REPAIR_TO = "'+b'0'*64+b'"',1)
+        return hashlib.sha256(data.replace(b"\r\n",b"\n")).hexdigest()
+    return science.digest({name:normalized(name,data) for name,data in files.items()})
+
+
+def _version(archive, expected, *, repair=None):
     if not archive.is_file() or local.fr._hash(archive) != expected:
         raise ValueError("version archive digest mismatch")
     root = Path(__file__).resolve().parents[1]
@@ -89,13 +105,23 @@ def _version(archive, expected):
                   for p in (root/d).rglob("*.py")}
         if len(set(z.namelist())) != len(z.namelist()) or not names or names != actual:
             raise ValueError("different project code inventory")
-        code = {}
-        for name in names | {"paper2simu/SKILL.md", "RELEASE_MANIFEST.json"}:
-            if (root/name).read_bytes() != z.read("paper2simu/" + name):
-                raise ValueError("version package differs from active code: " + name)
-            if name != "RELEASE_MANIFEST.json":
-                code[name] = hashlib.sha256(z.read("paper2simu/" + name)).hexdigest()
-        return science.digest(code)
+        names.add("paper2simu/SKILL.md")
+        original={name:z.read("paper2simu/"+name) for name in names}
+        active={name:(root/name).read_bytes() for name in names}
+        manifest=(root/"RELEASE_MANIFEST.json").read_bytes()
+        changed=sorted(name for name in names if active[name]!=original[name])
+        archived=science.digest({n:hashlib.sha256(b).hexdigest() for n,b in original.items()})
+        if changed or manifest!=z.read("paper2simu/RELEASE_MANIFEST.json"):
+            if (repair is None or _runtime(original)!=_REPAIR_FROM or _runtime(active)!=_REPAIR_TO):
+                raise ValueError("version package differs from active code: "+
+                                 (changed[0] if changed else "RELEASE_MANIFEST.json"))
+            hashes={n:hashlib.sha256(b).hexdigest() for n,b in active.items()}
+            published={r["path"]:r["sha256"] for r in json.loads(manifest)["files"]}
+            if any(published.get(n)!=h for n,h in hashes.items()):
+                raise ValueError("repair runtime differs from release manifest")
+            repair.update(original_archive=expected,original_code=archived,active_code=science.digest(hashes),
+                          active_manifest=hashlib.sha256(manifest).hexdigest())
+        return archived
 
 
 def _records(home, plan):
@@ -179,11 +205,18 @@ def revision_owner(root, plan, execute):
                 raise ValueError("different original Job")
             if science.digest(science.read(home/"authorizations"/(experiment+".json"))) != rec["snapshot"]["selection_sha256"]:
                 raise ValueError("original version selection changed")
-            _version(Path(rec["archive"]), rec["version_sha256"])
+            from .managed_job import binding
+            owner=binding.get()
+            prior=getattr(owner,"comparison_repair",None)
+            current={} if prior else None
+            code=_version(Path(rec["archive"]),rec["version_sha256"],repair=current)
             with closing(sqlite3.connect(_ledger(root).as_uri()+"?mode=ro", uri=True)) as db:
                 own = local.snapshot(db, plan)
             if not own or own["input_sha256"] != rec["built_sha256"]:
                 raise ValueError("different comparison baseline")
+            if prior and (current!=prior or code!=rec["code_sha256"] or owner.root!=root
+                          or owner.key!=own.get("workflow_owner") or owner.parent!=own["terminal_sha256"]):
+                raise ValueError("changed comparison repair or owner")
         saved_proofs = rec.get("legacy_nonoverlap",[]) if child else []
         successor = rec.get("legacy_consumer") if child else None
         checked = [] if saved_proofs or successor else None
@@ -249,7 +282,11 @@ def compare(path, doc, plan, execute):
             or any(not x.get("selected") for x in science.reconstruct(root, doc)[0].values())):
         raise ValueError("independent version authority, pairing or paper build incomplete")
     archive = (root/rnd["package"]).resolve(strict=True)
-    code_hash = _version(archive, grant["version_sha256"])
+    from .managed_job import binding as workflow_owner
+    owner=workflow_owner.get()
+    repair={} if (not execute and owner is not None and owner.task==path
+                  and owner.cfg.get("comparison_fyp_sha256")) else None
+    code_hash = _version(archive, grant["version_sha256"],repair=repair)
     lock = home.parent / ".paper2simu-local" / "pair-locks" / (_pair(plan) + ".sqlite")
     with (_mutex(home, plan) if execute or lock.exists() else nullcontext()):
         parent, used = _original(home.parent, plan)
@@ -263,6 +300,8 @@ def compare(path, doc, plan, execute):
                        inputs_sha256=science.digest([doc["inputs"],doc["physics"],doc.get("model")]))
         records = _records(home,plan)
         existing = next((r for r in records if r["experiment_id"] == exp),None)
+        if repair and not existing:
+            raise ValueError("repair requires an existing registered comparison")
         for field in ("legacy_nonoverlap","legacy_consumer"):
             if existing and field in existing:
                 binding[field]=existing[field]
@@ -281,6 +320,10 @@ def compare(path, doc, plan, execute):
             (prior,) = local.run(root/doc["plan"],status=True)
             if not prior.get("first_submit_ns") or prior.get("input_sha256") != binding["built_sha256"]:
                 raise ValueError("registration needs reconciliation; no automatic resubmit")
+            if repair:
+                if prior.get("workflow_owner")!=owner.key or prior["state"]!="CLOSED":
+                    raise ValueError("repair requires the original managed closed baseline")
+                owner.comparison_repair=repair
             return dict(result,state="REPLAY",native_state=prior["state"],
                         first_submit_ns=prior["first_submit_ns"],deadline_ns=prior["deadline_ns"])
         if _ledger(root).exists() or any((root/".paper2simu-science").glob("*/submitted.json")):
@@ -300,7 +343,6 @@ def compare(path, doc, plan, execute):
         if not execute:
             return dict(result,state="COMPARISON_READY")
         # The existing workflow validates the build before the durable reservation.
-        from .managed_job import binding as workflow_owner
         # Enrolled inputs include a locked build.json. Revalidate without replacing it.
         prepared, folder = science.run(path,False,workflow_owner.get() is None)
         if prepared["binding"]["asset_sha256"] != binding["built_sha256"]:
