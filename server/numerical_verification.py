@@ -375,12 +375,30 @@ def assess(doc,row,events,scores,history=()):
         result["context"]={k:plan.get(k) for k in ("regime","review","dataset","solution","version")}
         if row["solver"]=="fluent":
             plan=flux_signals(plan)
+            if "scheme_trial" in row:
+                from .fluent_scheme import reopened
+                try:
+                    plan,result["scheme_receipt"]=reopened(plan,row)
+                except (ImportError,OSError,RuntimeError) as exc:
+                    raise ValueError("unavailable scheme evidence") from exc
         read=read_from(plan,row,result["observations"])
         build=plan.get("builds",{}).get(asset,{})
         result["build"]=build
         inventory=result["inventory"]=requirements(doc)
         equations=result["equations"]=inventory["equations"]
         checks=result["checks"]
+        for field,spec in doc.get("improvement",{}).get("response_schemes",{}).items():
+            qoi=spec["qoi"]
+            # Only a matched response is an observation, never a grid certificate.
+            change=row.get("scheme_trial",{}).get("change",{})
+            item=checks["scheme/"+field]=dict(axis="scheme",qoi=qoi,status=UNKNOWN,
+                next_check="Compare to the common parent at unchanged mesh and physical inputs")
+            if change.get("field")==field and history and history[0]["asset"]==row["revision_of"]:
+                a=history[0]["scores"][qoi]
+                b=scores[qoi]
+                if all(v.get("status") in ("PASS","FAIL") for v in (a,b)):
+                    item.update(status="OBSERVED",parent=row["revision_of"],unit=doc["metrics"][qoi]["unit"],
+                                delta=si.number(b["actual"])-si.number(a["actual"]))
 
         def check(name,spec,fn,*args):
             item=checks[name]=dict(status=UNKNOWN,basis=spec)
@@ -529,6 +547,8 @@ def record(doc,report,row,trial,out):
         evidence.update(status=UNKNOWN,next_action="restore frozen numerical plan")
         evidence["gaps"].append(evidence["next_action"])
     proposal=experiment(plan,trial["asset"])
+    if row.get("scheme_trial"):
+        proposal=row["scheme_trial"]["experiment"]
     if proposal:
         evidence["experiment"]=proposal
     prior=(out.get("best") or {}).get("verification",{}).get("checks",{})
@@ -573,6 +593,9 @@ def permitted(plan,stamp,item,verification):
         return False
     if item["domain"]=="numerics" and proposal.get("axis")=="geometry" and not text_fields(proposal,"fixed_contour"):
         return False
+    if item["domain"]=="numerics" and proposal.get("axis")=="scheme":
+        check=verification["checks"].get(proposal.get("addresses"),{})
+        return check.get("axis")=="scheme" and check.get("qoi")==proposal.get("qoi") and check.get("status")==UNKNOWN
     if verification["status"]==SUPPORTED:
         return proposal.get("axis") in AXES
     if proposal.get("addresses") not in verification["checks"]:

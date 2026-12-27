@@ -135,7 +135,11 @@ def verify_release(root, base, task, child, stamp, guard, history):
             "changed recovery scope or stale attempt sequence")
     (plan,) = local.selected(root/doc["plan"])
     generated = None
-    if auto:
+    if len(auto)==2:
+        from .fluent_scheme import check
+        contract,record=auto
+        generated=check(root,doc,plan,base,history,contract,record)
+    elif auto:
         from .adaptive_repair import materialize
         folder, report, point, contract, note = auto
         generated = materialize(root,folder,doc,report,plan,base,point,contract,note,False)
@@ -155,6 +159,8 @@ def verify_release(root, base, task, child, stamp, guard, history):
             and request.get("authorized") is True, "changed corrective task")
     require(request["stop_receipt"] == doc["revision"]["stop_receipt"]
             and request["parent_sha256"] == base["input_sha256"], "changed recovery request")
+    if len(auto)==2:
+        return record
 
 
 def run(path, report, folder, doc, out, finish, execute):
@@ -202,6 +208,16 @@ def run(path, report, folder, doc, out, finish, execute):
         from . import implementation_controls as impl
         point.update(impl.initial(doc))
     contract = wf.digest([report["binding"],first,end,binding,cfg,req])
+    schemes=seeded and cfg.get("response_schemes") and base["solver"]=="fluent"
+    if schemes:
+        for previous in rows:
+            if "scheme_trial" in previous:
+                record=previous["scheme_trial"]
+                item=record["change"]["item"]
+                require(previous["input_sha256"]==item["sha256"] and item["sha256"] not in pool,
+                        "different recorded scheme")
+                pool.update(candidates(root,doc,plan,base,item))
+                seeds.add(item["sha256"])
     lock = folder/"correction-contract.json"
     if lock.exists() and wf.read(lock)["contract"] != contract:
         return finish("REVISION_MISMATCH")
@@ -248,7 +264,12 @@ def run(path, report, folder, doc, out, finish, execute):
                                        evidence=pool[stamp][1]["source"])
             from .prepared_review import receipt
             try:
-                review=receipt(folder,contract,seen[:-1],stamp)
+                if "scheme_trial" in row:
+                    review=row["scheme_trial"]["review"]
+                    require(review["proposal"]["asset"]==stamp and review["review"]["decision"]=="ACCEPT",
+                            "unbound recorded scheme review")
+                else:
+                    review=receipt(folder,contract,seen[:-1],stamp)
             except (KeyError,ValueError,TypeError,OSError) as exc:
                 return finish("REVISION_MISMATCH",reason=str(exc))
             if review:
@@ -332,7 +353,19 @@ def run(path, report, folder, doc, out, finish, execute):
         guard = (path,wf.digest(doc),binding,list(seen))
         available={h:entry for h,entry in pool.items() if h not in seen and h not in vetoes
                    and permitted(verification_plan,h,entry[1],trial.get("verification"))}
-        extending = seeded and not available and not needs_verification
+        def supplement():
+            from .fluent_scheme import propose
+            require(report["binding"].get("trial_policy_sha256")==wf.digest(cfg)
+                    and report["binding"].get("verification_sha256")==wf.digest(verification_plan),
+                    "changed scheme verification scope")
+            frozen=report["binding"].get("repair_source")
+            source=(root/doc["paper_file"],frozen["paper_sha256"]) if frozen else None
+            return propose(root,doc,plan,base,rows,contract,folder,out,vetoes,budget,execute,source)
+
+        extra=supplement() if schemes and not available and not replay else None
+        if isinstance(extra,str):
+            return finish(extra)
+        extending = seeded and not available and not needs_verification and not extra
         if extending:
             if report["binding"].get("trial_policy_sha256") != wf.digest(cfg):
                 return finish("REVISION_MISMATCH", reason="Changed seed policy")
@@ -640,14 +673,14 @@ def run(path, report, folder, doc, out, finish, execute):
             guard += (folder,report,point,contract,note)
         eligible=pool if auto or extending else available
         options = [(item["domain"] not in issues, i, h) for h,(i,item,_) in eligible.items() if h not in seen]
-        if not options:
+        if not options and not extra:
             if needs_verification:
                 return finish("DIAGNOSE",reason=trial["verification"]["next_action"])
             return finish("EXHAUSTED")
         if extending:
             out["trial_basis"]=generated_plans[target]
             out["estimated_with_reserve_s"]=budget/1e9
-        elif not auto and enabled(doc):
+        elif not auto and enabled(doc) and not extra:
             from .next_review import prepared_choices
             choices=prepared_choices(cfg,eligible,seen,out["history"],issues,left,budget,int(reserve*10**9))
             if not choices:
@@ -667,14 +700,26 @@ def run(path, report, folder, doc, out, finish, execute):
                         return finish("EXPIRED")
                     return finish("HOLD_AGENT_REVIEW",reason=str(exc))
                 out["prepared_review"]=review
-                if review["review"]["decision"]!="ACCEPT":
+                if schemes and review["review"]["decision"]=="VETO":
+                    extra=supplement()
+                    if isinstance(extra,str):
+                        return finish(extra)
+                if not extra and review["review"]["decision"]!="ACCEPT":
                     return finish("HOLD_AGENT_REVIEW",reason=review["review"]["reason"])
                 target=review["proposal"]["asset"]
                 budget=review["cost_ns"]
             out["estimated_with_reserve_s"]=budget/1e9
             out["trial_basis"]=cfg.get("trial_costs",{}).get(target)
-        else:
+        elif not extra:
             _,_,target = min(options)
+        if extra:
+            item=extra["change"]["item"]
+            target=item["sha256"]
+            pool.update(candidates(root,doc,plan,base,item))
+            seeds.add(target)
+            budget=extra["review"]["cost_ns"]
+            out.update(trial_basis=extra["experiment"],estimated_with_reserve_s=budget/1e9)
+            guard+=(contract,extra)
         if not auto and not extending:
             point = {}
         _,item,child = pool[target]
@@ -695,8 +740,11 @@ def run(path, report, folder, doc, out, finish, execute):
         finish("REQUESTED")
         if managed_job.remaining(end)<=budget:
             return finish("INSUFFICIENT_TIME")
-        receipt = case_revision.run(sibling,True,task,
-            correction=guard,contract=contract)
+        from contextlib import nullcontext
+        from .windows_job import lock_input
+        with lock_input(root/item["case"]) if extra else nullcontext():
+            receipt = case_revision.run(sibling,True,task,
+                correction=guard,contract=contract)
         out["new_submissions"] += receipt["new_submissions"]
         if receipt["state"] not in ("CLOSED","FAILED","REPLAY"):
             return finish(receipt["state"])

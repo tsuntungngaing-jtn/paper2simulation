@@ -25,7 +25,8 @@ def packet_for(task):
         for row in rows[1:]:
             if row["correction_contract"]!=contract:
                 raise ValueError("different correction scope")
-            prior=prepared_review.receipt(folder,contract,seen,row["input_sha256"])
+            prior=(row.get("scheme_trial") or {}).get("review") or prepared_review.receipt(
+                folder,contract,seen,row["input_sha256"])
             if prior:
                 vetoes.update(prior["vetoes"])
             seen.append(row["input_sha256"])
