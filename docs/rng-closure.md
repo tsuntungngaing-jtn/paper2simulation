@@ -141,7 +141,21 @@ Use `massInOutward` and `massOut` for a fixed fluid volume. For energy use
 relative to the inlet and axial diffusion. Compare the solid heat input
 separately. An unobstructed duct can compare axial momentum fluxes
 including modified pressure and normal viscous stress against `dragWall`.
-Drag alone omits the pressure reaction on a post. These are field
+For a circular post use `signals(params)` with the actual render parameters.
+For the entire fluid volume bind the axial momentum balance to
+`rngInlet: momentumInX`, `rngOutlet: momentumOutX`, `rngFlat: dragFlat`
+and `rngPost: postReactionX`. Keep `postPressureX` and `postViscousX` as
+separate measurements in N. Both readers sum them once. The wetted pin
+excludes the root and cap. The remaining walls use the imposed tangential
+load. Never add the overlapping whole-wall `dragWall` to this balance.
+
+The pin integral uses the x component of (pI − μeff(∇u + ∇uᵀ))n
+with the momentum equation's modified pressure and outward fluid normal.
+At the [interior boundary](https://doc.comsol.com/6.3/doc/com.comsol.help.comsol/comsol_ref_definitions.21.042.html)
+the mesh normal points from down to up. Use the difference of the
+[one-sided traces](https://doc.comsol.com/6.3/doc/com.comsol.help.comsol/comsol_ref_definitions.21.036.html)
+because only the fluid carries pressure and velocity. Confirm the active
+side and partition on reopening. These are field
 integrals, not discrete solver fluxes. Bind `speedSetting` separately from
 `speedIn`. Select the paper's rectangular diameter or actual three-sided
 wetted perimeter explicitly for Reynolds readback.

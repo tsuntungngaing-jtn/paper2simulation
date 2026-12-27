@@ -380,7 +380,7 @@ def assess(doc,row,events,scores,history=()):
             recipe=Path(row["folder"])/"NativeRecipe.java"
             try:
                 require(sha(recipe)==asset,"changed native wall recipe")
-                rng_native.check_scope(doc,recipe)
+                rng_native.check_scope(doc,recipe,read=read)
             except OSError as exc:
                 raise ValueError("missing native wall recipe") from exc
             result["wall_gaps"]=rng_native.applicability(rb["quantities"])

@@ -8,7 +8,7 @@ final class NativeRecipe {
     static final String STUDY="std1";
     static final String[] equations={"spf","rngk","rnge","heatf","heats"};
     static final String[] groups={"rngFluid","rngSolid","rngInlet","rngOutlet","section",
-        "rngWall","joint","top","heater","baseBottom"};
+        "rngWall","joint","top","heater","baseBottom"/*POST_GROUPS*/};
     static final String[][] parameters={
         /*PARAMETERS*/
     };
@@ -69,6 +69,9 @@ final class NativeRecipe {
         block(m,"tail",l,0,0,t,w,h);
         if (r>0) {
             g.create("pin","Cylinder");
+            // BEGIN POST
+            g.feature("pin").set("selresult","on");
+            // END POST
             g.feature("pin").set("pos",new double[]{val(m,"postX"),w/2,0});
             g.feature("pin").set("r",r);
             g.feature("pin").set("h",h);
@@ -106,6 +109,9 @@ final class NativeRecipe {
         faces.removeAll(in); faces.removeAll(out); faces.removeAll(top);
         require(faces.containsAll(joint),"unexpected fluid-solid boundary");
         select(m,"rngWall",2,faces);
+        // BEGIN POST
+        postFaces(m,true);
+        // END POST
         Set<Integer> bottom=plane(m,"bottomBox",2,-d);
         select(m,"baseBottom",2,bottom);
         var heated=c.selection("geom1_bs2_dom").entities();
@@ -115,6 +121,32 @@ final class NativeRecipe {
         select(m,"heater",2,bottom);
     }
 
+    // BEGIN POST
+    static void postFaces(Model m,boolean build) {
+        var c=m.component("comp1");
+        var g=c.geom("geom1");
+        Set<Integer> pin=ids(c.selection("geom1_pin_dom").entities());
+        pin.retainAll(ids(c.selection("rngSolid").entities()));
+        require(pin.size()==1,"missing solid post");
+        Set<Integer> fluid=ids(c.selection("rngFluid").entities());
+        Set<Integer> post=new TreeSet<>();
+        // Keep each fluid-facing cylinder patch. Exclude the cap and the root.
+        for(int face:g.getAdj(3,2,pin.iterator().next()))
+            if(!Collections.disjoint(ids(g.getAdj(2,3,face)),fluid)) post.add(face);
+        Set<Integer> flat=ids(c.selection("rngWall").entities());
+        require(!post.isEmpty() && flat.containsAll(post) &&
+                ids(c.selection("joint").entities()).containsAll(post),"post outside wetted wall");
+        flat.removeAll(post);
+        require(!flat.isEmpty(),"missing non-post walls");
+        if(build) {
+            select(m,"rngPost",2,post);
+            select(m,"rngFlat",2,flat);
+        }
+        require(post.equals(ids(c.selection("rngPost").entities())) &&
+                flat.equals(ids(c.selection("rngFlat").entities())),"changed wall partition");
+    }
+
+    // END POST
     // Reuse the same wiring for construction and read-only verification.
     static void property(com.comsol.model.physics.PhysicsFeature node,String key,String value,boolean build) {
         require(node.hasProperty(key),node.getType()+" missing "+key);
@@ -254,6 +286,9 @@ final class NativeRecipe {
         for(String[] pair:parameters) require(pair[1].equals(m.param().get(pair[0])),"parameter "+pair[0]);
         var c=m.component("comp1");
         for(String tag:groups) require(c.selection(tag).entities().length>0,"empty "+tag);
+        // BEGIN POST
+        postFaces(m,false);
+        // END POST
         physics(m,false);
         var mesh=c.mesh("mesh1");
         require(mesh.getNumElem()>0 && mesh.feature("tet").isActive() &&

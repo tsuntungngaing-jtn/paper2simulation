@@ -104,22 +104,76 @@ def test_bad_wall_blocks_numerical_support(tmp_path,key,value):
     assert result["checks"]["wall/validity"]["status"]=="NEEDS_EVIDENCE"
 
 
-def test_reopened_channel_drives_bulk_balance_and_frozen_score(tmp_path):
+def test_post_force_on_either_fluid_side():
+    # Reverse both the COMSOL interface orientation and the active trace.
+    # The outward normal from the fluid is (3/5,4/5,0) in either convention.
+    signals=wall.signals(dict(parameters(),postR=.001))
+    for sign in (1,-1):
+        fields=dict(nx=.6*sign,ny=.8*sign,nz=0,p=10,rngStatic=7,rngMuEff=2,
+                    ux=1,uy=-1,vx=4,uz=0,wx=0,
+                    down=lambda x:x if sign==1 else 0,up=lambda x:x if sign==-1 else 0)
+        def traction(key):
+            return eval(signals[key]["expression"],{"__builtins__":{}},fields)
+        assert traction("postPressureX")==pytest.approx(6)
+        assert traction("postViscousX")==pytest.approx(-7.2)
+
+
+def test_post_scope_rejects_missing_or_overlapping_tractions(tmp_path):
+    asset=tmp_path/"NativeRecipe.java"
+    p=dict(parameters(),postR=.001)
+    code=wall.render(p)
+    asset.write_text(code,encoding="utf8")
+    plan=reviewed()
+    plan["signals"]=wall.signals(p)
+    plan["wall_model"]["wake_evidence"]="synthetic scope only"
+    doc=dict(numerical_verification=plan)
+    assert "postFaces(m,false)" in code and "flat.removeAll(post)" in code
+    assert "rngPost" not in wall.render(parameters())
+    for bad in (dict(rngWall="dragWall"),dict(wall.POST_MOMENTUM,rngWall="dragWall"),
+                dict(wall.POST_MOMENTUM,rngPost="postViscousX"),
+                dict(wall.POST_MOMENTUM,rngFlat="postReactionX"),
+                dict(rngInlet="momentumInX",rngOutlet="momentumOutX",rngFlat="dragFlat")):
+        plan["balances"]=dict(momentum=dict(outward=bad))
+        with pytest.raises(ValueError,match="outward"):
+            wall.check_scope(doc,asset)
+    plan["balances"]=dict(momentum=dict(outward=wall.POST_MOMENTUM))
+    wall.check_scope(doc,asset)
+    for key,field,bad in (("postPressureX","unit","Pa"),("postViscousX","selection","rngWall"),
+                          ("postReactionX","normal","inward"),("postReactionX","expression","postPressureX-postViscousX")):
+        plan["signals"]=wall.signals(p)
+        plan["signals"][key][field]=bad
+        with pytest.raises(ValueError,match="signal"):
+            wall.check_scope(doc,asset)
+    with pytest.raises(ValueError,match="changed native"):
+        wall.verify(code.replace("down(p)-up(p)","up(p)-down(p)"))
+
+
+@pytest.mark.parametrize("post",[False,True])
+def test_reopened_channel_drives_bulk_balance_and_frozen_score(tmp_path,post):
     from test_numerical_verification import fixture,review,criterion
     asset=tmp_path/"NativeRecipe.java"
-    asset.write_text(wall.render(parameters()),encoding="utf8")
+    p=parameters()
+    if post:
+        p["postR"]=.001
+    asset.write_text(wall.render(p),encoding="utf8")
     doc,row,events=fixture()
     row.update(folder=str(tmp_path),input_sha256=managed.sha(asset))
     plan=doc["numerical_verification"]
     plan.update(reviewed(),regime="steady incompressible heat transfer",equations=["mass","energy"],
                 balances={},conditions={},accuracy={})
-    quantities=dict.fromkeys(wall.signals(),1.)
+    plan["signals"]=wall.signals(p)
+    quantities=dict.fromkeys(plan["signals"],1.)
+    if post:
+        plan["wall_model"]["wake_evidence"]="synthetic"
+        plan["equations"].append("momentum")
+        quantities.update(momentumInX=-9,momentumOutX=3,dragFlat=2,dragWall=7,
+                          postPressureX=5,postViscousX=-1)
     quantities.update(backOut=0,backIn=0,flowIn=.5,areaIn=.25,densityIn=2,viscosityIn=.01,
         rectangularDh=.2,inConduction=1,enthalpyIn=0,outConduction=0,enthalpyOut=5,jointPower=6,
         massInOutward=-1,massOut=1,pressIn=5,pressBody=2,pressExit=1,peakBase=320,
         temperatureIn=300,heatedPower=10,bodyLength=1)
     # Only package arithmetic, no expressions from a task.
-    for key,(_,expr,_) in wall.DERIVED.items():
+    for key,(_,expr,_) in wall.reports(post)[1].items():
         quantities[key]=eval(expr,{"__builtins__":{}},quantities)
     assert quantities["bodyFanning"]==pytest.approx(.0375)
     assert quantities["bodyDarcy"]==pytest.approx(.15)
@@ -129,8 +183,11 @@ def test_reopened_channel_drives_bulk_balance_and_frozen_score(tmp_path):
     plan["conditions"]["bulk"]=dict(kind="bulk_re",role="response",unit="1",area="areaIn",
         density="densityIn",viscosity="viscosityIn",length="rectangularDh",normal="inward",
         volume="flowIn",definition="constant_property_bulk")
-    for equation,unit,keys in (("mass","kg/s",["massInOutward","massOut"]),
-                               ("energy","W",["energyInOutward","energyOut","jointOutward"])):
+    terms=[("mass","kg/s",["massInOutward","massOut"]),
+           ("energy","W",["energyInOutward","energyOut","jointOutward"])]
+    if post:
+        terms.append(("momentum","N",wall.POST_MOMENTUM.values()))
+    for equation,unit,keys in terms:
         outward={plan["signals"][k]["selection"]:k for k in keys}
         spec=criterion("balance/"+equation,unit,0,equation=equation,control_volume="fluid",
             window="steady",regime="steady",frame="fixed",flux_kind="field_integral",
@@ -142,6 +199,16 @@ def test_reopened_channel_drives_bulk_balance_and_frozen_score(tmp_path):
     assert result["checks"]["condition/bulk"]["actual"]==80
     assert result["checks"]["balance/mass"]["residual"]==result["checks"]["balance/energy"]["residual"]==0
     assert result["paper_scores"]["pressure"]["status"]=="PASS" and result["status"]=="NEEDS_EVIDENCE"
+    if post:
+        assert result["checks"]["balance/momentum"]["residual"]==0
+        assert result["observations"]["postViscousX"]["reopened"]==-1
+        pairs=row["readback"]["quantities"]
+        pairs["postPressureX"]["reopened"]=-5
+        assert "inconsistent native/reopened" in str(review(doc,row,events)["gaps"])
+        pairs["postPressureX"]["computed"]=-5
+        assert "inconsistent post reaction" in str(review(doc,row,events)["gaps"])
+        del pairs["postPressureX"]
+        assert "postPressureX" in str(review(doc,row,events)["gaps"])
 
 
 def test_bundled_compiler_only(tmp_path,monkeypatch):

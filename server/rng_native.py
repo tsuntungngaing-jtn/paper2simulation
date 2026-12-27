@@ -1,6 +1,7 @@
 """Closed, numeric-only 3D matching-surface recipe for the managed Java worker."""
 from pathlib import Path
 import json
+import re
 from .scientific_readback import number
 from .rng_closure import BULK, MODEL, transport
 
@@ -77,6 +78,20 @@ REPORTS = [
     ("normalLeak","MaxSurface","rngWall","abs(rngUn)","m/s"),
 ]
 
+# The interior normal points from down to up. Only fluid carries u,v,w,p.
+# (down - up) therefore takes the outward fluid trace on either orientation.
+POST_REPORTS = [
+    ("dragFlat","IntSurface","rngFlat","rngDrag*rngUx","N"),
+    ("postPressureX","IntSurface","rngPost","nx*(down(p)-up(p))","N"),
+    ("postViscousX","IntSurface","rngPost",
+     "nx*(up(2*rngMuEff*ux)-down(2*rngMuEff*ux))"
+     "+ny*(up(rngMuEff*(uy+vx))-down(rngMuEff*(uy+vx)))"
+     "+nz*(up(rngMuEff*(uz+wx))-down(rngMuEff*(uz+wx)))","N"),
+]
+POST_REACTION = ("rngPost","postPressureX+postViscousX","N")
+POST_MOMENTUM = dict(rngInlet="momentumInX",rngOutlet="momentumOutX",
+                     rngFlat="dragFlat",rngPost="postReactionX")
+
 # Fixed arithmetic only, recomputed by both JVMs from their own measurements.
 # These names explicitly distinguish conventions. The task chooses which to score.
 DERIVED = {
@@ -97,20 +112,29 @@ OUTWARD={"massInOutward","massOut","energyInOutward","energyOut","jointOutward",
          "momentumInX","momentumOutX","dragWall"}
 
 
-def signals():
-    rows=REPORTS+[(key,"derived",*spec) for key,spec in DERIVED.items()]
+def reports(post):
+    if post:
+        return REPORTS+POST_REPORTS,dict(DERIVED,postReactionX=POST_REACTION)
+    return REPORTS,DERIVED
+
+
+def signals(params=None):
+    post=params is not None and params["postR"]>0
+    raw,derived=reports(post)
+    rows=raw+[(key,"derived",*spec) for key,spec in derived.items()]
     result={name:dict(source="NativeRecipe/"+kind,selection=selection,expression=expr,
                       unit=unit,window="steady") for name,kind,selection,expr,unit in rows}
-    for key in OUTWARD:
+    outward=(OUTWARD-{"dragWall"}) | set(POST_MOMENTUM.values()) if post else OUTWARD
+    for key in outward:
         result[key].update(normal="outward",frame="fixed")
     return result
 
 
-def reductions():
-    import re
+def reductions(post=False):
+    raw,derived=reports(post)
     output=[]
-    available={r[0] for r in REPORTS}
-    for name,(_,expr,_) in DERIVED.items():
+    available={r[0] for r in raw}
+    for name,(_,expr,_) in derived.items():
         keys=set(re.findall("[A-Za-z][A-Za-z0-9]*",expr))
         if not keys<=available:
             raise ValueError("unbound report dependency")
@@ -142,10 +166,15 @@ def render(params):
                  "-rngRho*rngCp*(u*d(rngFluidRise,x)+v*d(rngFluidRise,y)+w*d(rngFluidRise,z))/1[W/(m*K)]"),
                 ("heats","rngSolidRise","rngKs/1[W/(m*K)]","0")])
     source=TEMPLATE.read_text(encoding="utf8")
+    post=p["postR"]>0
+    source=source.replace("/*POST_GROUPS*/",',"rngPost","rngFlat"' if post else "")
+    if not post:
+        # Keep the unobstructed recipe byte-identical to its frozen version.
+        source=re.sub(r"^ +// BEGIN POST\n.*?^ +// END POST\n","",source,flags=re.M|re.S)
     return TAG+json.dumps(params,sort_keys=True)+"\n"+MODEL+"\n"+source.replace(
         "/*PARAMETERS*/",table((key,str(p[key])+"["+unit+"]") for key,unit in UNITS.items())).replace(
         "/*VARIABLES*/",table(VARIABLES.items())).replace("/*TRANSPORT*/",table(eqs)).replace(
-        "/*REPORTS*/",table(REPORTS)).replace("/*REDUCTIONS*/",reductions())
+        "/*REPORTS*/",table(reports(post)[0])).replace("/*REDUCTIONS*/",reductions(post))
 
 
 def verify(source):
@@ -155,7 +184,7 @@ def verify(source):
     return params
 
 
-def check_scope(doc,asset):
+def check_scope(doc,asset,*,read=None):
     plan=doc.get("numerical_verification") or {}
     wall=plan.get("wall_model") or {}
     params=verify(asset.read_text(encoding="utf8"))
@@ -167,15 +196,32 @@ def check_scope(doc,asset):
         raise ValueError("review matching distance, high-Re attachment, inlet turbulence and outlet reverse flow")
     if params["postR"]>0 and (not isinstance(wall.get("wake_evidence"),str) or not wall["wake_evidence"].strip()):
         raise ValueError("review separation and reattachment around the post before release")
-    available=signals()
+    available=signals(params)
     for key,spec in plan.get("signals",{}).items():
         if key not in available or any(spec.get(k)!=available[key][k] for k in
                                        ("selection","expression","unit","window")):
             raise ValueError("signal does not match the native report: "+key)
-    for balance in plan.get("balances",{}).values():
-        for key in balance.get("outward",{}).values():
-            if key not in OUTWARD or (params["postR"] and key=="dragWall"):
+    for name,balance in plan.get("balances",{}).items():
+        outward=balance.get("outward",{})
+        for key in outward.values():
+            if key not in available or available[key].get("normal")!="outward":
                 raise ValueError("need signed outward flux including any obstacle reaction: "+key)
+        if params["postR"] and (balance.get("equation",name)=="momentum" or
+                                any(available[k]["unit"]=="N" for k in outward.values())):
+            faces=balance.get("faces",list(outward))
+            if outward!=POST_MOMENTUM or len(faces)!=len(outward) or set(faces)!=set(outward):
+                raise ValueError("need signed outward flux including any obstacle reaction: check wall partition")
+            for key in (*outward.values(),"postPressureX","postViscousX"):
+                spec=plan.get("signals",{}).get(key,{})
+                if not spec or any(spec.get(k)!=available[key][k] for k in ("normal","frame") if k in available[key]):
+                    raise ValueError("missing or changed post momentum signal: "+key)
+            # Only the independent assessment has measurements. Both workers
+            # reduce the two surface integrals; retain the terms for diagnosis.
+            if read is not None:
+                from .comsol_java import consistent
+                total=read("postPressureX","N")+read("postViscousX","N")
+                if not consistent(read("postReactionX","N"),total):
+                    raise ValueError("inconsistent post reaction components")
 
 
 def applicability(values):
