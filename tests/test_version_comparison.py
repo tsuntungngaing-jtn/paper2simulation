@@ -22,21 +22,18 @@ def patched_checkout(root, archive):
              if n=="paper2simu/paper2simu/SKILL.md" or
              (n.startswith(("paper2simu/server/","paper2simu/scripts/")) and n.endswith(".py"))}
     new=dict(old)
+    new["server/synthetic_extra.py"]=b"# module added by the fix"
     new["server/version_comparison.py"]+=b"\n# synthetic fix\n"
     for name,data in new.items():
         (root/name).parent.mkdir(parents=True,exist_ok=True)
         (root/name).write_bytes(data)
     (root/"RELEASE_MANIFEST.json").write_text(json.dumps(dict(files=[
         dict(path=n,sha256=hashlib.sha256(data).hexdigest()) for n,data in new.items()])))
-    # The fixture has no self-referencing release digest.
-    with patch.object(vc,"_REPAIR_TO","0"*64):
-        source,target=vc._runtime(old),vc._runtime(new)
-    return patch.multiple(vc,__file__=str(root/"server/version_comparison.py"),
-                          _REPAIR_FROM=source,_REPAIR_TO=target)
+    return patch.object(vc,"__file__",str(root/"server/version_comparison.py"))
 
 
 class Repair(unittest.TestCase):
-    def test_exact_patch_only(self):
+    def test_enrolled_resume_uses_host_release_and_preserves_original(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)
             archive=root/"old.zip"
@@ -46,18 +43,23 @@ class Repair(unittest.TestCase):
                 z.writestr("paper2simu/RELEASE_MANIFEST.json",b"{}")
             pin=local.fr._hash(archive)
             with patched_checkout(root,archive):
-                with self.assertRaisesRegex(ValueError,"differs"):
+                with self.assertRaisesRegex(ValueError,"inventory"):
                     vc._version(archive,pin)
                 with self.assertRaisesRegex(ValueError,"archive digest"):
                     vc._version(archive,"0"*64,repair={})
                 receipt={}
                 self.assertEqual(vc._version(archive,pin,repair=receipt),receipt["original_code"])
                 self.assertNotEqual(receipt["active_code"],receipt["original_code"])
-                (root/"RELEASE_MANIFEST.json").write_text('{"files":[]}')
+                extra=root/"server/synthetic_extra.py"
+                extra.write_bytes(b"unpublished")
                 with self.assertRaisesRegex(ValueError,"manifest"):
                     vc._version(archive,pin,repair={})
+                extra.unlink()
+                with self.assertRaisesRegex(ValueError,"manifest"):
+                    vc._version(archive,pin,repair={})
+                extra.write_bytes(b"# module added by the fix")
                 (root/"paper2simu/SKILL.md").write_text("other")
-                with self.assertRaisesRegex(ValueError,"differs"):
+                with self.assertRaisesRegex(ValueError,"manifest"):
                     vc._version(archive,pin,repair={})
 
 

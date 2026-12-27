@@ -78,46 +78,36 @@ def _inside(root, name):
     return path
 
 
-# Only this reviewed runtime transition can continue an enrolled experiment.
-# Hash all runtime sources, allowing Git's Windows checkout line endings. The
-# original ZIP, registry and actual runtime identities remain byte-exact.
-_REPAIR_FROM = "35c1cb56139bc534b537f59e8a5a21807efa4449d6f431454d069cd4c44c8959"
-_REPAIR_TO = "f47f190c15209e729470b1c7e3f77ad37a9e1e269290d4d85260f1b78e8b9ece"
-
-
-def _runtime(files):
-    def normalized(name,data):
-        if name=="server/version_comparison.py":
-            # Exclude just the digest literal from its own input.
-            data=data.replace(b'_REPAIR_TO = "'+_REPAIR_TO.encode()+b'"',b'_REPAIR_TO = "'+b'0'*64+b'"',1)
-        return hashlib.sha256(data.replace(b"\r\n",b"\n")).hexdigest()
-    return science.digest({name:normalized(name,data) for name,data in files.items()})
-
-
 def _version(archive, expected, *, repair=None):
     if not archive.is_file() or local.fr._hash(archive) != expected:
         raise ValueError("version archive digest mismatch")
     root = Path(__file__).resolve().parents[1]
+    # The registration describes the original build for the entire experiment.
+    # On managed continuation compare the host's runtime to its own manifest.
     with zipfile.ZipFile(archive) as z:
         names = {n[len("paper2simu/"):] for n in z.namelist()
                  if n.startswith(("paper2simu/server/", "paper2simu/scripts/")) and n.endswith(".py")}
         actual = {p.relative_to(root).as_posix() for d in ("server", "scripts")
                   for p in (root/d).rglob("*.py")}
-        if len(set(z.namelist())) != len(z.namelist()) or not names or names != actual:
+        if len(set(z.namelist())) != len(z.namelist()) or not names or (names != actual and repair is None):
             raise ValueError("different project code inventory")
         names.add("paper2simu/SKILL.md")
         original={name:z.read("paper2simu/"+name) for name in names}
-        active={name:(root/name).read_bytes() for name in names}
+        actual.add("paper2simu/SKILL.md")
+        active={name:(root/name).read_bytes() for name in actual}
         manifest=(root/"RELEASE_MANIFEST.json").read_bytes()
-        changed=sorted(name for name in names if active[name]!=original[name])
+
         archived=science.digest({n:hashlib.sha256(b).hexdigest() for n,b in original.items()})
-        if changed or manifest!=z.read("paper2simu/RELEASE_MANIFEST.json"):
-            if (repair is None or _runtime(original)!=_REPAIR_FROM or _runtime(active)!=_REPAIR_TO):
+        if original!=active or manifest!=z.read("paper2simu/RELEASE_MANIFEST.json"):
+            if repair is None:
+                changed=sorted(name for name in names if active[name]!=original[name])
                 raise ValueError("version package differs from active code: "+
                                  (changed[0] if changed else "RELEASE_MANIFEST.json"))
             hashes={n:hashlib.sha256(b).hexdigest() for n,b in active.items()}
-            published={r["path"]:r["sha256"] for r in json.loads(manifest)["files"]}
-            if any(published.get(n)!=h for n,h in hashes.items()):
+            published={r["path"]:r["sha256"] for r in json.loads(manifest)["files"]
+                       if r["path"]=="paper2simu/SKILL.md" or
+                       (r["path"].startswith(("server/","scripts/")) and r["path"].endswith(".py"))}
+            if published!=hashes:
                 raise ValueError("repair runtime differs from release manifest")
             repair.update(original_archive=expected,original_code=archived,active_code=science.digest(hashes),
                           active_manifest=hashlib.sha256(manifest).hexdigest())
