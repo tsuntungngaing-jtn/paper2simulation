@@ -8,7 +8,7 @@ from test_case_revision import synthetic_stop
 from server import discovery, java_study_stop, research_agent
 
 
-@pytest.mark.parametrize("controls",[False,True,"reverted","lost","lost_pid","first"])
+@pytest.mark.parametrize("controls",[False,True,"reverted","lost","lost_pid","first","personal"])
 def test_fyp_managed(tmp_path,monkeypatch,request,controls):
     parent=tmp_path/"round"
     parent.mkdir()
@@ -75,6 +75,49 @@ temp="115" if "(10[W/(m^2*K)])*(T-300[K])" in source else "131" if "9500[W/m^2]"
             assert ctx["history"][-1]["decision"]=="REVERT"
         return dict(diagnosis="missing mechanism",next_check="balance",trials=[proposal])
     monkeypatch.setattr(research_agent,"consult",decide)
+    if controls=="personal":
+        import json
+        from pathlib import Path
+        from scripts import managed_queue
+        routes={k:dict(unavailable=True,source="synthetic unsupported route")
+                for k in ("comsol-equations","openfoam","fluent")}
+        routes["sst"]=dict(scope=True,version=True,adapter=True,source="synthetic conversion")
+        t.doc["rng_routes"]=routes
+        t.doc["metrics"]["bulk"]["reference"]=130
+        put(t.task,t.doc)
+        t.f.write(dict(case_id="Re300",operation_id="new300",recipe="recipe.java",root=str(root),viscous="sst"))
+        case=dict(directory=root.name,case_id="Re300",operation_id="new300",task=t.task.name,
+                  task_sha256=m.sha(t.task),admission="first-managed-v1",never_submitted=True,
+                  reference=dict(case_id="Re300",source="fixture",metrics_sha256=m.wf.digest(t.doc["metrics"])))
+        selection=tmp_path/"selection.json"
+        spec=dict(root=str(parent),authorized=True,authorization_ref="synthetic",host=m.socket.gethostname(),
+                  governance="personal-v1",round_id="fresh",paper="paper",paper_sha256=m.sha(root/"paper.txt"),
+                  selected=[case])
+        put(selection,spec)
+        def prepare():
+            return queue.prepare(selection,m.sha(selection),profiles=tmp_path/"profiles",drill=True)
+        pins=prepare()
+        assert prepare()==pins and not m.campaign.ledger_rows(t.task)
+        (filename,key),=pins
+        file=Path(filename)
+        assert managed_queue.selection(pins)[3][root.name][1]==key
+        with pytest.raises(ValueError,match="changed personal"):
+            m.prepare(t.task,file,personal=True,drill=False)
+        assert m.sha(file)==key
+        service=m.Service(file,key)
+        request.addfinalizer(service.close)
+        api=m.create(service)
+        args=dict(operation_id="new300",enrollment_sha256=key)
+        queued=asyncio.run(api.call_tool("workflow_run",args))
+        assert json.loads(queued[0].text)["state"]=="QUEUED_ONLY"
+        result=service.future.result()
+        assert result["state"]=="CONDITIONAL_PASS",result
+        assert result["scientific_pass"] and not result["direct_reproduction_pass"]
+        with pytest.raises(ValueError,match="existing history"):
+            prepare()
+        row,=m.campaign.ledger_rows(t.task)
+        assert row["submissions"]==1 and row["active_at_close"]==0
+        return
     m.wf.run(t.task,False,True)
     def fixture_audit(task,pin):
         with monkeypatch.context() as patch:
@@ -104,7 +147,6 @@ temp="115" if "(10[W/(m^2*K)])*(T-300[K])" in source else "131" if "9500[W/m^2]"
     put(selection,dict(root=str(parent),authorized=True,authorization_ref="synthetic",host=m.socket.gethostname(),
                  round_id="fresh",paper="paper",paper_sha256=m.sha(root/"paper.txt"),
                  selected=[dict(case,directory=name) for name,case in cases.items()]))
-    import pytest
     spec=m.wf.read(selection)
     with pytest.raises(ValueError,match="digest"):
         queue.prepare(selection,"0"*64)

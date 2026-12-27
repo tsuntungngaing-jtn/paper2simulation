@@ -671,7 +671,7 @@ def create(service,*,incident=None,personal=None):
 
 
 def prepare(task, output, *, peer=None, original=None, drill=False, personal=False):
-    """Create a proposed enrollment only. Host approval and registration remain separate."""
+    """Bind an existing scope to its native inputs without submitting a Job."""
     from .score_binding import prepare_task
     task=prepare_task(task)
     root=task.parent
@@ -681,6 +681,17 @@ def prepare(task, output, *, peer=None, original=None, drill=False, personal=Fal
     paper,case,op=lc.identity(plan)
     folder=root/".paper2simu-science"/wf.digest([paper,case])[:24]
     build=folder/"build.json"
+    if personal and not build.exists() and not Path(output).exists():
+        from . import fyp_managed as queue
+        register_file=queue.register(root)
+        frozen=wf.read(register_file)
+        selected=frozen["cases"].get(root.name,{})
+        require(not original and frozen.get("governance")=="personal-v1" and
+                selected.get("admission")=="first-managed-v1" and selected["task"]==task.name
+                and not (folder/"submitted.json").exists(), "fresh personal task required")
+        queue.validate(register_file,frozen)
+        # Record the existing recipe/case. No execution, approval or timer side effect.
+        wf.run(task,execute=False,built=True)
     paths=[task,source,build,folder/wf.read(build)["artifact"]]
     paths.extend(root/doc[k] for k in ("paper_file","template","calibration_plan") if doc.get(k))
     cfg=dict(host=socket.gethostname(),sid=account(),operation_id=doc.get("operation_id",op),paper=paper,case_id=case,
@@ -722,10 +733,15 @@ def prepare(task, output, *, peer=None, original=None, drill=False, personal=Fal
     file=Path(output).resolve()
     require(not file.is_relative_to(root),"WRONG_ROOT")
     import json
-    with file.open("x",encoding="utf8") as out:
-        json.dump(cfg,out,indent=2)
+    if not (personal and file.exists()):
+        with file.open("x",encoding="utf8") as out:
+            json.dump(cfg,out,indent=2)
+    elif file.read_bytes()!=json.dumps(cfg,indent=2).replace("\n",os.linesep).encode("utf8"):
+        raise ValueError("changed personal profile or inputs")
     key=sha(file)
-    with enrolled(file,key,cfg["operation_id"]):
+    with enrolled(file,key,cfg["operation_id"]) as owner:
+        if personal:
+            require(owner.cfg==cfg,"changed personal scope")
         return key
 
 

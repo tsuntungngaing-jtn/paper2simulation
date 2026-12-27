@@ -112,6 +112,30 @@ class Workflow(unittest.TestCase):
         self.doc["metrics"]["T"]["reference"] = 112
         self.assertEqual(self.go()["verdict"], "INPUT_CHANGED")
 
+    def test_custom_closure_can_build_before_benchmark_but_not_self_validate(self):
+        from server.rng_closure import render
+        code=render("void build(Model m){/*p2s:rng-build*/} void verifyTree(Model m){/*p2s:rng-verify*/}")
+        (self.root / "NativeRecipe.java").write_text(code,encoding="utf8")
+        self.doc["rng_routes"]={"comsol-equations":dict(scope=True,version=True,adapter=True,
+                                                        source="fixture",benchmark="PASS")}
+        built=self.go(execute=False,built=True)
+        self.assertEqual(built["binding"]["rng_route"],"comsol-equations")
+        with self.assertRaisesRegex(ValueError,"independent benchmark"):
+            self.go()
+        self.assertEqual(self.calls,0)
+
+    def test_sst_conversion_cannot_pass_as_direct(self):
+        self.doc["rng_routes"]={k:dict(unavailable=True,source="fixture")
+                                for k in ("comsol-equations","openfoam","fluent")}
+        self.doc["rng_routes"]["sst"]=dict(scope=True,version=True,adapter=True,source="fixture")
+        with self.assertRaisesRegex(ValueError,"matching native plan"):
+            self.go(built=True)
+        self.write("plan.json",dict(self.plan,viscous="sst"))
+        self.assertEqual(self.go(built=True)["verdict"],"CONDITIONAL_PASS")
+        self.assertEqual(self.calls,1)
+        self.doc["rng_routes"]["sst"]["source"]="changed"
+        self.assertEqual(self.go()["verdict"],"INPUT_CHANGED")
+
     def test_auxiliary_rise_cannot_override_frozen_temperature(self):
         self.doc["metrics"]["T"]["reference"] = 310
         # Against 300 K, the rise is 20 K vs 10 K. Only T was requested.

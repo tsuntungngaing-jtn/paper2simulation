@@ -1,0 +1,182 @@
+"""Render the steady constant-density OpenFOAM Foundation v12 RNG bulk equations.
+
+No model, license or runner is opened. The ordinary managed recipe remains the
+only COMSOL entry. See docs/rng-closure.md for the matching-surface contract.
+"""
+import argparse
+from pathlib import Path
+
+BUILD = "/*p2s:rng-build*/"
+CHECK = "/*p2s:rng-verify*/"
+MODEL = "/*p2s:of12-rng-bulk-v1*/"
+
+# Named SI expressions in dependency order. S2 = grad(U) : dev(2 symm grad(U)).
+BULK = {
+    "rngK": "rngK0*exp(rngQ)",
+    "rngE": "rngE0*exp(rngZ)",
+    "rngS2": ("2*(d(u,x)^2+d(v,y)^2+d(w,z)^2)"
+              "+(d(u,y)+d(v,x))^2+(d(u,z)+d(w,x))^2+(d(v,z)+d(w,y))^2"
+              "-(2/3)*(d(u,x)+d(v,y)+d(w,z))^2"),
+    "rngNut": "0.0845*rngK^2/rngE",
+    "rngEta": "sqrt(abs(rngS2))*rngK/rngE",
+    "rngR": "rngEta*(1-rngEta/4.38)/(1+0.012*rngEta^3)",
+    "rngG": "rngNut*rngS2",
+    "rngSk": "rngG-rngE",
+    "rngSe": "((1.42-rngR)*rngG-1.68*rngE)*rngE/rngK",
+    "rngD": "rngMu/rngRho+rngNut/0.71942",
+    "rngMuEff": "rngMu+rngRho*rngNut",
+    "rngStatic": "p-(2/3)*rngRho*rngK",
+}
+
+
+def transport(field, scale, source):
+    # -div(D exp(q) grad(q)) = S/K0 - exp(q) U.grad(q).
+    advection = "+".join(f"{v}*d({field},{x})" for v, x in zip("uvw", "xyz"))
+    return {"da": "0", "c": f"rngD*exp({field})/1[m^2/s]",
+            "f": f"({source}/{scale}-exp({field})*({advection}))/1[m^2/s]"}
+
+
+def blocks(thermal):
+    common = ['{', 'var rngC=m.component("comp1");']
+    build = common + ['rngC.variable().create("rngVars");',
+                      'rngC.variable("rngVars").selection().named("rngFluid");']
+    check = common.copy()
+
+    def assign(obj, key, value, getter="getString"):
+        build.append(f'{obj}.set("{key}","{value}");')
+        check.append(f'if (!"{value}".equals({obj}.{getter}("{key}"))) '
+                     f'throw new IllegalStateException("RNG {key} mismatch");')
+
+    expressions = dict(BULK)
+    if thermal:
+        expressions["rngKeff"] = "rngKf+rngRho*rngCp*rngNut/rngPrt"
+    for key, value in expressions.items():
+        assign('rngC.variable("rngVars")', key, value, "get")
+    for tag, field, scale, source, prefix in (
+            ("rngk", "rngQ", "rngK0", "rngSk", "rngK"),
+            ("rnge", "rngZ", "rngE0", "rngSe", "rngE")):
+        build.append(f'rngC.physics().create("{tag}","CoefficientFormPDE","geom1");')
+        definition = f'var {tag}=rngC.physics("{tag}");'
+        build.append(definition)
+        check.append(definition)
+        build.append(f'{tag}.field("dimensionless").field("{field}");')
+        build.append(f'{tag}.selection().named("rngFluid");')
+        check.append(f'if (!"{field}".equals({tag}.field("dimensionless").field())) '
+                     'throw new IllegalStateException("RNG field mismatch");')
+        for key, value in transport(field, scale, source).items():
+            assign(f'{tag}.feature("cfeq1")', key, value)
+        for name, selection, suffix in (("rin", "rngInlet", "in"), ("rw", "rngWall", "w")):
+            build.extend([f'{tag}.create("{name}","DirichletBoundary",2);',
+                          f'{tag}.feature("{name}").selection().named("{selection}");'])
+            assign(f'{tag}.feature("{name}")', "r", f"log({prefix}{suffix}/{scale})")
+        for obj, selection in ((tag, "rngFluid"), (f'{tag}.feature("rin")', "rngInlet"),
+                               (f'{tag}.feature("rw")', "rngWall")):
+            check.append(f'if ({obj}.selection().entities().length==0 || '
+                         f'!java.util.Arrays.equals({obj}.selection().entities(),'
+                         f'rngC.selection("{selection}").entities())) '
+                         'throw new IllegalStateException("RNG domain/boundary mismatch");')
+    fp = 'rngC.physics("spf").feature("fp1")'
+    for name, value in (("rho", "rngRho"), ("mu", "rngMuEff")):
+        assign(fp, name+"_mat", "userdef")
+        assign(fp, name, value)
+    if thermal:
+        fluid = 'rngC.physics("ht").feature("fluid1")'
+        assign(fluid, "k_mat", "userdef")
+        assign(fluid, "k", "rngKeff")
+    return tuple("\n".join(lines + ["}"]) for lines in (build, check))
+
+
+def render(template, thermal=False):
+    if (template.count(BUILD) != 1 or template.count(CHECK) != 1 or MODEL in template
+            or not 0 <= template.find("void build(") < template.index(BUILD)
+            < template.find("void verifyTree(") < template.index(CHECK)):
+        raise ValueError("expected build and verifyTree insertion points in a fresh recipe")
+    build, check = blocks(thermal)
+    return template.replace(BUILD, MODEL + "\n" + build).replace(CHECK, check)
+
+
+def choose(routes):
+    """Rank reviewed findings. No finding here can grant permission to execute."""
+    unresolved = None
+    for name in ("comsol-equations", "openfoam", "fluent", "sst"):
+        if name == "sst" and unresolved:
+            return unresolved
+        row = routes.get(name, {})
+        sourced = isinstance(row.get("source"), str) and row["source"].strip()
+        if sourced and row.get("unavailable") is True:
+            continue
+        if not sourced or not all(row.get(key) is True for key in ("scope", "version", "adapter")):
+            if name in ("openfoam", "fluent"):
+                unresolved = unresolved or "investigate:" + name
+                continue
+            return "investigate:" + name
+        if name == "comsol-equations":
+            ref = row.get("benchmark")
+            if not isinstance(ref, dict) or not all(ref.get(k) for k in (
+                    "task", "task_sha256", "terminal_sha256", "verification")):
+                return "benchmark"
+        return name
+    return "no-supported-route"
+
+
+def implementation(recipe):
+    for thermal in (False, True):
+        if MODEL in recipe and all(part in recipe for part in blocks(thermal)):
+            return thermal
+    raise ValueError("missing or changed RNG equations or readback")
+
+
+def verify_benchmark(ref, asset):
+    """Replay the independent managed benchmark, never a flag or a paper score."""
+    from . import campaign, managed_workflow, numerical_verification, science_workflow as wf
+    from .clinic_approval import sha
+    task = Path(ref["task"]).resolve(strict=True)
+    if task.parent == asset.parent.resolve() or sha(task) != ref["task_sha256"]:
+        raise ValueError("expected a separate frozen benchmark")
+    doc = wf.read(task)
+    rows = campaign.ledger_rows(task)
+    if (doc.get("rng_benchmark") is not True or not rows
+            or rows[-1].get("terminal_sha256") != ref["terminal_sha256"]):
+        raise ValueError("missing benchmark terminal")
+    for row in rows:
+        managed_workflow.audit(row, task.parent)
+    last = rows[-1]
+    code = Path(last["folder"]) / "NativeRecipe.java"
+    if (last["solver"] != "comsol" or sha(code) != last["input_sha256"]
+            or implementation(code.read_text(encoding="utf-8-sig")) !=
+            implementation(asset.read_text(encoding="utf-8-sig"))):
+        raise ValueError("different benchmark closure")
+    accuracy = doc["numerical_verification"]["accuracy"]
+    if not doc["metrics"] or not all(any(
+            test["method"] in ("analytic", "manufactured", "reference")
+            for test in accuracy[qoi].values()) for qoi in doc["metrics"]):
+        raise ValueError("benchmark needs independent matched targets")
+    if not numerical_verification.archive_matches(doc, rows[0], rows[1:], ref["verification"]):
+        raise ValueError("unverified benchmark readback or scores")
+
+
+def match(routes, plan, asset):
+    """Bind the ordered choice to an actual plan. All supported conversions are conditional."""
+    route = choose(routes)
+    solver = plan["solver"]
+    if route in ("comsol-equations", "benchmark") and solver == "comsol":
+        implementation(asset.read_text(encoding="utf-8-sig"))
+        return "comsol-equations"
+    if route == "fluent" and solver == "fluent" and plan.get("viscous") == "rng-ke":
+        return route
+    if route == "sst" and solver in ("comsol", "fluent") and plan.get("viscous") == "sst":
+        if solver == "comsol" and MODEL.encode() in asset.read_bytes():
+            raise ValueError("RNG equations cannot stand in for SST")
+        return route
+    raise ValueError("RNG route needs evidence or a matching native plan: " + route)
+
+
+if __name__ == "__main__":
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("template", type=Path)
+    cli.add_argument("recipe", type=Path)
+    cli.add_argument("--thermal", action="store_true")
+    args = cli.parse_args()
+    code = render(args.template.read_text(encoding="utf-8-sig"), args.thermal)
+    with args.recipe.open("x", encoding="utf8", newline="\n") as stream:
+        stream.write(code)

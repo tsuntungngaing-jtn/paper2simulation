@@ -49,7 +49,7 @@ and direct_reproduction_pass separately from scientific_pass and workflow_comple
 ## Before release
 
 1. Use the ordinary campaign to prepare the task and plan. For authorized optimization confirm the **compiled** task has `revision.authorized=true`, its reason, `revision.stop_receipt`, and `improvement.trial_policy=response-v1`. Check the original metric scope, units and source, permitted changes, bounds, hypothesis, falsifier and budget. Do not retrofit an old snapshot or grant missing permissions.
-2. Complete the normal built-input checkpoint. Keep R4 on when required. Resolve independent review and signed BUILD before enrollment. Keep each case in its own directory. Do not enroll strict or coordinated operations.
+2. Prepare the model, native recipe or case and independent review before generating its profile. Use signed BUILD only where the existing contract requires it. Keep R4 on when required. Keep each case in its own directory. Do not enroll strict or coordinated operations.
 3. From the reviewed checkout, use the host interpreter to prepare a proposed JSON file **outside** the task directory. Use only the printed digest from a successful command. Review the file, dependencies, recipe, solver installation, account, original ledger and service code before host registration. Keep profiles local.
 
 ```text
@@ -58,7 +58,7 @@ python -m server.managed_workflow MEMBER_TASK NEW_PROFILE --peer OTHER_MEMBER_TA
 python -m server.managed_workflow TASK_JSON NEW_PROFILE --original PRIOR_S09_PROFILE
 ```
 
-Choose one form per profile. The last form requires the exact prior profile, original artifact roots and a matching sealed parent. It can only resume. An older S09-only registration cannot authorize this service. Obtain host approval for the continuation. Preserve the same operator, solver, parent and absolute clock. Missing or ambiguous ledger evidence requires reconciliation.
+Choose one form per profile. The last form requires the exact prior profile, original artifact roots and a matching sealed parent. It can only resume. An older S09-only registration cannot authorize this service. Use the existing host grant when it covers continuation. Preserve the same operator, solver, parent and absolute clock. Missing or ambiguous ledger evidence requires reconciliation.
 
 Add `--drill` only when a disposable independent stop test is authorized on the original route and needed. The standard path is `stop-drill/stop.json`. A clean parent exit of 0 never substitutes for observed stop exit 124. A different missing receipt path requires review. R4 requires separate signatures for SOLVE, STOP_DRILL and REVISION as applicable.
 
@@ -256,9 +256,21 @@ evidence keeps the point pending. The next selected experiment retains its own g
 
 ## Personal research workstations
 
-The host can register new ordinary FYP selections with `governance` set to `personal-v1`.
-Review the selection digest and user authorization scope. Pass `--personal` when preparing
-each corresponding server.managed_workflow profile and register the exact output pins.
+For an already authorized ordinary `personal-v1` selection of fresh `first-managed-v1` cases,
+the Skill prepares the profiles in frozen order on the assigned host. Use the existing grant
+and frozen selection digest. Generate a separate local directory for each round.
+
+```text
+python -m server.fyp_managed SELECTION_JSON FROZEN_SHA256 --profiles NEW_HOST_DIRECTORY
+```
+
+This records missing built-input checkpoints from prepared assets and emits a JSON list of
+file and SHA256 pairs for the existing managed queue. Pass each as `--profile FILE SHA256`.
+Include `--drill` only within the existing stop-test scope. Preparation never submits.
+An identical preparation before first submission reuses the same bytes. Any changed pin
+requires reconciliation. After submission resume with the original pins. Keep the per-case
+`server.managed_workflow --personal` path for a reviewed selection with distinct settings.
+Do not request another user decision for the same scope or wait for a profile to start modeling.
 Use the existing independent physics review, ownership, solver resource checks and hard clocks.
 Ordinary progress, KEEP, REVERT and a next unsubmitted case require no incident decision.
 

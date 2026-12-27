@@ -222,6 +222,17 @@ def run(path, execute=False, built=False, *, supplement=None):
         "metrics": metrics,
         "artifact": artifact,
     }
+    if ready:
+        from .rng_closure import MODEL, implementation, match
+        custom = plan["solver"] == "comsol" and MODEL.encode() in asset.read_bytes()
+        if "rng_routes" in doc:
+            binding["rng_route"] = match(doc["rng_routes"], plan, asset)
+            binding["rng_sources"] = digest(doc["rng_routes"])
+        elif custom:
+            implementation(asset.read_text(encoding="utf-8-sig"))
+            binding["rng_route"] = "benchmark" if doc.get("rng_benchmark") is True else "comsol-equations"
+        if "rng_route" in binding:
+            conditional.append("closure:" + binding["rng_route"])
     if doc.get("analysis_type")=="transient" and (not plan_path or not plan_path.is_file() or "transient" not in plan):
         raise ValueError("transient study requires a numerical plan")
     if plan_path and plan_path.is_file() and "transient" in plan:
@@ -340,6 +351,11 @@ def run(path, execute=False, built=False, *, supplement=None):
         and native["state"] in ("NOT_STARTED", "FAILED")
     )
     if execute and can_start:
+        if binding.get("rng_route") == "comsol-equations":
+            from .rng_closure import choose, verify_benchmark
+            if choose(doc.get("rng_routes", {})) != "comsol-equations":
+                raise ValueError("validate the custom closure on an independent benchmark first")
+            verify_benchmark(doc["rng_routes"]["comsol-equations"]["benchmark"], asset)
         from contextlib import nullcontext
         permit=nullcontext()
         if planning:
@@ -620,6 +636,8 @@ def run(path, execute=False, built=False, *, supplement=None):
         if closed
         else state
     )
+    if passed and "rng_route" in binding:
+        report["verdict"] = "CONDITIONAL_PASS"
     if report["verdict"] == "PAIR_PENDING":
         report["next"] = ["单案不可评分，待两案独立重开后使用 paired_nu 核验"]
     if report["verdict"] == "INPUT_CHANGED":
@@ -779,7 +797,7 @@ def main(argv):
         )
         if args.execute and result["native_state"] == "TIMEOUT":
             return 124
-        return int(args.execute and result["verdict"] != "PASS"
+        return int(args.execute and result["verdict"] not in ("PASS", "CONDITIONAL_PASS")
                    and (follow or {}).get("state") != "CONDITIONAL_PASS")
     except (
         ValueError,

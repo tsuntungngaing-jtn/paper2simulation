@@ -90,6 +90,10 @@ def verify(settings,plan):
                 or visc.k_epsilon_model.get_state()!="realizable" or treatment.is_active() is not True
                 or treatment.get_state()!="enhanced-wall-treatment"):
             raise ValueError("realizable k-epsilon enhanced wall treatment readback mismatch")
+    if plan.get("viscous")=="rng-ke":
+        visc=settings.setup.models.viscous
+        if (visc.model.get_state()!="k-epsilon" or visc.k_epsilon_model.get_state()!="rng"):
+            raise ValueError("RNG k-epsilon readback mismatch")
     if plan.get("viscous")=="sst":
         sst(settings.setup.models.viscous)
 

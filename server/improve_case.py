@@ -361,7 +361,7 @@ def run(path, execute=False, *, supplement=None):
         estimate = max(estimate, row["finished_ns"] - row.get("started_ns", first))
         trial["selected_after"] = out["best"]["asset"] if out["best"] else None
         if len(out["history"])>len(rows) and supported(trial) and not error and all(s["status"] == "PASS" for s in trial["scores"].values()):
-            return finish("CONDITIONAL_PASS" if row is not base else "PASS")
+            return finish("CONDITIONAL_PASS" if row is not base or "rng_route" in report.get("binding", {}) else "PASS")
         index = len(out["history"]) - 1
         if index < len(rows):
             row = rows[index]
