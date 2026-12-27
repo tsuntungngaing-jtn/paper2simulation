@@ -136,6 +136,25 @@ numerical support unresolved. Check local fields, separation, balances
 and resolution even when these screens find no problem. Compare a wall
 model only against a benchmark using the same formulation and coefficients.
 
+Use `massInOutward` and `massOut` for a fixed fluid volume. For energy use
+`energyInOutward`, `energyOut` and `jointOutward` with sensible enthalpy
+relative to the inlet and axial diffusion. Compare the solid heat input
+separately. An unobstructed duct can compare axial momentum fluxes
+including modified pressure and normal viscous stress against `dragWall`.
+Drag alone omits the pressure reaction on a post. These are field
+integrals, not discrete solver fluxes. Bind `speedSetting` separately from
+`speedIn`. Select the paper's rectangular diameter or actual three-sided
+wetted perimeter explicitly for Reynolds readback.
+
+Each reader independently reduces the saved measurements. `dpBody` and
+`dpTotal` use different static pressure planes. `bodyFanning` and
+`bodyDarcy` use the rectangular diameter and measured inlet bulk speed.
+`channelResistance` uses peak underside temperature and one strip's
+power. `jointNuInlet` uses the strip power and area-mean solid interface
+temperature relative to the inlet. Bind only matching definitions to
+scores. Undefined ratios have no score. Changing the power scope,
+pressure convention or length requires a distinct reviewed definition.
+
 ## Independent verification
 
 The offline tests compare the source against decaying homogeneous turbulence

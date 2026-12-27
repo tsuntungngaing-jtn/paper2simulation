@@ -29,13 +29,24 @@ VARIABLES = dict(BULK,
     rngHeat="(rngTs-rngTf)/rngRwall")
 REPORTS = [
     ("areaIn","IntSurface","rngInlet","1","m^2"),
+    ("speedSetting","AvSurface","rngInlet","rngSpeed","m/s"),
+    ("densityIn","AvSurface","rngInlet","rngRho","kg/m^3"),
+    ("viscosityIn","AvSurface","rngInlet","rngMu","Pa*s"),
+    ("conductivityIn","AvSurface","rngInlet","rngKf","W/(m*K)"),
+    ("bodyLength","AvSurface","section","x","m"),
+    ("rectangularDh","AvSurface","rngInlet","2*spanW*ductH/(spanW+ductH)","m"),
+    ("wetThreeSides","AvSurface","rngInlet","spanW+2*ductH","m"),
     ("flowIn","IntSurface","rngInlet","u","m^3/s"),
+    ("forwardIn","IntSurface","rngInlet","max(u,0[m/s])","m^3/s"),
     ("speedIn","AvSurface","rngInlet","u","m/s"),
     ("profile2","AvSurface","rngInlet","(u-rngSpeed)^2","m^2/s^2"),
     ("cross2","AvSurface","rngInlet","v^2+w^2","m^2/s^2"),
     ("backIn","IntSurface","rngInlet","max(-u,0[m/s])","m^3/s"),
     ("massIn","IntSurface","rngInlet","rngRho*u","kg/s"),
+    ("massInOutward","IntSurface","rngInlet","-rngRho*u","kg/s"),
     ("massOut","IntSurface","rngOutlet","rngRho*u","kg/s"),
+    ("momentumInX","IntSurface","rngInlet","-(rngRho*u^2+p-2*rngMuEff*ux)","N"),
+    ("momentumOutX","IntSurface","rngOutlet","rngRho*u^2+p-2*rngMuEff*ux","N"),
     ("backOut","IntSurface","rngOutlet","max(-u,0[m/s])","m^3/s"),
     ("turbIn","AvSurface","rngInlet","rngK","m^2/s^2"),
     ("epsIn","AvSurface","rngInlet","rngE","m^2/s^3"),
@@ -66,10 +77,48 @@ REPORTS = [
     ("normalLeak","MaxSurface","rngWall","abs(rngUn)","m/s"),
 ]
 
+# Fixed arithmetic only, recomputed by both JVMs from their own measurements.
+# These names explicitly distinguish conventions. The task chooses which to score.
+DERIVED = {
+    "energyInOutward":("rngInlet","inConduction-enthalpyIn","W"),
+    "energyOut":("rngOutlet","outConduction+enthalpyOut","W"),
+    "jointOutward":("joint","-jointPower","W"),
+    "dpBody":("rngInlet-section","pressIn-pressBody","Pa"),
+    "dpTotal":("rngInlet-rngOutlet","pressIn-pressExit","Pa"),
+    "bulkSpeed":("rngInlet","flowIn/areaIn","m/s"),
+    "rectangularRe":("rngInlet","densityIn*bulkSpeed*rectangularDh/viscosityIn","1"),
+    "bodyFanning":("rngInlet-section","dpBody*rectangularDh/(2*densityIn*bulkSpeed*bulkSpeed*bodyLength)","1"),
+    "bodyDarcy":("rngInlet-section","4*bodyFanning","1"),
+    "channelResistance":("baseBottom-heater","(peakBase-temperatureIn)/heatedPower","K/W"),
+    "jointNuInlet":("joint-rngInlet",
+                    "heatedPower*rectangularDh/(jointArea*(jointTemperature-temperatureIn)*conductivityIn)","1"),
+}
+OUTWARD={"massInOutward","massOut","energyInOutward","energyOut","jointOutward",
+         "momentumInX","momentumOutX","dragWall"}
+
 
 def signals():
-    return {name:dict(source="NativeRecipe/"+kind,selection=selection,expression=expr,
-                      unit=unit,window="steady") for name,kind,selection,expr,unit in REPORTS}
+    rows=REPORTS+[(key,"derived",*spec) for key,spec in DERIVED.items()]
+    result={name:dict(source="NativeRecipe/"+kind,selection=selection,expression=expr,
+                      unit=unit,window="steady") for name,kind,selection,expr,unit in rows}
+    for key in OUTWARD:
+        result[key].update(normal="outward",frame="fixed")
+    return result
+
+
+def reductions():
+    import re
+    output=[]
+    available={r[0] for r in REPORTS}
+    for name,(_,expr,_) in DERIVED.items():
+        keys=set(re.findall("[A-Za-z][A-Za-z0-9]*",expr))
+        if not keys<=available:
+            raise ValueError("unbound report dependency")
+        values=re.sub("[A-Za-z][A-Za-z0-9]*",lambda m:'values.get("'+m[0]+'")',expr)
+        guard=" && ".join('values.containsKey("'+key+'")' for key in sorted(keys))
+        output.append('if ('+guard+') derived(values,"'+name+'",'+values+');')
+        available.add(name)
+    return "\n        ".join(output)
 
 
 def render(params):
@@ -96,7 +145,7 @@ def render(params):
     return TAG+json.dumps(params,sort_keys=True)+"\n"+MODEL+"\n"+source.replace(
         "/*PARAMETERS*/",table((key,str(p[key])+"["+unit+"]") for key,unit in UNITS.items())).replace(
         "/*VARIABLES*/",table(VARIABLES.items())).replace("/*TRANSPORT*/",table(eqs)).replace(
-        "/*REPORTS*/",table(REPORTS))
+        "/*REPORTS*/",table(REPORTS)).replace("/*REDUCTIONS*/",reductions())
 
 
 def verify(source):
@@ -123,6 +172,10 @@ def check_scope(doc,asset):
         if key not in available or any(spec.get(k)!=available[key][k] for k in
                                        ("selection","expression","unit","window")):
             raise ValueError("signal does not match the native report: "+key)
+    for balance in plan.get("balances",{}).values():
+        for key in balance.get("outward",{}).values():
+            if key not in OUTWARD or (params["postR"] and key=="dragWall"):
+                raise ValueError("need signed outward flux including any obstacle reaction: "+key)
 
 
 def applicability(values):

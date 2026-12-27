@@ -44,6 +44,10 @@ def test_attached_channel(tmp_path):
     doc["numerical_verification"]["signals"]["heatedPower"]["selection"]="joint"
     with pytest.raises(ValueError,match="signal"):
         wall.check_scope(doc,asset)
+    plan=doc["numerical_verification"]=reviewed()
+    plan["balances"]=dict(mass=dict(outward={"rngInlet":"massIn"}))
+    with pytest.raises(ValueError,match="outward"):
+        wall.check_scope(doc,asset)
 
 
 @pytest.mark.parametrize("change",[dict(postR=-1),dict(postR=.015),dict(rngGap=0),dict(rngGap=.011),
@@ -78,6 +82,7 @@ def test_bad_wall_blocks_numerical_support(tmp_path,key,value):
     doc,row,events=fixture()
     row.update(folder=str(tmp_path),input_sha256=managed.sha(asset))
     doc["numerical_verification"].update(reviewed())
+    doc["numerical_verification"]["balances"]={}
     values={name:dict(reopened=0 if name.startswith("back") else 1,
                       computed=0 if name.startswith("back") else 1) for name in wall.signals()}
     assert not wall.applicability(values)
@@ -86,6 +91,46 @@ def test_bad_wall_blocks_numerical_support(tmp_path,key,value):
     result=review(doc,row,events)
     assert result["status"]!="SUPPORTED" and key in result["wall_gaps"][0]
     assert result["checks"]["wall/validity"]["status"]=="NEEDS_EVIDENCE"
+
+
+def test_reopened_channel_drives_bulk_balance_and_frozen_score(tmp_path):
+    from test_numerical_verification import fixture,review,criterion
+    asset=tmp_path/"NativeRecipe.java"
+    asset.write_text(wall.render(parameters()),encoding="utf8")
+    doc,row,events=fixture()
+    row.update(folder=str(tmp_path),input_sha256=managed.sha(asset))
+    plan=doc["numerical_verification"]
+    plan.update(reviewed(),regime="steady incompressible heat transfer",equations=["mass","energy"],
+                balances={},conditions={},accuracy={})
+    quantities=dict.fromkeys(wall.signals(),1.)
+    quantities.update(backOut=0,backIn=0,flowIn=.5,areaIn=.25,densityIn=2,viscosityIn=.01,
+        rectangularDh=.2,inConduction=1,enthalpyIn=0,outConduction=0,enthalpyOut=5,jointPower=6,
+        massInOutward=-1,massOut=1,pressIn=5,pressBody=2,pressExit=1,peakBase=320,
+        temperatureIn=300,heatedPower=10,bodyLength=1)
+    # Only package arithmetic, no expressions from a task.
+    for key,(_,expr,_) in wall.DERIVED.items():
+        quantities[key]=eval(expr,{"__builtins__":{}},quantities)
+    assert quantities["bodyFanning"]==pytest.approx(.0375)
+    assert quantities["bodyDarcy"]==pytest.approx(.15)
+    assert quantities["channelResistance"]==2 and quantities["dpTotal"]==4
+    row["readback"]["quantities"]={k:dict(computed=v,reopened=v) for k,v in quantities.items()}
+    doc["metrics"]=dict(pressure=dict(key="dpBody",definition="body",unit="Pa",reference=3,source="fixture"))
+    plan["conditions"]["bulk"]=dict(kind="bulk_re",role="response",unit="1",area="areaIn",
+        density="densityIn",viscosity="viscosityIn",length="rectangularDh",normal="inward",
+        volume="flowIn",definition="constant_property_bulk")
+    for equation,unit,keys in (("mass","kg/s",["massInOutward","massOut"]),
+                               ("energy","W",["energyInOutward","energyOut","jointOutward"])):
+        outward={plan["signals"][k]["selection"]:k for k in keys}
+        spec=criterion("balance/"+equation,unit,0,equation=equation,control_volume="fluid",
+            window="steady",regime="steady",frame="fixed",flux_kind="field_integral",
+            storage=0,source=0,storage_definition="steady",source_definition="no generation",
+            faces=list(outward),outward=outward)
+        spec["budget"]["scope"]=plan["regime"]
+        plan["balances"][equation]=spec
+    result=review(doc,row,events)
+    assert result["checks"]["condition/bulk"]["actual"]==80
+    assert result["checks"]["balance/mass"]["residual"]==result["checks"]["balance/energy"]["residual"]==0
+    assert result["paper_scores"]["pressure"]["status"]=="PASS" and result["status"]=="NEEDS_EVIDENCE"
 
 
 def test_bundled_compiler_only(tmp_path,monkeypatch):

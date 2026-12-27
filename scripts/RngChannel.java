@@ -289,8 +289,16 @@ final class NativeRecipe {
         }
         return values;
     }
+    static void derived(Map<String,Double> values,String name,double value) {
+        // Undefined quantities stay missing. Retain all independently measured fields.
+        if(Double.isFinite(value)) values.put(name,value);
+    }
+    static Map<String,Double> reduce(Map<String,Double> values) {
+        /*REDUCTIONS*/
+        return values;
+    }
     static Map<String,Double> extract(Model m) {
-        return readReports(m,true);
+        return reduce(readReports(m,true));
     }
     static Path checkEdit(Model m,Path out) throws Exception {
         var mesh=m.component("comp1").mesh("mesh1");
