@@ -79,7 +79,8 @@ JOINT = {
 }
 
 
-@pytest.mark.parametrize("decision",["ACCEPT","HOLD","VETO","expired","stale","case_hold","late","two",*JOINT])
+@pytest.mark.parametrize("decision",["ACCEPT","HOLD","VETO","expired","stale","case_hold","late","two",
+                                     "no_seed","study_no_seed",*JOINT])
 def test_workflow_late_trial(tmp_path,monkeypatch,decision):
     root=tmp_path.resolve()
     task=root/"task.json"
@@ -104,6 +105,12 @@ def test_workflow_late_trial(tmp_path,monkeypatch,decision):
     nv=doc["numerical_verification"]
     nv["builds"][parent]=nv["builds"].pop("grid")
     nv["experiments"]={seed:dict(veto=True)}
+    if decision in ("no_seed","study_no_seed"):
+        del cfg["corrections"]
+        nv["experiments"]={}
+        if decision=="study_no_seed":
+            cfg["parameter_learning"]="study-v3"
+            doc.update(study={"intent":"test"},construction={"intent":"test"})
     if decision in JOINT:
         stamps=dict(mesh=seed,k=build(root/"k.cas.h5",k=1),epsilon=build(root/"e.cas.h5",e=1))
         if decision=="changed_pinned":
@@ -182,10 +189,15 @@ def test_workflow_late_trial(tmp_path,monkeypatch,decision):
         token=m.managed_job.binding.set(owner)
         out=dict(history=[],best=None,new_submissions=0)
         try:
+            if decision in ("no_seed","study_no_seed"):
+                return improve_case.run(task,True)
             return corrective.run(task,report,root,doc,out,lambda state,**kw:dict(out,state=state,**kw),True)
         finally:
             m.managed_job.binding.reset(token)
     service=m.Service(task,original)
+    if decision in ("no_seed","study_no_seed"):
+        report.update(verdict="REVIEW",submitted=False)
+        monkeypatch.setattr(wf,"run",lambda *a,**kw:(report,root))
     monkeypatch.setattr(service,"work",work)
     api=m.create(service)
     def submit():
@@ -268,6 +280,7 @@ def test_workflow_late_trial(tmp_path,monkeypatch,decision):
                 assert rows[0]["deadline_ns"]==end and rows[0]["first_submit_ns"]==first
             assert submit()["new_submissions"]==0
             assert calls==["propose","review"]*(2 if decision in ("late","two") else 1)
-        assert len(rows)==dict(ACCEPT=1,late=1,two=2).get(decision,0) and m.sha(task)==original
+        assert len(rows)==dict(ACCEPT=1,late=1,two=2,no_seed=1,study_no_seed=1).get(decision,0)
+        assert m.sha(task)==original
     finally:
         service.disconnect()

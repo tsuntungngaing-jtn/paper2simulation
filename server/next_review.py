@@ -178,6 +178,12 @@ def dispatch(packet,doc):
                      "from field observations. Identify a discriminating new mechanism or an eligible unused "
                      "asset by exact hash. Retain vetoes. State what independent evidence would be needed "
                      "to revisit them. Never treat a new hypothesis as an authorized input.")
+        if "numerical_followup" in packet:
+            prompt+=(" Use the latest independently reopened evidence and prior prediction. Identify the "
+                     "unresolved check and affected quantity. Compare a saved-field diagnostic with an "
+                     "independent numerical mechanism, predict the response and specify a falsifier. "
+                     "Distinguish implementation, solver, spatial, boundary and extraction errors. "
+                     "Never infer a physical fit or permission from missing numerical evidence.")
         payload=dict(role=role,diagnosis=packet,metrics=doc.get("metrics",{}),prior=results)
         try:
             answer=research_agent.consult(payload,until,prompt=prompt,schema=schema,watch_end_tick=tick)
@@ -206,10 +212,16 @@ def attach(folder,doc,report,out,execute):
             experiment=nv.experiment(doc["numerical_verification"],i["sha256"]),
             eligible_for_review=prior["review"]["decision"]!="HOLD" and i["sha256"] not in packet["vetoes"]
                 and nv.permitted(doc["numerical_verification"],i["sha256"],i,out["verification"]))
-            for i in doc["improvement"]["corrections"] if i["sha256"] not in used}
+              for i in doc["improvement"].get("corrections",[]) if i["sha256"] not in used}
     if out.get("verification") or report.get("verification"):
         packet["verification"]=out.get("verification") or report["verification"]
     cfg=doc.get("improvement",{})
+    from .numerical_verification import supported
+    # A previous proposal is not a review of the solution obtained afterwards.
+    if out["state"]=="DIAGNOSE" and not supported(packet):
+        packet["numerical_followup"]=dict(previous_plan=out.get("trial_basis"),
+            progress=out.get("verification_progress",[]),excluded=out.get("scheme_exclusions",{}),
+            registered=cfg.get("response_schemes",{}))
     series=cfg.get("series_review") is True and hasattr(managed_job.binding.get(),"series_evidence")
     if series:
         packet["prior_cases"]=managed_job.binding.get().series_evidence
@@ -222,7 +234,7 @@ def attach(folder,doc,report,out,execute):
     elif wf.digest({k:v for k,v in wf.read(request).items() if k!="remaining_s"})!=key:
         raise ValueError("changed next review")
     answer=folder/("next-review-answer-"+key+".json")
-    if out.get("research_summary") and not ((series or (doc.get("controls") and
+    if out.get("research_summary") and "numerical_followup" not in packet and not ((series or (doc.get("controls") and
             cfg.get("pivot_strategy")=="physics-discovery-v1")) and out["state"]=="NO_BOUND_TRIAL"):
         summary=out["research_summary"]
         packet["research"]=dict(state="NO_SUPPORTED_CHANGE" if summary.get("reviewed") is False else "REVIEWED",**summary)
@@ -242,6 +254,8 @@ def attach(folder,doc,report,out,execute):
         packet["research"]=dict(state=status if packet["watch_end_tick"] else "CLOCK_UNVERIFIED")
     packet["record"]=request.name
     out["next_review"]=packet
+    if "numerical_followup" in packet and "research_summary" in out:
+        out["research_summary"]=dict(out["research_summary"],numerical_followup=packet["research"])
     if out.get("prepared_review"):
         out.setdefault("research_summary",dict(prepared=out["prepared_review"],
             last_observation=packet["last_scores"],next_check=packet["research"]))

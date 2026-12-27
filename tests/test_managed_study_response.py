@@ -226,3 +226,26 @@ def test_display_shortlist_cannot_cap_geometry_search(tmp_path,monkeypatch):
     result=program_author.resolved_point(dict(construction={}),tmp_path,dict(binding=dict(artifact=name)),
         note,dict(history=[best],best=best),ranked[0],"MC_EHVI",before_review=True,ranked=ranked)
     assert result==(ranked[-1],"MC_EHVI") and len(note["mesh_exclusions"])==5
+
+
+def test_unverified_new_response_gets_fresh_diagnosis(tmp_path,monkeypatch):
+    from server import next_review
+    doc=dict(improvement=STUDY,revision=dict(authorized=True),metrics={"dp":{"definition":"pressure drop"}})
+    report=dict(submitted=True,deadline_ns=time.time_ns()+10**11,watch_end_tick=time.perf_counter_ns()+10**11,
+                binding=dict(trial_policy_sha256=wf.digest(STUDY)))
+    verification=dict(status=nv.UNKNOWN,gaps=["check wall flow"],next_action="read the wall zones")
+    result=dict(state="DIAGNOSE",history=[dict(asset="new",decision="VERIFY",verification=verification)],
+                trial_basis=REVIEW,research_summary=REVIEW,verification=verification)
+    calls=[]
+    def consult(data,until,**kw):
+        calls.append(data["role"])
+        assert data["diagnosis"]["numerical_followup"]["previous_plan"]==REVIEW
+        assert data["diagnosis"]["verification"]==verification
+        return dict.fromkeys(kw["schema"]["required"],"synthetic")
+    monkeypatch.setattr(research_agent,"consult",consult)
+    for _ in range(2):
+        current=dict(result)
+        next_review.attach(tmp_path,doc,report,current,True)
+        assert current["research_summary"]["numerical_followup"]["state"]=="REVIEWED"
+        assert not current["next_review"]["execution_authorized"]
+    assert calls==["propose","review"]

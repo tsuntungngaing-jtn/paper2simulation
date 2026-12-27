@@ -176,7 +176,7 @@ def propose(root,doc,plan,base,rows,contract,folder,out,vetoes,budget,execute,so
     changes={}
     numerical=doc["numerical_verification"]
     experiments=dict(numerical.get("experiments",{}))
-    reserved={i["sha256"] for i in cfg["corrections"]}|set(seen)
+    reserved={i["sha256"] for i in cfg.get("corrections",[])}|set(seen)
     for field,spec in cfg["response_schemes"].items():
         if field in used or not (root/spec["case"]).is_file():
             continue

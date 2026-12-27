@@ -90,7 +90,7 @@ def failed_binding(root, base):
     return wf.digest(base)
 
 
-def candidates(root, doc, plan, base, generated=None):
+def candidates(root, doc, plan, base, generated=None, *, scheme=False):
     key = "case" if base["solver"] == "fluent" else "recipe"
     result = {}
     items = [generated] if generated else doc["improvement"].get("corrections", [])
@@ -98,7 +98,7 @@ def candidates(root, doc, plan, base, generated=None):
         path = root / item[key]
         stamp = item["sha256"]
         extra = set()
-        if generated and doc.get("study") and "construction" in doc and key=="case":
+        if generated and not scheme and doc.get("study") and "construction" in doc and key=="case":
             cap = item["iterations"]
             require(type(cap) is int and cap>=plan["iterations"], "invalid study iteration cap")
             extra.add("iterations")
@@ -155,7 +155,7 @@ def verify_release(root, base, task, child, stamp, guard, history):
         require(wf.read(folder/("decision-"+wf.digest(note)+".json"))==note,
                 "changed repair evidence")
     require(local.fr.content_digest(plan) == base["plan_sha256"] and
-            candidates(root,doc,plan,base,generated)[stamp][2] == child, "changed recovery input")
+            candidates(root,doc,plan,base,generated,scheme=len(auto)==2)[stamp][2] == child, "changed recovery input")
     if base["state"] == "FAILED":
         require(failed_binding(root,base)==binding, "failed checkpoint changed")
     else:
@@ -202,7 +202,8 @@ def run(path, report, folder, doc, out, finish, execute):
     binding = failed_binding(root,base) if base["state"]=="FAILED" else None
     from . import physics_agent
     physics = physics_agent.active(root,cfg)
-    auto = not cfg.get("corrections")
+    schemes=bool(enabled(doc) and cfg.get("response_schemes") and base["solver"]=="fluent")
+    auto = not (cfg.get("corrections") or schemes)
     discover = physics and auto and cfg.get("pivot_strategy")=="physics-discovery-v1"
     study = bool(doc.get("study") and "construction" in doc and plan["solver"]=="fluent")
     learning = bool("construction" in doc and plan["solver"]=="fluent"
@@ -211,7 +212,7 @@ def run(path, report, folder, doc, out, finish, execute):
     cap = plan.get("iterations")
     pool = candidates(root,doc,plan,base)
     seeds = set(pool)
-    seeded = bool(seeds and enabled(doc) and not auto)
+    seeded = bool(schemes or (seeds and enabled(doc) and not auto))
     point = {k:v["value"] for k,v in report["binding"].get("adjustable",{}).items()} if auto or seeded else {}
     generated_plans = {}
     study_plans = {}
@@ -221,7 +222,6 @@ def run(path, report, folder, doc, out, finish, execute):
         from . import implementation_controls as impl
         point.update(impl.initial(doc))
     contract = wf.digest([report["binding"],first,end,binding,cfg,req])
-    schemes=seeded and cfg.get("response_schemes") and base["solver"]=="fluent"
     if schemes:
         for previous in rows:
             if "scheme_trial" in previous:
@@ -229,7 +229,7 @@ def run(path, report, folder, doc, out, finish, execute):
                 item=record["change"]["item"]
                 require(previous["input_sha256"]==item["sha256"] and item["sha256"] not in pool,
                         "different recorded scheme")
-                pool.update(candidates(root,doc,plan,base,item))
+                pool.update(candidates(root,doc,plan,base,item,scheme=True))
                 seeds.add(item["sha256"])
     lock = folder/"correction-contract.json"
     if lock.exists() and wf.read(lock)["contract"] != contract:
@@ -307,7 +307,7 @@ def run(path, report, folder, doc, out, finish, execute):
         out["history"].append(trial)
         if error:
             trial["reason"] = error
-        if auto or (learning and point):
+        if auto or (learning and point and report["binding"].get("repair_source")):
             from . import adaptive_repair
             note = adaptive_repair.inspect_result(root,doc,report,trial)
             if study:
@@ -823,7 +823,7 @@ def run(path, report, folder, doc, out, finish, execute):
         if extra:
             item=extra["change"]["item"]
             target=item["sha256"]
-            pool.update(candidates(root,doc,plan,base,item))
+            pool.update(candidates(root,doc,plan,base,item,scheme=True))
             seeds.add(target)
             budget=extra["review"]["cost_ns"]
             out.update(trial_basis=extra["experiment"],estimated_with_reserve_s=budget/1e9)

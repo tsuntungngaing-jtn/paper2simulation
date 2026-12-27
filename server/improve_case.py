@@ -191,7 +191,8 @@ def run(path, execute=False, *, supplement=None):
                       last_partial=report.get("last_partial"))
     auto = (report.get("binding",{}).get("repair_source") and cfg
             and not cfg.get("prepared") and not doc.get("calibration_plan"))
-    if (cfg.get("corrections") or auto) and report["verdict"] in ("FAILED","REVIEW"):
+    schemes=trial_policy.enabled(doc) and cfg.get("response_schemes") and "numerical_verification" in doc
+    if (cfg.get("corrections") or auto or schemes) and report["verdict"] in ("FAILED","REVIEW"):
         from . import corrective
         try:
             return corrective.run(path,report,folder,source_doc,out,finish,execute)
