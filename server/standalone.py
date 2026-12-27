@@ -27,7 +27,10 @@ def sha(path):
 def discover(root=None):
     if root or os.getenv("COMSOL_ROOT"):
         path = Path(root or os.environ["COMSOL_ROOT"]).resolve(strict=True)
-        tools(path)
+        try:
+            tools(path)
+        except FileNotFoundError:
+            tools(path,allow_batch=True)
         return path
     import win32api
     import win32file

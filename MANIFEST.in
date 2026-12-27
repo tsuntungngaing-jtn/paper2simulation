@@ -28,6 +28,6 @@ include .github/workflows/isolated-executor.yml
 
 recursive-include paper2simu-execution-trace *.md
 
-include scripts/EditableMph.java scripts/NativeComsol.java scripts/NativeRecipe.java
+include scripts/EditableMph.java scripts/NativeComsol.java scripts/NativeRecipe.java scripts/IndependentRead.java scripts/RngChannel.java
 
 include supervise.py server/water21.json scripts/StandaloneComsol.java

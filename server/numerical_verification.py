@@ -373,6 +373,20 @@ def assess(doc,row,events,scores,history=()):
             if item["status"] not in (SUPPORTED,"OBSERVED"):
                 gaps.append(name+": "+str(item.get("missing") or item.get("basis",{}).get("next_check")))
 
+        if (plan.get("wall_model") or {}).get("method")=="rng-equilibrium" and row["solver"]=="comsol":
+            from . import rng_native
+            from .clinic_approval import sha
+            from pathlib import Path
+            recipe=Path(row["folder"])/"NativeRecipe.java"
+            try:
+                require(sha(recipe)==asset,"changed native wall recipe")
+                rng_native.check_scope(doc,recipe)
+            except OSError as exc:
+                raise ValueError("missing native wall recipe") from exc
+            result["wall_gaps"]=rng_native.applicability(rb["quantities"])
+            checks["wall/validity"]=dict(status=UNKNOWN if result["wall_gaps"] else "OBSERVED",
+                basis=plan["wall_model"],missing=result["wall_gaps"])
+            gaps.extend(result["wall_gaps"])
         if uses_held_out(doc):
             from .rng_closure import held_out, implementation
             from .clinic_approval import sha

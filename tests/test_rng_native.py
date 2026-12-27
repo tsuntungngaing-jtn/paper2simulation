@@ -1,0 +1,171 @@
+"""Synthetic integration. No vendor runtime, process approval or physical validation."""
+import asyncio
+import json
+import socket
+from contextlib import nullcontext
+import zipfile
+
+import pytest
+
+from scripts import check_comsol_java as java
+from server import managed_workflow as managed, rng_closure, rng_inspect as probe, rng_native as wall
+
+
+def parameters():
+    values=dict.fromkeys(wall.UNITS,1.)
+    values.update(bodyL=.12,spanW=.02,ductH=.015,baseT=.004,sideT=.002,tailL=.025,
+                  hotStart=.03,hotEnd=.075,postR=0,postX=.05,pickTol=1.e-7,
+                  rngHmin=.0001,rngHmax=.002,rngGap=.0005)
+    return values
+
+
+def reviewed(veto=False):
+    return dict(veto=veto,review="synthetic test",signals=wall.signals(),
+                wall_model=dict(method="rng-equilibrium",attached_high_re=True,matching_surface="gap",
+                                inlet_basis="k and epsilon",outlet_basis="forward",regime_basis="fixture"))
+
+
+def test_attached_channel(tmp_path):
+    p=parameters()
+    text=wall.render(p)
+    assert wall.verify(text)==p and rng_closure.implementation(text)
+    assert "rngDrag*(rngUx*test(u)" in text and "log(rngEw/rngE0)" in text
+    assert '"joint","g","rngHeat/1[W/m]"' in text and '"joint","g","-rngHeat/1[W/m]"' in text
+    assert "rngMuEff" in text and "rngStatic" in text and "setSolveFor" in text
+    assert "runAll" not in text and "runAll" not in probe.PROBE and "isEmpty()" in probe.PROBE
+    with pytest.raises(ValueError,match="changed native"):
+        rng_closure.implementation(text.replace("-rngHeat/","rngHeat/"))
+    asset=tmp_path/"NativeRecipe.java"
+    asset.write_text(text,encoding="utf8")
+    doc=dict(numerical_verification=reviewed())
+    wall.check_scope(doc,asset)
+    with pytest.raises(ValueError,match="independent benchmark"):
+        rng_closure.check_release(doc,asset,None)
+    doc["numerical_verification"]["signals"]["heatedPower"]["selection"]="joint"
+    with pytest.raises(ValueError,match="signal"):
+        wall.check_scope(doc,asset)
+
+
+@pytest.mark.parametrize("change",[dict(postR=-1),dict(postR=.015),dict(rngGap=0),dict(rngGap=.011),
+    dict(rngE0=float("nan")),dict(rngKin=True),dict(rngTin='");m.study("std1").run();'),
+    dict(extra=42),dict(hotStart=.11),dict(rngHmin=.1)])
+def test_invalid_channel(change):
+    with pytest.raises(ValueError):
+        wall.render(dict(parameters(),**change))
+
+
+def test_wake_not_inferred_from_geometry(tmp_path):
+    asset=tmp_path/"NativeRecipe.java"
+    asset.write_text(wall.render(dict(parameters(),postR=.001)),encoding="utf8")
+    plan=reviewed()
+    doc=dict(numerical_verification=plan)
+    with pytest.raises(ValueError,match="separation"):
+        wall.check_scope(doc,asset)
+    plan["wall_model"].update(wake_evidence=True)
+    with pytest.raises(ValueError,match="separation"):
+        wall.check_scope(doc,asset)
+    plan["wall_model"].update(attached_high_re=False)
+    with pytest.raises(ValueError,match="attachment"):
+        wall.check_scope(doc,asset)
+
+
+@pytest.mark.parametrize("key,value",[("minStress",0),("momentumBranch",-1),("heatBranch",0),
+                                      ("backOut",1),("backIn",1),("minResistance",-1)])
+def test_bad_wall_blocks_numerical_support(tmp_path,key,value):
+    from test_numerical_verification import fixture,review
+    asset=tmp_path/"NativeRecipe.java"
+    asset.write_text(wall.render(parameters()),encoding="utf8")
+    doc,row,events=fixture()
+    row.update(folder=str(tmp_path),input_sha256=managed.sha(asset))
+    doc["numerical_verification"].update(reviewed())
+    values={name:dict(reopened=0 if name.startswith("back") else 1,
+                      computed=0 if name.startswith("back") else 1) for name in wall.signals()}
+    assert not wall.applicability(values)
+    values[key]=dict(reopened=value,computed=value)
+    row["readback"]["quantities"].update(values)
+    result=review(doc,row,events)
+    assert result["status"]!="SUPPORTED" and key in result["wall_gaps"][0]
+    assert result["checks"]["wall/validity"]["status"]=="NEEDS_EVIDENCE"
+
+
+def test_bundled_compiler_only(tmp_path,monkeypatch):
+    plugins=tmp_path/"plugins"
+    plugins.mkdir()
+    java_dir=tmp_path/"java/win64/jre/bin"
+    java_dir.mkdir(parents=True)
+    (java_dir/"java.exe").touch()
+    with pytest.raises(FileNotFoundError):
+        java.tools(tmp_path,allow_batch=True)
+    def jar(name):
+        with zipfile.ZipFile(plugins/name,"w") as z:
+            z.writestr("org/eclipse/jdt/internal/compiler/batch/Main.class","fixture")
+    jar("org.eclipse.jdt.core_3.test.jar")
+    assert java.tools(tmp_path,allow_batch=True)==java_dir
+    assert java.compiler(tmp_path)[-1]=="-11"
+    (plugins/"com.comsol.api.jar").touch()
+    def run(cmd,**kw):
+        from pathlib import Path
+        args=Path(next(x[1:] for x in cmd if str(x).startswith("@"))).read_text()
+        assert "com.comsol.api.jar" in args and "*" not in args and "-proc:none" in cmd
+    monkeypatch.setattr(java.subprocess,"run",run)
+    java.compile_sources(tmp_path,tmp_path,["recipe.java"],extra=True)
+    jar("org.eclipse.jdt.core.compiler.batch_test.jar")
+    with pytest.raises(FileNotFoundError):
+        java.compiler(tmp_path)
+    (java_dir/"javac.exe").touch()
+    assert java.compiler(tmp_path)==[java_dir/"javac.exe"]
+
+
+@pytest.mark.parametrize("scenario",["same","changed","tree","busy","pin","occupied","version"])
+def test_inspection_boundary(tmp_path,monkeypatch,scenario):
+    output=tmp_path/"fresh"
+    src=tmp_path/"inspect.json"
+    src.write_text(json.dumps(dict(host=socket.gethostname(),action="INSPECT_UNSOLVED",
+        authorization_ref="synthetic",operation_id="inspection",timeout_s=60,root=str(tmp_path),
+        version=[6,3],parameters=parameters())),encoding="utf8")
+    pin=managed.sha(src)
+    calls=[]
+    monkeypatch.setattr(probe,"lock_input",lambda p:nullcontext())
+    monkeypatch.setattr(probe,"compile_probe",lambda *args:["fixture"])
+    monkeypatch.setattr(java,"compiler",lambda p:[src])
+    host=probe.standalone
+    monkeypatch.delenv("P2S_ENROLLMENT",raising=False)
+    monkeypatch.setattr(host,"managed",lambda env:False)
+    monkeypatch.setattr(host,"exclusive",nullcontext)
+    monkeypatch.setattr(host,"discover",lambda root:tmp_path)
+    monkeypatch.setattr(host,"version",lambda root:[6,4] if scenario=="version" else [6,3])
+    monkeypatch.setattr(host,"observe",lambda:dict(load=0,freeKiB=10**8,
+                        processes=[dict(ProcessId=500)] if scenario=="busy" else []))
+    def worker(cmd,folder,env,log,left,release):
+        pid=120+len(calls)
+        release(pid)
+        mode=cmd[-1]
+        calls.append(mode)
+        (folder/(mode+".txt")).write_text(mode if scenario=="tree" else "tree")
+        if mode=="build" or scenario=="changed":
+            (folder/"unsolved.mph").write_bytes(mode.encode())
+        return pid
+    monkeypatch.setattr(host,"owned",worker)
+    if scenario=="occupied":
+        output.mkdir()
+    if scenario=="same":
+        report=probe.inspect(src,pin,output)
+        assert report["state"]=="UNSOLVED_TREE_REOPENED" and report["submissions"]==0
+        assert report["first_submit_ns"] is None and report["scientific_pass"]=="NOT_RUN"
+        assert report["workers"]==dict(build=120,reopen=121)
+    else:
+        with pytest.raises((ValueError,FileExistsError)):
+            probe.inspect(src,"wrong" if scenario=="pin" else pin,output)
+        assert not (output/"inspection.json").exists()
+    assert calls==(["build","reopen"] if scenario in ("same","changed","tree") else [])
+
+
+def test_inspection_mcp_reports_actual_process_without_study(tmp_path):
+    import os
+    api=probe.create(tmp_path/"missing","pin",tmp_path)
+    tools=asyncio.run(api.list_tools())
+    assert {t.name for t in tools}=={"inspection_status","inspect_unsolved"}
+    status=json.loads(asyncio.run(api.call_tool("inspection_status",{}))[0].text)
+    assert status["pid"]==os.getpid() and status["native_execution"]=="NOT_PROBED"
+    assert status["capabilities"]==["inspect_unsolved"]
+    assert "server.rng_native.render" in status["code_sha256"]

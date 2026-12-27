@@ -82,15 +82,10 @@ def arm(row, job, guard):
 
 
 def compile_reader(native):
-    from scripts.check_comsol_java import java_environment, tools
+    from scripts.check_comsol_java import compile_sources
     source=native.folder/"source"
-    api=native.root/"apiplugins"
-    if not api.is_dir():
-        api=native.root/"plugins"
-    subprocess.run([tools(native.root)/"javac.exe","-proc:none","-encoding","UTF-8",
-                    "-cp",str(source)+os.pathsep+str(api/"*"),"-d",str(source),
-                    Path(__file__).resolve().parents[1]/"scripts/IndependentRead.java"],
-                   cwd=source,check=True,timeout=90,env=java_environment(native.root))
+    compile_sources(native.root,source,[Path(__file__).resolve().parents[1]/"scripts/IndependentRead.java"],
+                    extra=True)
 
 
 def reopen(native):
@@ -99,7 +94,7 @@ def reopen(native):
     folder=native.folder
     cp=getattr(native,"phase_cp",str(folder/"source")+os.pathsep+str(native.root/"plugins/*"))
     with lock_input(folder/"model.mph"), (folder/"independent.log").open("xb") as log:
-        proc=subprocess.Popen([tools(native.root)/"java.exe","-cp",cp,"IndependentRead"],
+        proc=subprocess.Popen([tools(native.root,allow_batch=True)/"java.exe","-cp",cp,"IndependentRead"],
             cwd=folder,stdin=subprocess.PIPE,stdout=log,stderr=subprocess.STDOUT,
             env=java_environment(native.root),creationflags=subprocess.CREATE_NO_WINDOW)
         try:

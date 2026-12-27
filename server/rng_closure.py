@@ -124,6 +124,10 @@ def choose(routes):
 
 
 def implementation(recipe):
+    from . import rng_native
+    if recipe.startswith(rng_native.TAG):
+        rng_native.verify(recipe)
+        return True
     for thermal in (False, True):
         if MODEL in recipe and all(part in recipe for part in blocks(thermal)):
             return thermal
@@ -209,10 +213,17 @@ def verify_benchmark(ref, asset):
         managed_workflow.audit(row, task.parent)
     last = rows[-1]
     code = Path(last["folder"]) / "NativeRecipe.java"
+    from . import rng_native
+    old=code.read_text(encoding="utf-8-sig")
+    new=asset.read_text(encoding="utf-8-sig")
     if (last["solver"] != "comsol" or sha(code) != last["input_sha256"]
-            or implementation(code.read_text(encoding="utf-8-sig")) !=
-            implementation(asset.read_text(encoding="utf-8-sig"))):
+            or old.startswith(rng_native.TAG)!=new.startswith(rng_native.TAG)
+            or implementation(old)!=implementation(new)):
         raise ValueError("different benchmark closure")
+    if new.startswith(rng_native.TAG):
+        before,after=rng_native.verify(old),rng_native.verify(new)
+        if any(before[k]!=after[k] for k in ("rngCmuW","rngElog","rngKappa","rngPrt")):
+            raise ValueError("different benchmark wall coefficients")
     accuracy = doc["numerical_verification"]["accuracy"]
     if not doc["metrics"] or not all(any(
             test["method"] in ("analytic", "manufactured", "reference")

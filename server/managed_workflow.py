@@ -15,6 +15,21 @@ from .managed_job import require
 from .windows_job import lock_input
 
 
+def runtime_identity(route="managed"):
+    """Report code actually loaded here. Do not infer a Git revision from a working directory."""
+    import hashlib, marshal, sys
+    from . import __version__, rng_closure, rng_native, rng_inspect, numerical_verification
+    functions=[rng_native.render,rng_inspect.inspect,rng_closure.check_release,
+               wf.run,numerical_verification.assess,Service.call]
+    return dict(route=route,package=__version__,python=sys.version.split()[0],pid=os.getpid(),
+        template_sha256=sha(rng_native.TEMPLATE),
+        code_sha256={f.__module__+"."+f.__qualname__:hashlib.sha256(marshal.dumps(f.__code__)).hexdigest()
+                     for f in functions},
+        capabilities=(["inspect_unsolved"] if route=="inspection" else
+                      ["workflow_run","native_recipe","independent_read","rng_reference"]),
+        native_execution="NOT_PROBED")
+
+
 def account():
     import win32api, win32con, win32security as sec
     token = sec.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
@@ -652,9 +667,12 @@ def create(service,*,incident=None,personal=None):
         return api
 
     @api.tool()
-    def workflow_status(operation_id:str,enrollment_sha256:str)->dict:
+    def workflow_status(operation_id:str,enrollment_sha256:str,include_runtime:bool=False)->dict:
         """Read the enrolled request and original native ledger without launching work."""
-        return service.call(operation_id,enrollment_sha256,False)
+        status=service.call(operation_id,enrollment_sha256,False)
+        if not include_runtime or status.get("state")=="WRONG_IDENTITY":
+            return status
+        return dict(status,runtime=runtime_identity())
 
     @api.tool()
     def workflow_run(operation_id:str,enrollment_sha256:str)->dict:

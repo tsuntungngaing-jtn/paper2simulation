@@ -124,6 +124,17 @@ class Workflow(unittest.TestCase):
             self.go()
         self.assertEqual(self.calls,0)
 
+    def test_unsolved_channel_precedes_reference_but_never_bypasses_veto(self):
+        from test_rng_native import parameters, reviewed
+        from server.rng_native import render
+        (self.root/"NativeRecipe.java").write_text(render(parameters()),encoding="utf8")
+        self.doc["numerical_verification"]=reviewed(veto=True)
+        built=self.go(execute=False,built=True)
+        self.assertEqual(built["binding"]["rng_wall"],"equilibrium")
+        with self.assertRaisesRegex(ValueError,"review matching distance"):
+            self.go()
+        self.assertEqual(self.calls,0)
+
     def test_sst_conversion_cannot_pass_as_direct(self):
         self.doc["rng_routes"]={k:dict(unavailable=True,source="fixture")
                                 for k in ("comsol-equations","openfoam","fluent")}

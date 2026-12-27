@@ -8,6 +8,34 @@ from test_case_revision import synthetic_stop
 from server import discovery, java_study_stop, research_agent
 
 
+def test_unsolved_probe_real_job_and_reopen(tmp_path,monkeypatch):
+    """Windows locks, exclusive mutex, two owned processes, synthetic payload only."""
+    import json, socket
+    from server import rng_inspect as probe
+    from test_rng_native import parameters
+    source=tmp_path/"probe.json"
+    source.write_text(json.dumps(dict(host=socket.gethostname(),action="INSPECT_UNSOLVED",
+        authorization_ref="fixture",operation_id="probe",root=str(tmp_path),version=[6,3],
+        timeout_s=30,parameters=parameters())))
+    child="""import pathlib,sys
+assert input()=='START'
+f=pathlib.Path('unsolved.mph')
+stage=sys.argv[1]
+if stage=='build': f.write_bytes(b'unsolved')
+assert f.read_bytes()==b'unsolved'
+pathlib.Path(stage+'.txt').write_text('tree')
+"""
+    monkeypatch.setattr(probe,"compile_probe",lambda *args:[sys.executable,"-I","-S","-c",child])
+    monkeypatch.setattr(probe.java,"compiler",lambda root:[source])
+    monkeypatch.setattr(probe.standalone,"discover",lambda path:tmp_path)
+    monkeypatch.setattr(probe.standalone,"version",lambda path:(6,3))
+    monkeypatch.setattr(probe.standalone,"observe",lambda:dict(load=0,processes=[],freeKiB=10**8))
+    result=probe.inspect(source,m.sha(source),tmp_path/"fresh")
+    assert result["active_at_close"]==result["submissions"]==0
+    assert set(result["workers"])=={"build","reopen"}
+    assert result["state"]=="UNSOLVED_TREE_REOPENED"
+
+
 @pytest.mark.parametrize("controls",[False,True,"reverted","lost","lost_pid","first","personal","held-out"])
 def test_fyp_managed(tmp_path,monkeypatch,request,controls):
     parent=tmp_path/"round"
@@ -198,11 +226,14 @@ temp="115" if "(10[W/(m^2*K)])*(T-300[K])" in source else "131" if "9500[W/m^2]"
     request.addfinalizer(service.close)
     api=m.create(service)
     args=dict(operation_id="new300",enrollment_sha256=key)
-    async def call(name):
+    async def call(name,**kw):
         import json
-        return json.loads((await api.call_tool(name,args))[0].text)
+        return json.loads((await api.call_tool(name,dict(args,**kw)))[0].text)
     before=asyncio.run(call("workflow_status"))
     assert before["state"]=="NO_MANAGED_REQUEST" and not before["case_complete"]
+    identified=asyncio.run(call("workflow_status",include_runtime=True))
+    assert "runtime" not in before and identified.pop("runtime")==m.runtime_identity()
+    assert identified["state"]==before["state"]
     if controls is True:
         # Command preparation failed before the Job constructor was entered.
         with monkeypatch.context() as pre:

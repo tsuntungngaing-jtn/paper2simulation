@@ -225,6 +225,10 @@ def run(path, execute=False, built=False, *, supplement=None):
     if ready:
         from .rng_closure import MODEL, implementation, match
         custom = plan["solver"] == "comsol" and MODEL.encode() in asset.read_bytes()
+        if custom:
+            from . import rng_native
+            if asset.read_text(encoding="utf-8-sig").startswith(rng_native.TAG):
+                binding["rng_wall"]="equilibrium"
         if "rng_routes" in doc:
             binding["rng_route"] = match(doc["rng_routes"], plan, asset)
             binding["rng_sources"] = digest(doc["rng_routes"])
@@ -351,6 +355,9 @@ def run(path, execute=False, built=False, *, supplement=None):
         and native["state"] in ("NOT_STARTED", "FAILED")
     )
     if execute and can_start:
+        if "rng_wall" in binding:
+            from .rng_native import check_scope
+            check_scope(doc,asset)
         if "rng_route" in binding and (doc.get("numerical_verification") or {}).get("veto") is True:
             raise ValueError("independent numerical veto remains active")
         if binding.get("rng_route") == "comsol-equations":

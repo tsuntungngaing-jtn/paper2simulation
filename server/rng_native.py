@@ -1,0 +1,171 @@
+"""Closed, numeric-only 3D matching-surface recipe for the managed Java worker."""
+from pathlib import Path
+import json
+from .scientific_readback import number
+from .rng_closure import BULK, MODEL, transport
+
+TAG = "// rng-channel-v1 "
+TEMPLATE = Path(__file__).resolve().parents[1]/"scripts"/"RngChannel.java"
+UNITS = {**dict.fromkeys(("bodyL","tailL","spanW","ductH","baseT","sideT","hotStart","hotEnd",
+                         "postR","postX","pickTol","rngHmin","rngHmax","rngGap"),"m"),
+         "rngRho":"kg/m^3","rngMu":"Pa*s","rngKf":"W/(m*K)","rngKs":"W/(m*K)",
+         "rngCp":"J/(kg*K)","rngSpeed":"m/s","rngPout":"Pa","rngTin":"K","rngLoad":"W/m^2",
+         "rngKin":"m^2/s^2","rngEin":"m^2/s^3","rngK0":"m^2/s^2","rngE0":"m^2/s^3",
+         "rngCmuW":"1","rngKappa":"1","rngElog":"1","rngPrt":"1"}
+VARIABLES = dict(BULK,
+    rngKeff="rngKf+rngRho*rngCp*rngNut/rngPrt",
+    rngUstar="rngCmuW^0.25*sqrt(rngK)",
+    rngYp="rngRho*rngUstar*rngGap/rngMu",
+    rngUp="log(rngElog*rngYp)/rngKappa",
+    rngEw="rngUstar^3/(rngKappa*rngGap)",
+    rngUn="u*nx+v*ny+w*nz",
+    rngUx="u-rngUn*nx",rngUy="v-rngUn*ny",rngUz="w-rngUn*nz",
+    rngDrag="rngRho*rngUstar/rngUp",
+    rngPr="rngMu*rngCp/rngKf",rngRatio="rngPr/rngPrt",
+    rngPj="9.24*(rngRatio^0.75-1)*(1+0.28*exp(-0.007*rngRatio))",
+    rngTp="rngPrt*(rngUp+rngPj)",
+    rngRwall="rngTp/(rngRho*rngCp*rngUstar)",
+    rngTf="rngTin+rngFluidRise*1[K]",rngTs="rngTin+rngSolidRise*1[K]",
+    rngHeat="(rngTs-rngTf)/rngRwall")
+REPORTS = [
+    ("areaIn","IntSurface","rngInlet","1","m^2"),
+    ("flowIn","IntSurface","rngInlet","u","m^3/s"),
+    ("speedIn","AvSurface","rngInlet","u","m/s"),
+    ("profile2","AvSurface","rngInlet","(u-rngSpeed)^2","m^2/s^2"),
+    ("cross2","AvSurface","rngInlet","v^2+w^2","m^2/s^2"),
+    ("backIn","IntSurface","rngInlet","max(-u,0[m/s])","m^3/s"),
+    ("massIn","IntSurface","rngInlet","rngRho*u","kg/s"),
+    ("massOut","IntSurface","rngOutlet","rngRho*u","kg/s"),
+    ("backOut","IntSurface","rngOutlet","max(-u,0[m/s])","m^3/s"),
+    ("turbIn","AvSurface","rngInlet","rngK","m^2/s^2"),
+    ("epsIn","AvSurface","rngInlet","rngE","m^2/s^3"),
+    ("pressIn","AvSurface","rngInlet","rngStatic","Pa"),
+    ("pressBody","AvSurface","section","rngStatic","Pa"),
+    ("pressExit","AvSurface","rngOutlet","rngStatic","Pa"),
+    ("peakBase","MaxSurface","baseBottom","rngTs","K"),
+    ("temperatureIn","AvSurface","rngInlet","rngTf","K"),
+    ("heatedPower","IntSurface","heater","rngLoad","W"),
+    ("jointPower","IntSurface","joint","rngHeat","W"),
+    ("enthalpyOut","IntSurface","rngOutlet","rngRho*rngCp*u*(rngTf-rngTin)","W"),
+    ("enthalpyIn","IntSurface","rngInlet","rngRho*rngCp*u*(rngTf-rngTin)","W"),
+    ("inConduction","IntSurface","rngInlet","rngKeff*rngFluidRisex*1[K]","W"),
+    ("outConduction","IntSurface","rngOutlet","-rngKeff*rngFluidRisex*1[K]","W"),
+    ("jointArea","IntSurface","joint","1","m^2"),
+    ("jointTemperature","AvSurface","joint","rngTs","K"),
+    ("yMin","MinSurface","rngWall","rngYp","1"),
+    ("yMax","MaxSurface","rngWall","rngYp","1"),
+    ("upMin","MinSurface","rngWall","rngUp","1"),
+    ("momentumBranch","MinSurface","rngWall","min(rngYp-1/rngKappa,rngYp-rngUp)","1"),
+    ("heatBranch","MinSurface","joint","min(rngYp-1/(rngKappa*rngRatio),rngPr*rngYp-rngTp)","1"),
+    ("minStress","MinSurface","rngWall","rngDrag*rngUx","Pa"),
+    ("dragWall","IntSurface","rngWall","rngDrag*rngUx","N"),
+    ("minMu","MinVolume","rngFluid","rngMuEff","Pa*s"),
+    ("minResistance","MinSurface","joint","rngRwall","m^2*K/W"),
+    ("epsMismatch","MaxSurface","rngWall","abs(rngE-rngEw)","m^2/s^3"),
+    ("gap","AvSurface","rngWall","rngGap","m"),
+    ("normalLeak","MaxSurface","rngWall","abs(rngUn)","m/s"),
+]
+
+
+def signals():
+    return {name:dict(source="NativeRecipe/"+kind,selection=selection,expression=expr,
+                      unit=unit,window="steady") for name,kind,selection,expr,unit in REPORTS}
+
+
+def render(params):
+    if not isinstance(params,dict) or set(params)!=set(UNITS):
+        raise ValueError("supply exactly the reviewed channel parameters in SI")
+    for key,value in params.items():
+        number(value,key not in ("postR","rngPout","rngLoad","postX"))
+    p=params
+    if not (0<p["hotStart"]<p["hotEnd"]<p["bodyL"]
+            and 0<=p["postR"]<min(p["spanW"]/2,p["postX"],p["bodyL"]-p["postX"])
+            and p["rngHmin"]<=p["rngHmax"] and p["rngGap"]<min(p["spanW"]/2-p["postR"],p["ductH"])
+            and p["pickTol"]<min(p["baseT"],p["tailL"],p["ductH"],p["hotStart"],p["bodyL"]-p["hotEnd"])):
+        raise ValueError("invalid channel, heater, post, matching distance or mesh bounds")
+    def table(rows):
+        return ",\n        ".join("{"+",".join(json.dumps(v) for v in row)+"}" for row in rows)
+    eqs=[]
+    for tag,field,scale,source in (("rngk","rngQ","rngK0","rngSk"),("rnge","rngZ","rngE0","rngSe")):
+        eq=transport(field,scale,source)
+        eqs.append((tag,field,eq["c"],eq["f"]))
+    eqs.extend([("heatf","rngFluidRise","rngKeff/1[W/(m*K)]",
+                 "-rngRho*rngCp*(u*d(rngFluidRise,x)+v*d(rngFluidRise,y)+w*d(rngFluidRise,z))/1[W/(m*K)]"),
+                ("heats","rngSolidRise","rngKs/1[W/(m*K)]","0")])
+    source=TEMPLATE.read_text(encoding="utf8")
+    return TAG+json.dumps(params,sort_keys=True)+"\n"+MODEL+"\n"+source.replace(
+        "/*PARAMETERS*/",table((key,str(p[key])+"["+unit+"]") for key,unit in UNITS.items())).replace(
+        "/*VARIABLES*/",table(VARIABLES.items())).replace("/*TRANSPORT*/",table(eqs)).replace(
+        "/*REPORTS*/",table(REPORTS))
+
+
+def verify(source):
+    params=json.loads(source.splitlines()[0][len(TAG):])
+    if source!=render(params):
+        raise ValueError("changed native wall or equation recipe")
+    return params
+
+
+def check_scope(doc,asset):
+    plan=doc.get("numerical_verification") or {}
+    wall=plan.get("wall_model") or {}
+    params=verify(asset.read_text(encoding="utf8"))
+    if (wall.get("method")!="rng-equilibrium" or plan.get("veto") is not False
+            or not isinstance(plan.get("review"),str) or not plan["review"].strip()
+            or wall.get("attached_high_re") is not True
+            or not all(isinstance(wall.get(k),str) and wall[k].strip() for k in
+                       ("matching_surface","inlet_basis","outlet_basis","regime_basis"))):
+        raise ValueError("review matching distance, high-Re attachment, inlet turbulence and outlet reverse flow")
+    if params["postR"]>0 and (not isinstance(wall.get("wake_evidence"),str) or not wall["wake_evidence"].strip()):
+        raise ValueError("review separation and reattachment around the post before release")
+    available=signals()
+    for key,spec in plan.get("signals",{}).items():
+        if key not in available or any(spec.get(k)!=available[key][k] for k in
+                                       ("selection","expression","unit","window")):
+            raise ValueError("signal does not match the native report: "+key)
+
+
+def applicability(values):
+    """Branch inequalities are model domain constraints, not numerical error tolerances."""
+    gaps=[]
+    for key in ("upMin","momentumBranch","heatBranch","minStress","minResistance"):
+        if number(values[key]["reopened"])<=0:
+            gaps.append("outside attached equilibrium wall assumptions: "+key)
+    for key in ("backIn","backOut"):
+        if number(values[key]["reopened"])!=0:
+            gaps.append("review reversed boundary flux and incoming data: "+key)
+    return gaps
+
+
+def compile_only(root,code):
+    """Check this exact source against installed API jars without vendor initialization."""
+    import hashlib, tempfile
+    from types import SimpleNamespace
+    from . import rng_inspect, managed_job
+    verify(code)
+    root=Path(root).resolve(strict=True)
+    with tempfile.TemporaryDirectory() as temp:
+        source=Path(temp)/"source"
+        source.mkdir()
+        rng_inspect.compile_probe(root,source,code)
+        managed_job.compile_reader(SimpleNamespace(root=root,folder=source.parent))
+        names=["NativeRecipe","NativeComsol","IndependentRead","InspectRng"]
+        for name in names:
+            if not (source/(name+".class")).is_file():
+                raise ValueError("compiler did not emit "+name)
+    return dict(state="COMPILED_ONLY",classes=names,recipe_sha256=hashlib.sha256(code.encode()).hexdigest(),
+                native_execution="NOT_RUN",compiler="javac" if len(rng_inspect.java.compiler(root))==1 else "ecj")
+
+
+if __name__=="__main__":
+    import argparse
+    cli=argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("parameters",type=Path)
+    cli.add_argument("output",type=Path)
+    cli.add_argument("--compile-only",type=Path,metavar="MULTIPHYSICS_ROOT")
+    args=cli.parse_args()
+    code=render(json.loads(args.parameters.read_text(encoding="utf-8-sig")))
+    with args.output.open("x",encoding="utf8",newline="\n") as stream:
+        stream.write(code)
+    if args.compile_only:
+        print(json.dumps(compile_only(args.compile_only,code)))

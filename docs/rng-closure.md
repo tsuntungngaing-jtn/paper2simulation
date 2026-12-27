@@ -51,6 +51,91 @@ python -m server.rng_closure TEMPLATE.java NativeRecipe.java --thermal
 python -m unittest tests.test_rng_closure
 ```
 
+## Rectangular channel with an equilibrium wall
+
+The preceding fragment leaves the wall to the author. For a horizontal
+rectangular passage with a symmetric top, side walls, base strip heater,
+adiabatic downstream extension and optional vertical circular post, use
+the self-contained experiment below. The template is a candidate for
+native testing. Java compilation cannot establish the installed physics
+feature names, correct load signs or a validated model.
+
+```text
+python -c "from server.rng_native import UNITS,signals; print(UNITS); print(signals())"
+python -m server.rng_native parameters.json NativeRecipe.java --compile-only MULTIPHYSICS_ROOT
+```
+
+Omit the optional compiler argument for pure rendering. Compilation checks
+the worker, probe and independent reader without loading a vendor model.
+Supply all numeric SI parameters. Measure x from the inlet. Give body and
+tail lengths, fluid span and height, one side thickness, base thickness,
+strip start and end, post radius (zero for no post), axial center within
+the body, selection tolerance and mesh bounds. The strip spans the full
+solid width. Freeze the two material conductivities, fluid properties,
+inlet speed, k and ε, positive log scales, modified outlet pressure,
+inlet temperature, heat flux and reviewed wall coefficients. Check that
+the paper supports the thermal areas and pressure convention.
+
+The geometry represents the matching surfaces. Supply a uniform physical
+offset `rngGap` for the collapsed layer, separately justified for every
+wall. No offset is inferred from a tetrahedron size. For variable offsets,
+unresolved viscous sublayers, moving walls or separated flow, use another
+reviewed treatment. The code computes local u* = Cμw^¼√k and y+ = ρu*gap/μ.
+For U+ = log(E y+)/κ, impose impermeability and a tangential
+[weak load](https://doc.comsol.com/6.3/doc/com.comsol.help.comsol/comsol_api_general.47.22.html)
+−ρu*Ut/U+, zero diffusive k flux and ε = u*³/(κ gap).
+Compare [momentum](https://cpp.openfoam.org/v12/nutkWallFunctionFvPatchScalarField_8C_source.html)
+and [dissipation](https://cpp.openfoam.org/v12/epsilonWallFunctionFvPatchScalarField_8C_source.html).
+This continuous approximation does not reproduce a particular finite-volume
+wall cell update. The independent scalar temperature rises represent K
+divided by 1 K. Normalize diffusion by 1 W/(m K) and boundary loads by
+1 W/m. Only fluid has advection. Use the
+[Jayatilleke log branch](https://cpp.openfoam.org/v12/alphatJayatillekeWallFunctionFvPatchScalarField_8C_source.html)
+with R = T+/(ρ cp u*) and apply (Ts−Tf)/R into fluid and its negative
+into solid. Check the signs with a known heat balance.
+
+## Host inspection without a solve
+
+In a trusted Windows host context with existing authorization to use the
+installation for inspection, pin a local JSON file. Include `action`
+`INSPECT_UNSOLVED`, `host` (socket hostname), `operation_id`,
+`authorization_ref` (existing scope only), `root` (absolute Multiphysics
+directory), `version` (four file-version integers), positive integer
+`timeout_s` for the two workers and `parameters` as above. Use the
+installation's javac or its unique Eclipse batch compiler. An explicit
+COMSOL_ROOT must match. Use a new output directory.
+
+```text
+python -m server.rng_inspect CONFIG SHA256 NEW_OUTPUT --stdio
+```
+
+The host exposes only `inspection_status()` and
+`inspect_unsolved(config_sha256)`. Omitting `--stdio` performs the same
+inspection immediately. This may consume a vendor license. Keep it separate
+from a live managed service. The machine mutex, occupancy checks and
+owned Windows Jobs apply. No caller Java, external model, queued action,
+study launch or scientific pass is accepted. Compare `build.txt` and
+`reopen.txt`, the unsolved model hash, active nodes, selections, coefficients,
+report wiring and empty solver. Inspect logs for actual property names
+on failure. Review default overrides and effective weak terms in Equation View.
+An empty solution cannot establish expression evaluation or physical accuracy.
+
+For a reviewed study, freeze the generated source and use the normal
+managed profile and `workflow_run`. Query `workflow_status` with
+`include_runtime=true` for the running process's package, PID, loaded
+function digests and on-disk template digest. Compare using the same
+interpreter and checkout path. These digests alone cannot attest a Git commit
+or a vendor session. Use `signals()` for native report definitions.
+Under `numerical_verification.wall_model`, record `method` as
+`rng-equilibrium`, reviewed `matching_surface`, `regime_basis`,
+`inlet_basis` and `outlet_basis`. Assert `attached_high_re` only where
+established. A post needs local `wake_evidence`. Preserve the original
+independent review and veto. After independent readback, log-branch
+violations, nonpositive streamwise wall traction and reverse flow leave
+numerical support unresolved. Check local fields, separation, balances
+and resolution even when these screens find no problem. Compare a wall
+model only against a benchmark using the same formulation and coefficients.
+
 ## Independent verification
 
 The offline tests compare the source against decaying homogeneous turbulence
