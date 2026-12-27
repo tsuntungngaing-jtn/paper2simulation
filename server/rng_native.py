@@ -190,6 +190,20 @@ def applicability(values):
     return gaps
 
 
+def initial_warning(p):
+    """Screen the initial scale assuming attachment. Only reopened fields establish applicability."""
+    from .scientific_readback import equilibrium_wall
+    try:
+        check=equilibrium_wall(distance=p["rngGap"],k=p["rngK0"],rho=p["rngRho"],mu=p["rngMu"],
+            speed=p["rngSpeed"],cmu=p["rngCmuW"],kappa=p["rngKappa"],E=p["rngElog"],attached=True,
+            cp=p["rngCp"],conductivity=p["rngKf"],prt=p["rngPrt"])
+    except (ValueError,ArithmeticError):
+        return "Initial wall scale unavailable. Check local wall branches after independent reopen."
+    if "missing" in check:
+        return (f"Initial k only, assuming attachment: y+={check['y_plus_k']:.8g}, {check['missing']}. "
+                "Check local wall branches after independent reopen.")
+
+
 def compile_only(root,code):
     """Check this exact source against installed API jars without vendor initialization."""
     import hashlib, tempfile
@@ -217,7 +231,11 @@ if __name__=="__main__":
     cli.add_argument("output",type=Path)
     cli.add_argument("--compile-only",type=Path,metavar="MULTIPHYSICS_ROOT")
     args=cli.parse_args()
-    code=render(json.loads(args.parameters.read_text(encoding="utf-8-sig")))
+    import sys
+    params=json.loads(args.parameters.read_text(encoding="utf-8-sig"))
+    code=render(params)
+    if message:=initial_warning(params):
+        print(message,file=sys.stderr)
     with args.output.open("x",encoding="utf8",newline="\n") as stream:
         stream.write(code)
     if args.compile_only:

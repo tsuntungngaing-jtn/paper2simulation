@@ -25,6 +25,17 @@ def reviewed(veto=False):
                                 inlet_basis="k and epsilon",outlet_basis="forward",regime_basis="fixture"))
 
 
+def test_initial_branch_is_advisory_only():
+    p=parameters()
+    p.update(rngK0=.15598551273789665,rngRho=1.1769955884,rngMu=1.8537340509e-5,
+             rngCmuW=.0845,rngKappa=.41,rngElog=9.8)
+    code=wall.render(p)
+    assert "y+=6.7601094, outside the momentum log branch" in wall.initial_warning(p)
+    assert wall.verify(code)==p and code==wall.render(p)
+    p.update(rngK0=1.e-300,rngMu=1.e200)
+    assert "unavailable" in wall.initial_warning(p)
+
+
 def test_attached_channel(tmp_path):
     p=parameters()
     text=wall.render(p)
