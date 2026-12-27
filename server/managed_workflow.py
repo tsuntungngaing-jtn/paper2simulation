@@ -367,8 +367,9 @@ def run(owner):
         owner.check(base,base)
         result.update(parent_terminal_sha256=base["terminal_sha256"],parent_job=base["job_root_pid"],
                       termination=report["native_events"]["termination"])
+        from .review_handoff import measured_cap, review
         if (result["termination"] in ("UNKNOWN","LIMIT_UNCONFIRMED")
-                or (base["solver"]=="fluent" and result["termination"]!="CONVERGED")):
+                or (base["solver"]=="fluent" and result["termination"]!="CONVERGED")) and not measured_cap(doc,report,base):
             from .next_review import attach
             result.update(state="DIAGNOSE_CONVERGENCE")
             attach(owner.folder,doc,report,result,True)
@@ -391,7 +392,6 @@ def run(owner):
             return dict(result,correction_entry=entry)
         if not trial_policy.enabled(doc):
             return dict(result,state="RESPONSE_POLICY_REQUIRED")
-        from .review_handoff import review
         if owner.recovery:
             result.update(clock="RECONCILED_AFTER_BOOT",end_tick=managed_job.ceiling(base))
         handoff=review(doc,report,dict(base,watch_end_tick=managed_job.ceiling(base)),True)
@@ -552,14 +552,23 @@ class Service:
             result=dict(state="HOLD_RECONCILE",reason=str(exc),failure=progress.failure(exc,"verify_native"),
                         original_error=result.get("reason"),original_failure=result.get("failure"))
         control=progress.action(result,native)
+        correction=result.get("native",result).get("correction")
+        case=result.get("case") or {}
+        if not correction and control["step"]=="EXPIRED_UNMET" and case.get("action")=="EXPIRED_UNMET":
+            # A clock-only reconciliation has no new correction. Project the
+            # archived observations without restoring the previous live budget.
+            evidence={k:case[k] for k in ("rounds","verification","research_summary","next_review") if case.get(k)}
+            if evidence:
+                correction=dict(state=case["action"],deadline_ns=case["deadline_ns"],
+                                remaining_s=case["remaining_s"],new_submissions=0,**evidence)
         record=progress.checkpoint(owner,control["step"],state=result["state"],control=control,
-                                   verification=(result.get("case") or {}).get("verification") or result.get("native",result).get("verification"),
+                                   verification=case.get("verification") or result.get("native",result).get("verification"),
                                    ledger=wf.digest(rows),observation=native,failure=result.get("failure"),
                                    remaining=result.get("remaining"),workflow_complete=result.get("workflow_complete"),
                                    conditional_cases=result.get("conditional_cases"),
                                    direct_reproduction_pass=result.get("direct_reproduction_pass"),
                                    scientific_pass=result.get("scientific_pass"),
-                                   correction=result.get("native",result).get("correction"))
+                                   correction=correction)
         return dict(result,control=control,observation=native,request=record,
                     case_complete=control["case_complete"],next_action=control["step"])
 

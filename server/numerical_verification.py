@@ -375,6 +375,12 @@ def assess(doc,row,events,scores,history=()):
         result["context"]={k:plan.get(k) for k in ("regime","review","dataset","solution","version")}
         if row["solver"]=="fluent":
             plan=flux_signals(plan)
+            if row.get("study_decision") and asset not in plan.get("builds",{}):
+                from .fluent_settings import study_build
+                try:
+                    plan=study_build(plan,row)
+                except (ImportError,OSError,RuntimeError) as exc:
+                    raise ValueError("unavailable compiled study settings") from exc
             if "scheme_trial" in row:
                 from .fluent_scheme import reopened
                 try:
@@ -481,6 +487,9 @@ def assess(doc,row,events,scores,history=()):
         samples.append(sample)
         for qoi,metric in doc["metrics"].items():
             tests=plan.get("accuracy",{}).get(qoi,{})
+            # An asset outside a named series neither fails it nor inherits its
+            # certificate. The current QoI still needs its own applicable evidence.
+            tests={k:t for k,t in tests.items() if "series" not in t or asset in t["series"]}
             if events["termination"]!="CONVERGED" and not any(
                     t.get("method") in ("analytic","manufactured","reference") or
                     t.get("axis")=="solver" for t in tests.values()):

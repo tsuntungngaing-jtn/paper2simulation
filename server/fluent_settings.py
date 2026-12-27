@@ -75,6 +75,25 @@ def read_case(path,stamp):
     return threads,zones,energy
 
 
+def study_build(plan,row):
+    """Use frozen locators only. Read compiled values from this revision's own CAS."""
+    asset=row["input_sha256"]
+    slots=plan["builds"][row["revision_of"]]["settings"]
+    case=read_case(Path(row["folder"])/"current.cas.h5",asset)
+    settings={}
+    for name,spec in plan["conditions"].items():
+        if spec.get("role")!="input":
+            continue
+        slot=slots[name]
+        if not spec["effective"].startswith("setting_") or slot["unit"]!=spec["unit"]:
+            raise ValueError("bind an independently readable study input")
+        item=constant(*case[:2],slot["locator"],slot["unit"],case[2])
+        settings[name]=dict(locator=slot["locator"],unit=slot["unit"],value=item["reopened"])
+    # The new model has no inherited mesh or physical-equivalence certificate.
+    build=dict(settings=settings,fixed=asset,mesh=asset)
+    return dict(plan,builds={**plan["builds"],asset:build})
+
+
 def bind(plan,row,observed):
     """Only bind the distinct effective keys of reviewed, asset-specific input conditions."""
     settings=plan.get("builds",{}).get(row["input_sha256"],{}).get("settings",{})

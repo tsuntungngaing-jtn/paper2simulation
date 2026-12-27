@@ -139,6 +139,15 @@ def verify_release(root, base, task, child, stamp, guard, history):
         from .fluent_scheme import check
         contract,record=auto
         generated=check(root,doc,plan,base,history,contract,record)
+    elif len(auto)==3:
+        from .prepared_review import receipt
+        folder,contract,review=auto
+        pin=wf.read(folder/"submitted.json")
+        require(wf.digest(pin)==base["science_snapshot_sha256"] and
+                contract==wf.digest([pin,base["first_submit_ns"],base["deadline_ns"],binding,
+                                     doc["improvement"],doc["revision"]]) and
+                receipt(folder,contract,prior,stamp)==review and stamp not in review["vetoes"],
+                "unverified prepared selection")
     elif auto:
         from .adaptive_repair import materialize
         folder, report, point, contract, note = auto
@@ -195,13 +204,17 @@ def run(path, report, folder, doc, out, finish, execute):
     physics = physics_agent.active(root,cfg)
     auto = not cfg.get("corrections")
     discover = physics and auto and cfg.get("pivot_strategy")=="physics-discovery-v1"
-    study = bool(auto and doc.get("study") and "construction" in doc and plan["solver"]=="fluent")
+    study = bool(doc.get("study") and "construction" in doc and plan["solver"]=="fluent")
+    learning = bool("construction" in doc and plan["solver"]=="fluent"
+                    and enabled(doc) and cfg.get("parameter_learning")=="study-v3"
+                    and cfg.get("research_agent",True) is True)
     cap = plan.get("iterations")
     pool = candidates(root,doc,plan,base)
     seeds = set(pool)
     seeded = bool(seeds and enabled(doc) and not auto)
     point = {k:v["value"] for k,v in report["binding"].get("adjustable",{}).items()} if auto or seeded else {}
     generated_plans = {}
+    study_plans = {}
     vetoes = {}
     controls = auto and doc.get("controls") and plan["solver"]=="comsol"
     if controls:
@@ -279,6 +292,8 @@ def run(path, report, folder, doc, out, finish, execute):
         if stamp in generated_plans:
             trial["trial_plan"] = generated_plans[stamp]
             trial["axis"] = generated_plans[stamp]["field"]
+        elif stamp in study_plans:
+            trial["trial_plan"]=study_plans[stamp]
         elif controls and row is not base and (out.get("trial_basis") or {}).get("implementation"):
             trial["trial_plan"]=out["trial_basis"]
             trial["axis"]=trial["trial_plan"]["implementation"]["key"]
@@ -287,12 +302,12 @@ def run(path, report, folder, doc, out, finish, execute):
         verify_trial(science,report,row,trial,out)
         needs_verification=not supported(trial)
         verification_plan=doc.get("numerical_verification") or {}
-        if trial.get("verification"):
+        if trial.get("verification") or learning:
             trial["finished_ns"]=row["finished_ns"]
         out["history"].append(trial)
         if error:
             trial["reason"] = error
-        if auto:
+        if auto or (learning and point):
             from . import adaptive_repair
             note = adaptive_repair.inspect_result(root,doc,report,trial)
             if study:
@@ -324,6 +339,7 @@ def run(path, report, folder, doc, out, finish, execute):
         trial["selected_after"] = out["best"]["asset"] if out["best"] else None
         estimate = max(estimate,row["finished_ns"]-row.get("started_ns",first))
         replay = len(seen)<len(rows)
+        learn=learning and (not replay or "study_decision" in rows[len(seen)])
         if replay and not auto and (not seeded or rows[len(seen)]["input_sha256"] in seeds):
             point = {}
             row = rows[len(seen)]
@@ -344,7 +360,9 @@ def run(path, report, folder, doc, out, finish, execute):
         issues = [v["domain"] for v in trial.get("diagnosis",[])]
         if needs_verification:
             issues.insert(0,"numerics")
-            if auto and not controls:
+            retry=(auto and study and learn and verification_plan.get("veto") is False
+                   and numerical_retry(row,trial,note,cap))
+            if auto and not controls and not retry:
                 return finish("DIAGNOSE",reason=trial["verification"]["next_action"])
         if trial["events"]["termination"]=="LIMIT_UNCONFIRMED":
             issues.insert(0,"numerics")
@@ -360,16 +378,72 @@ def run(path, report, folder, doc, out, finish, execute):
                     "changed scheme verification scope")
             frozen=report["binding"].get("repair_source")
             source=(root/doc["paper_file"],frozen["paper_sha256"]) if frozen else None
-            return propose(root,doc,plan,base,rows,contract,folder,out,vetoes,budget,execute,source)
+            return propose(root,doc,plan,base,rows,contract,folder,out,vetoes,budget,execute,source,
+                           prepared=available)
 
-        extra=supplement() if schemes and not available and not replay else None
-        if isinstance(extra,str):
-            return finish(extra)
-        extending = seeded and not available and not needs_verification and not extra
+        extra=selection=None
+        if seeded:
+            from .next_review import prepared_choices
+            from . import prepared_review
+            old=prepared_review.receipt(folder,contract,seen)
+            if old:
+                vetoes.update(old["vetoes"])
+                available={h:v for h,v in available.items() if h not in vetoes}
+                if replay and old["review"]["decision"]!="VETO":
+                    return finish("REVISION_MISMATCH",reason="Generated trial conflicts with a prepared receipt")
+                if old["review"]["decision"]=="HOLD":
+                    require(old["review"].get("reason"),"invalid case hold receipt")
+                    return finish("HOLD_AGENT_REVIEW",reason=old["review"]["reason"])
+        if seeded and not replay:
+            if schemes:
+                used={r["scheme_trial"]["change"]["field"] for r in rows if "scheme_trial" in r}
+                ready=any(k not in used and (root/v["case"]).is_file()
+                          for k,v in cfg["response_schemes"].items())
+                if ready and not error and trial.get("verification",{}).get("observations"):
+                    extra=supplement()
+                    if isinstance(extra,str):
+                        return finish(extra)
+            if available and not extra:
+                choices=prepared_choices(cfg,available,seen,out["history"],issues,left,budget,int(reserve*10**9))
+                if not choices:
+                    return finish("INSUFFICIENT_TIME",reason="No remaining verified candidate fits the original clock")
+                _,_,cost,_,target=choices[0]
+                if execute and cfg.get("research_agent") is True and trial.get("verification"):
+                    if (report["binding"].get("trial_policy_sha256")!=wf.digest(cfg)
+                            or report["binding"].get("verification_sha256")!=wf.digest(verification_plan)):
+                        return finish("REVISION_MISMATCH")
+                    try:
+                        frozen=report["binding"].get("repair_source")
+                        source=(root/doc["paper_file"],frozen["paper_sha256"]) if frozen else None
+                        review=prepared_review.select(folder,doc,contract,base,out["history"],choices,
+                                                      available,vetoes,source)
+                    except (KeyError,ValueError,TypeError,RuntimeError,OSError) as exc:
+                        if managed_job.remaining(end)<=0:
+                            return finish("EXPIRED")
+                        return finish("HOLD_AGENT_REVIEW",reason=str(exc))
+                    out["prepared_review"]=review
+                    decision=review["review"]["decision"]
+                    if decision=="HOLD":
+                        return finish("HOLD_AGENT_REVIEW",reason=review["review"]["reason"])
+                    if decision=="VETO":
+                        # Only these exact assets were rejected. No physical fit while
+                        # verification is outstanding, and no bypass of a case HOLD.
+                        available={}
+                        if needs_verification or not report["binding"].get("repair_source"):
+                            return finish("HOLD_AGENT_REVIEW",reason=review["review"]["reason"])
+                    else:
+                        target,cost=review["proposal"]["asset"],review["cost_ns"]
+                        guard+=(folder,contract,review)
+                if available:
+                    selection=target,cost
+        extending = seeded and (replay or not available) and not needs_verification and not extra
+        if replay and seeded and not extending:
+            return finish("REVISION_MISMATCH",reason="Unable to reconstruct research extension")
+        resume_study=extending and learn and bool(report["binding"].get("adjustable"))
         if extending:
             if report["binding"].get("trial_policy_sha256") != wf.digest(cfg):
                 return finish("REVISION_MISMATCH", reason="Changed seed policy")
-            if physics or cfg.get("evidence_pivot") is True:
+            if physics or cfg.get("evidence_pivot") is True or resume_study:
                 from .science_review import checked_scores
                 scores,findings=checked_scores(science,row,trial["events"])
                 if error or findings or scores!=trial["scores"] or trial["events"].get("reopen")!="VERIFIED":
@@ -381,6 +455,18 @@ def run(path, report, folder, doc, out, finish, execute):
             if not replay and (wf.read(path)!=doc or not req.get("stop_receipt")
                     or not managed_job.stop_path(root,req["stop_receipt"]).is_file()):
                 return finish("INPUT_CHANGED" if wf.read(path)!=doc else "STOP_RECEIPT_UNAVAILABLE")
+        if resume_study:
+            from . import adaptive_repair
+            # Prepared assets have no certified coordinates in the study. Use their
+            # responses for diagnosis only. Never reconstruct a different incumbent.
+            if not out["best"] or not out["best"]["point"] or not supported(out["history"][0]):
+                return finish("DIAGNOSE",reason="Bind the retained build and verified study coordinates")
+            note=adaptive_repair.inspect_result(root,doc,report,trial)
+            if not point and (note["locked"] or note["unresolved"]):
+                return finish("DIAGNOSE",reason="Verify paper constants against the unmapped prepared asset")
+            if not replay and left<=budget:
+                return finish("INSUFFICIENT_TIME")
+        elif extending:
             from . import seed_research, adaptive_repair
             try:
                 if physics and cfg.get("pivot_strategy")=="physics-discovery-v1":
@@ -427,17 +513,19 @@ def run(path, report, folder, doc, out, finish, execute):
                     return finish("REVISION_MISMATCH")
                 continue
             guard += (folder,report,point,contract,note)
-        if auto:
+        if auto or resume_study:
+            ranked=[]
             policy = (folder,end,replay) if (
-                (resumed and len(seen)>=previous_cap) or cfg.get("policy")=="adaptive-22") else None
+                (resumed and len(seen)>=previous_cap) or cfg.get("policy")=="adaptive-22"
+                or (learn and "policy" not in cfg)) else None
             # A recorded iteration-only retry stays immutable on replay.
             redirect = None
-            if (study and policy and cfg.get("parameter_learning")=="study-v3"
+            if (study and policy and trial["point"] and cfg.get("parameter_learning")=="study-v3"
                     and not (replay and (rows[len(seen)].get("returned") or {}).get("iteration_limit")==2*cap)):
                 from .stagnation import redirect as stalled
                 if numerical_retry(row,trial,note,cap):
                     redirect=stalled(row,out["history"],plan["iterations"])
-                elif len(seen)>=2 and excluded_retry(row,trial,out["history"][-2],note,cap):
+                elif len(seen)>=2 and "iteration_cap" in out["history"][-2] and excluded_retry(row,trial,out["history"][-2],note,cap):
                     previous=out["history"][-2]
                     prior=rows[len(seen)-2]
                     if numerical_retry(prior,previous,note,previous["iteration_cap"]):
@@ -491,11 +579,17 @@ def run(path, report, folder, doc, out, finish, execute):
                 point,method=None,"DISCOVER"
             elif selected_control:
                 pass
+            elif learning and not learn:
+                note,point,method=adaptive_repair.propose(doc,report,out,note,policy=policy,legacy_route=True)
+            elif learn:
+                note,point,method=adaptive_repair.propose(doc,report,out,note,policy=policy,ranked=ranked)
             elif policy:
                 note,point,method=adaptive_repair.propose(doc,report,out,note,policy=policy)
             else:
                 note,point,method = adaptive_repair.propose(doc,report,out,note)
             if study:
+                if needs_verification and redirect:
+                    return finish("DIAGNOSE",reason=trial["verification"]["next_action"])
                 if redirect:
                     if not note.get("design") or not point or point==trial["point"]:
                         return finish("DIAGNOSE",reason="no distinct valid alternative to stalled point")
@@ -585,6 +679,12 @@ def run(path, report, folder, doc, out, finish, execute):
                 point,method=note["point"],note["method"]
                 if not point:
                     return finish("REVISION_MISMATCH" if replay else "NO_BOUND_TRIAL",reason=str(out["research_summary"]))
+            reviewed_design=learn and "design" in note and method!="NUMERICAL_REBUILD"
+            if reviewed_design:
+                from .program_author import resolved_point
+                point,method=resolved_point(doc,folder,report,note,out,point,method,before_review=True,ranked=ranked)
+                if not point:
+                    return finish("REVISION_MISMATCH" if replay else method,reason="No distinct study geometry")
             if agent_route and not selected_control and (execute or replay):
                 if not replay and (not req.get("stop_receipt") or not managed_job.stop_path(root,req["stop_receipt"]).is_file()):
                     return finish("STOP_RECEIPT_UNAVAILABLE")
@@ -592,7 +692,14 @@ def run(path, report, folder, doc, out, finish, execute):
                     return finish("INPUT_CHANGED")
                 point,method = research_agent.respond(root,doc,folder,report,note,out,point,method,
                                                        contract,end,replay)
-                if "construction" in doc and method!="NUMERICAL_REBUILD":
+                if reviewed_design and point:
+                    from .program_author import resolved_point
+                    require(note.get("study_review"),"missing independent study review")
+                    resolved,_=resolved_point(doc,folder,report,dict(note),out,point,method,before_review=True,ranked=[])
+                    if resolved!=point:
+                        return finish("REVISION_MISMATCH" if replay else "HOLD_AGENT_REVIEW",
+                                      reason="Reviewed point does not resolve to a distinct native geometry")
+                elif "construction" in doc and method!="NUMERICAL_REBUILD":
                     from .program_author import resolved_point
                     point,method=resolved_point(doc,folder,report,note,out,point,method)
                 if method=="REEXTRACT_REQUIRED":
@@ -611,6 +718,21 @@ def run(path, report, folder, doc, out, finish, execute):
                 if note["changed_fields"]:
                     note["field"] = note["changed_fields"][0]
             if enabled(doc) and not pivot:
+                if reviewed_design and not (execute or replay):
+                    return finish("RESEARCH_PENDING",reason="Review the distinct design before building")
+                if note.get("study_review"):
+                    routing=note["study_review"]
+                elif reviewed_design:
+                    out["research_summary"]=dict(reviewed=False,asset=stamp,
+                        reason=note.get("agent",{}).get("review_block") or method,
+                        next_check="Resolve the unverified design against the cited evidence")
+                elif learn and method=="NUMERICAL_REBUILD":
+                    routing=dict(hypothesis="The recorded iteration limit truncated the solve",
+                        alternative="The fixed model is not approaching a converged solution",
+                        prediction="Converge beyond the previous cap at unchanged model settings",
+                        falsifier="A further recorded cap leaves the response unresolved",
+                        next_check="Verify native iteration history, saved fields and zero-step reopen",
+                        original_cap=trial["iteration_cap"],proposed_cap=cap)
                 # Replay uses the original finish timestamp, never a fresh clock.
                 note["trial_plan"] = dict(
                     method=method, prior_asset=stamp, deadline_ns=end,
@@ -618,6 +740,11 @@ def run(path, report, folder, doc, out, finish, execute):
                     prediction=routing.get("prediction", "Resolve observed discrepancy: "+method),
                     falsifier=routing.get("falsifier", "Unresolved discrepancy or invalid reopened result"),
                     next_check=routing.get("next_check"))
+                if note.get("study_review") or (learn and method=="NUMERICAL_REBUILD"):
+                    note["trial_plan"].update(routing,point=point,changed_fields=note.get("changed_fields",["iterations"]))
+                    out["trial_basis"]=note["trial_plan"]
+                    out["research_summary"]=dict(note["trial_plan"],prior_scores=trial["scores"],
+                                                 evidence_calls=out.get("agent_calls",[])[-1:] if note.get("study_review") else [])
             if selected_control and point and note.get("implementation"):
                 proposal=note.get("numerical_experiment") or {}
                 out["trial_basis"]=dict(proposal,implementation=note["implementation"],
@@ -630,6 +757,8 @@ def run(path, report, folder, doc, out, finish, execute):
                     note["trial_plan"].update(out["trial_basis"])
             note.update(contract=contract,point=point,method=method)
             record = folder/("decision-"+wf.digest(note)+".json")
+            if replay and learn and rows[len(seen)]["study_decision"]!=wf.digest(note):
+                return finish("REVISION_MISMATCH",reason="different reviewed study decision")
             if replay and not record.is_file():
                 return finish("REVISION_MISMATCH",reason="missing or changed evidence record")
             revision_assets.immutable(record,wf.encode(note).encode())
@@ -665,6 +794,8 @@ def run(path, report, folder, doc, out, finish, execute):
             pool.update(addition)
             if pivot:
                 generated_plans[item["sha256"]]=note["trial_plan"]
+            elif note.get("study_review") or (learn and method=="NUMERICAL_REBUILD"):
+                study_plans[item["sha256"]]=note["trial_plan"]
             if replay:
                 row = rows[len(seen)]
                 if row["input_sha256"]!=item["sha256"]:
@@ -677,37 +808,14 @@ def run(path, report, folder, doc, out, finish, execute):
             if needs_verification:
                 return finish("DIAGNOSE",reason=trial["verification"]["next_action"])
             return finish("EXHAUSTED")
-        if extending:
+        if resume_study:
+            target=item["sha256"]
+            out["estimated_with_reserve_s"]=budget/1e9
+        elif extending:
             out["trial_basis"]=generated_plans[target]
             out["estimated_with_reserve_s"]=budget/1e9
-        elif not auto and enabled(doc) and not extra:
-            from .next_review import prepared_choices
-            choices=prepared_choices(cfg,eligible,seen,out["history"],issues,left,budget,int(reserve*10**9))
-            if not choices:
-                return finish("INSUFFICIENT_TIME",reason="No remaining verified candidate fits the original clock")
-            _,_,budget,_,target=choices[0]
-            if execute and cfg.get("research_agent") is True and trial.get("verification"):
-                if (report["binding"].get("trial_policy_sha256")!=wf.digest(cfg)
-                        or report["binding"].get("verification_sha256")!=wf.digest(verification_plan)):
-                    return finish("REVISION_MISMATCH")
-                from .prepared_review import select
-                try:
-                    frozen=report["binding"].get("repair_source")
-                    source=(root/doc["paper_file"],frozen["paper_sha256"]) if frozen else None
-                    review=select(folder,doc,contract,base,out["history"],choices,eligible,vetoes,source)
-                except (KeyError,ValueError,TypeError,RuntimeError,OSError) as exc:
-                    if managed_job.remaining(end)<=0:
-                        return finish("EXPIRED")
-                    return finish("HOLD_AGENT_REVIEW",reason=str(exc))
-                out["prepared_review"]=review
-                if schemes and review["review"]["decision"]=="VETO":
-                    extra=supplement()
-                    if isinstance(extra,str):
-                        return finish(extra)
-                if not extra and review["review"]["decision"]!="ACCEPT":
-                    return finish("HOLD_AGENT_REVIEW",reason=review["review"]["reason"])
-                target=review["proposal"]["asset"]
-                budget=review["cost_ns"]
+        elif selection:
+            target,budget=selection
             out["estimated_with_reserve_s"]=budget/1e9
             out["trial_basis"]=cfg.get("trial_costs",{}).get(target)
         elif not extra:

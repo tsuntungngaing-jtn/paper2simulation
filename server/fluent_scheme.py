@@ -124,10 +124,14 @@ def check(root,doc,plan,base,rows,contract,record):
     folder=managed_job.binding.get().folder
     seen=[r["input_sha256"] for r in rows]
     old=prepared_review.receipt(folder,contract,seen)
-    require(not old or old["review"]["decision"]=="VETO","changed case hold")
     vetoes=dict(old["vetoes"]) if old else {}
-    key=review_key(folder/"schemes",key,seen,vetoes)
-    review=prepared_review.receipt(folder/"schemes",key,seen,stamp)
+    if old and old["review"]["decision"]=="ACCEPT":
+        review=prepared_review.receipt(folder,contract,seen,stamp)
+        key=wf.digest([key,contract])
+    else:
+        require(not old or old["review"]["decision"]=="VETO","changed case hold")
+        key=review_key(folder/"schemes",key,seen,vetoes)
+        review=prepared_review.receipt(folder/"schemes",key,seen,stamp)
     require(record["context"]==key and review and review==record["review"] and stamp not in vetoes
             and stamp not in review["vetoes"]
             and candidate(root,doc,plan,base,change["field"])==change
@@ -138,7 +142,7 @@ def check(root,doc,plan,base,rows,contract,record):
     return change["item"]
 
 
-def propose(root,doc,plan,base,rows,contract,folder,out,vetoes,budget,execute,source):
+def propose(root,doc,plan,base,rows,contract,folder,out,vetoes,budget,execute,source,prepared=None):
     """Only a registered operator slot can accept new bytes after the paper task is frozen."""
     from . import numerical_verification as nv
     cfg=doc["improvement"]
@@ -146,10 +150,17 @@ def propose(root,doc,plan,base,rows,contract,folder,out,vetoes,budget,execute,so
     old=prepared_review.receipt(folder,contract,seen)
     if old:
         vetoes.update(old["vetoes"])
-        require(old["review"]["decision"]=="VETO","preserve the existing accepted trial or case hold")
+        if old["review"]["decision"]=="ACCEPT" and old["proposal"]["asset"] in (prepared or {}):
+            return None
+        require(old["review"]["decision"]!="HOLD","preserve the existing case hold")
     key=context(doc,contract,[base,*rows])
     directory=folder/"schemes"
     key=review_key(directory,key,seen,vetoes)
+    joint=bool(prepared and (not old or old["review"]["decision"]=="ACCEPT")
+               and not prepared_review.receipt(directory,key,seen))
+    if joint:
+        key=wf.digest([key,contract])
+        directory=folder
     last=out["history"][-1]
     verification=last["verification"]
     require(last["events"]["termination"]=="CONVERGED" and last["events"]["reopen"]=="VERIFIED"
@@ -171,7 +182,17 @@ def propose(root,doc,plan,base,rows,contract,folder,out,vetoes,budget,execute,so
             continue
         if last["scores"].get(spec["qoi"],{}).get("status") not in ("PASS","FAIL"):
             continue
-        change=candidate(root,doc,plan,base,field)
+        try:
+            change=candidate(root,doc,plan,base,field)
+        except (ValueError,OSError,KeyError) as exc:
+            # A late file may still be under construction. Never relax a pin,
+            # replace a reviewed asset, or silently ignore a changed baseline.
+            if ("sha256" in spec or (old and old["review"]["decision"]=="ACCEPT")
+                    or prepared_review.receipt(directory,key,seen)
+                    or cas.fr._hash(root/plan["case"])!=base["input_sha256"]):
+                raise
+            out.setdefault("scheme_exclusions",{})[field]=str(exc)
+            continue
         item=change["item"]
         stamp=item["sha256"]
         require(stamp not in reserved and stamp not in experiments and stamp not in options
@@ -183,10 +204,15 @@ def propose(root,doc,plan,base,rows,contract,folder,out,vetoes,budget,execute,so
         experiments[stamp]=dict(axis="scheme",change=change,parent=base["input_sha256"],prior=prior,
             context=key,scope="Advection scheme sensitivity only. Compare to original parent at fixed mesh. "
             "Never infer mesh convergence or alter physical inputs.")
-    if not options and prepared_review.receipt(directory,key,seen):
+    review_id=contract if joint else key
+    if not options and prepared_review.receipt(directory,review_id,seen):
         return "HOLD_AGENT_REVIEW"
     if not options:
         return None
+    if joint:
+        # The reviewer sees the *same* reopened evidence and remaining budget for
+        # both prepared and newly bound discretizations. No mesh-first queue.
+        options.update(prepared)
     if not execute:
         return "RESEARCH_PENDING"
     from .next_review import prepared_choices
@@ -196,11 +222,13 @@ def propose(root,doc,plan,base,rows,contract,folder,out,vetoes,budget,execute,so
         return "INSUFFICIENT_TIME"
     directory.mkdir(exist_ok=True)
     scoped=dict(doc,numerical_verification=dict(numerical,experiments=experiments))
-    review=prepared_review.select(directory,scoped,key,base,out["history"],choices,options,vetoes,source)
+    review=prepared_review.select(directory,scoped,review_id,base,out["history"],choices,options,vetoes,source)
     out["prepared_review"]=review
     if review["review"]["decision"]!="ACCEPT":
         return "HOLD_AGENT_REVIEW"
     stamp=review["proposal"]["asset"]
+    if joint and stamp in prepared:
+        return None  # The accepted prepared receipt is consumed by the ordinary writer.
     request=wf.read(directory/("options-"+review["request"]+".json"))
     require(request["options"][stamp]["experiment"]==experiments[stamp] and
             request["attempts"]==[prepared_review.response(t) for t in out["history"]],

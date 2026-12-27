@@ -396,6 +396,9 @@ def run(path, execute=False, task=None, *, correction=None, contract=None):
             row["parent_binding"] = correction[2]
             if scheme:
                 row["scheme_trial"]=scheme
+            elif len(correction)==9 and (correction[-1].get("study_review") or
+                    "proposed_cap" in correction[-1].get("trial_plan",{})):
+                row["study_decision"]=digest(correction[-1])
         if base.get("watch_end_tick") is not None:
             row["watch_end_tick"]=managed_job.ceiling(base)
             if time.perf_counter_ns()>=row["watch_end_tick"]:raise TimeoutError("original clock expired")

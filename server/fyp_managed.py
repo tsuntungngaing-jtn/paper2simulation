@@ -229,7 +229,7 @@ def series_evidence(cases,done,current):
 
 
 def dispatch(owner, run):
-    from .fyp import decide
+    from .fyp import decide, retain_expired_evidence
     file = direct(register(owner.root))
     pin = owner.cfg["fyp_sha256"]
     require(sha(file)==pin, "changed FYP register")
@@ -256,6 +256,7 @@ def dispatch(owner, run):
             event.update(owner=owner.key,round_id=frozen["round_id"])
             if event.get("complete"):
                 event["terminal_chain"] = [r["terminal_sha256"] for r in rows]
+                retain_expired_evidence(event,done.get(name),rows)
             done[name] = event
             db.execute("INSERT INTO journal VALUES(?,?,?)",(pin,name,json.dumps(event,allow_nan=False)))
             db.commit()
@@ -288,7 +289,7 @@ def dispatch(owner, run):
                 require(event["complete"] and event["action"]=="EXPIRED_UNMET"
                         and not event["physical_pass"], "unconfirmed parent expiry")
                 return save(dict(event,reserved=True,interrupted_revision_sha256=wf.digest(interrupted),
-                                 preparation="EXPIRED_BEFORE_CREATE",rounds=previous.get("rounds",[])))
+                                 preparation="EXPIRED_BEFORE_CREATE"))
             if status in ("HOLD_RECONCILE","OBSERVE_ORIGINAL"):
                 return dict(state=status,case_complete=False,workflow_complete=False,scientific_pass=False)
             if status or (rows and not retry_preparation and time.time_ns()>=rows[0]["deadline_ns"]):
@@ -297,11 +298,6 @@ def dispatch(owner, run):
                     from .next_review import expired_revision
                     verdict["improvement"]=expired_revision(owner.task,rows)
                 event=decide(rows[0],rows[1:],verdict,time.time_ns())
-                if previous.get("rounds") and not event.get("rounds"):
-                    event["rounds"]=previous["rounds"]
-                if previous.get("verification") and not event.get("verification"):
-                    event["verification"]=previous["verification"]
-                event["previous_reason"]=previous.get("reason")
                 result=save(dict(event,reserved=True))
                 if verdict.get("improvement"):
                     result["native"]=dict(correction=verdict["improvement"])

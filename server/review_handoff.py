@@ -8,6 +8,22 @@ PARENT_KEYS = ("paper", "case_id", "operation_id", "solver", "input_sha256",
                "first_submit_ns", "deadline_ns", "watch_end_tick", "terminal_sha256")
 
 
+def measured_cap(doc,report,row):
+    """Route only a recorded, zero-step reopened study limit to numerical recovery."""
+    cfg=doc.get("improvement",{})
+    events=report["native_events"]
+    cap=(row.get("returned") or {}).get("iteration_limit")
+    return (row.get("solver")=="fluent" and doc.get("study") and "construction" in doc
+            and cfg.get("trial_policy")=="response-v1" and cfg.get("parameter_learning")=="study-v3"
+            and cfg.get("research_agent",True) is True and not cfg.get("corrections")
+            and (doc.get("numerical_verification",{}).get("veto") is False or
+                 "numerical_verification" not in doc)
+            and type(cap) is int and cap>0 and events.get("actual_iterations")==cap
+            and events.get("termination")=="LIMIT_UNCONFIRMED"
+            and events.get("reopen_iterations")=="MEASURED_ZERO"
+            and events.get("save")==events.get("reopen")=="VERIFIED")
+
+
 def review(doc, report, row, execute):
     entry = continuation(doc, report, execute)
     result = dict(entry=entry, native_state=report["native_state"],
@@ -23,12 +39,14 @@ def review(doc, report, row, execute):
         return dict(result, action="RECONCILE_PARENT")
     # A successful parent and an independent stop drill are different processes.
     result["stop_drill"] = "NOT_CHECKED"
-    if row["solver"] == "fluent" and events["termination"] != "CONVERGED":
+    retry=measured_cap(doc,report,row)
+    if row["solver"]=="fluent" and events["termination"]!="CONVERGED" and not retry:
         return dict(result, action="DIAGNOSE_CONVERGENCE")
     if entry != "ENTER_CORRECTION":
         return dict(result, action=entry)
     from .numerical_verification import supported
-    if (not failed and supported(report)) or any(v["status"] not in ("PASS","FAIL") for v in report["metrics"].values()):
+    if not retry and ((not failed and supported(report)) or any(
+            v["status"] not in ("PASS","FAIL") for v in report["metrics"].values())):
         return dict(result, action="DIAGNOSE_READBACK")
     if not all(row.get(k) for k in PARENT_KEYS):
         return dict(result, action="UNBOUND_PARENT")

@@ -40,6 +40,8 @@ def decide(base, rows, result, now, *, doc=None):
             recorded = wf.read(journal)
             if recorded["state"] == state:
                 follow = recorded
+                if not out["next_review"]:
+                    out["next_review"]=recorded.get("next_review")
     trials = follow.get("history", [])
     if follow.get("research_summary"):
         out["research_summary"]=follow["research_summary"]
@@ -73,6 +75,23 @@ def decide(base, rows, result, now, *, doc=None):
         return pending("RECOVER_NUMERICS","same model convergence and verified restart")
     return pending("BLOCKED_REDIAGNOSE",follow.get("reason") or follow.get("actions") or
                    "Recheck saved fields, sections, units and averaging. Need a source-backed untried axis, predicted response and falsifier.")
+
+
+def retain_expired_evidence(event, previous, rows):
+    """Expiry may re-enter without rescoring. Retain only the same managed run's observations."""
+    if (not previous or not event.get("owner") or event.get("action")!="EXPIRED_UNMET"
+            or any(not event.get(k) or previous.get(k)!=event[k]
+                   for k in ("owner","operation","first_submit_ns","deadline_ns"))):
+        return
+    trials=previous.get("rounds") or []
+    if trials and [t.get("asset") for t in trials]!=[r["input_sha256"] for r in rows]:
+        return
+    event["previous_reason"]=previous.get("reason")
+    for key in ("rounds","verification","research_summary","next_review"):
+        if previous.get(key) and not event.get(key):
+            event[key]=previous[key]
+    if event.get("verification"):
+        event.pop("numerical_status",None)
 
 
 def dispatch(run, mode, path, execute, observations, *, owner=None):
@@ -119,6 +138,8 @@ def dispatch(run, mode, path, execute, observations, *, owner=None):
         def save(event):
             if owner is not None:
                 event["owner"]=owner.key
+                if event["action"]=="EXPIRED_UNMET":
+                    retain_expired_evidence(event,done.get(path.name),[base,*rows])
             done[path.name]=event
             db.execute("INSERT INTO journal VALUES(?,?,?)",(pin,path.name,json.dumps(event)))
             db.commit()

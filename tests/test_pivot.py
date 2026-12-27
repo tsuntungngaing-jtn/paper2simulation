@@ -12,7 +12,10 @@ def test_024_sequence_and_004_plateau():
         payload=dict(anchor=h[keep]["point"],eligible=eligible)
         def item(x):
             return proposal(x,field="width",evidence="input:width")
-        point,_,reject=sr.select(answer(item(1.001),item(1.2)),payload,h,dict(evidence_pivot=True))
+        # This synthetic builder resolves width to hundredths. A missing
+        # resolution must not be inferred from a fraction of the search range.
+        point,_,reject=sr.select(answer(item(1.001),item(1.2)),payload,h,
+                                 dict(evidence_pivot=True,resolution={"width":.01}))
         assert reject and point==dict(mesh=keep,width=1.2)
         h[-1]["events"]["reopen"]="UNKNOWN"
         assert not sr.independent(fields,h,"")[0]

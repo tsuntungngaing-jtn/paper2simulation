@@ -64,7 +64,22 @@ def test_one_control_only(tmp_path,change):
         fs.candidate(tmp_path,doc,plan,base,"k/scheme")
 
 
-@pytest.mark.parametrize("decision",["ACCEPT","HOLD","VETO","expired","stale","case_hold","late","two"])
+# Order is chosen by the synthetic researcher, not by the insertion order of the files.
+# A local veto removes only its target. A case hold survives the next workflow_run.
+JOINT = {
+    "transport_first": ("k","mesh","epsilon"),
+    "mesh_first": ("mesh","epsilon","k"),
+    "mesh_over_budget": ("epsilon","k"),
+    "reject_mesh": ("mesh","k","epsilon"),
+    "reject_transport": ("k","mesh","epsilon"),
+    "mixed_transport": ("mesh","epsilon"),
+    "incomplete_transport": ("mesh","epsilon"),
+    "changed_pinned": (),
+    "joint_hold": ("epsilon",),
+}
+
+
+@pytest.mark.parametrize("decision",["ACCEPT","HOLD","VETO","expired","stale","case_hold","late","two",*JOINT])
 def test_workflow_late_trial(tmp_path,monkeypatch,decision):
     root=tmp_path.resolve()
     task=root/"task.json"
@@ -82,13 +97,24 @@ def test_workflow_late_trial(tmp_path,monkeypatch,decision):
                origin="NEW_FROM_PAPER",source="synthetic mesh")
     cfg=dict(prepared=True,corrections=[trial],research_agent=True,trial_policy="response-v1",
              response_schemes={"k/scheme":dict(case="k.cas.h5",qoi="bulk",source="synthetic transport")})
-    if decision in ("two","late"):
+    if decision in ("two","late") or decision in JOINT:
         cfg["response_schemes"]["epsilon/scheme"]=dict(case="e.cas.h5",qoi="bulk",source="synthetic dissipation")
     doc.update(improvement=cfg,revision=dict(authorized=True,reason="numerics",stop_receipt="stop.json"),
                plan="plan.json")
     nv=doc["numerical_verification"]
     nv["builds"][parent]=nv["builds"].pop("grid")
     nv["experiments"]={seed:dict(veto=True)}
+    if decision in JOINT:
+        stamps=dict(mesh=seed,k=build(root/"k.cas.h5",k=1),epsilon=build(root/"e.cas.h5",e=1))
+        if decision=="changed_pinned":
+            cfg["response_schemes"]["k/scheme"]["sha256"]=stamps["k"]
+        nv["builds"][seed]=dict(nv["builds"][parent],mesh="refined slab")
+        nv["experiments"][seed]=dict(veto=False,axis="space",addresses="accuracy/bulk/solution",
+            source=trial["source"],hypothesis="spatial truncation",alternative="transport diffusion",
+            prediction="bulk decreases",falsifier="bulk rises",review="synthetic refinement review")
+        cfg["trial_costs"]={stamp:dict(elapsed_s=14400 if decision=="mesh_over_budget" and key=="mesh" else 2,
+            source="synthetic comparable runs with save and reopen",prediction="bulk decreases",
+            falsifier="bulk rises") for key,stamp in stamps.items()}
     task.write_text(wf.encode(doc))
     original=m.sha(task)
     binding=dict(trial_policy_sha256=wf.digest(cfg),verification_sha256=wf.digest(nv),asset_sha256=parent)
@@ -103,8 +129,22 @@ def test_workflow_late_trial(tmp_path,monkeypatch,decision):
                           check=lambda r,b:None)
     rows=[]
     calls=[]
+    offered=[]
     def consult(payload,until,**kwargs):
         calls.append(payload["role"])
+        if decision in JOINT:
+            if payload["role"]=="propose":
+                offered.append(payload["options"])
+                name=JOINT[decision][len(offered)-1]
+                return dict(asset=stamps[name],hypothesis="spatial error" if name=="mesh" else "transport diffusion",
+                            alternative="boundary error",prediction="bulk decreases",falsifier="bulk rises",
+                            evidence="synthetic",next_check="compare the reopened bulk to the common parent")
+            assert payload["options"]==offered[-1]
+            choice=payload["proposal"]["asset"]
+            verdict="HOLD" if decision=="joint_hold" else "ACCEPT"
+            if decision in ("reject_mesh","reject_transport") and len(offered)==1:
+                verdict="VETO"
+            return dict(asset=choice,decision=verdict,reason="synthetic independent review")
         if payload["role"]=="propose":
             return dict(asset=next(iter(payload["options"])),hypothesis="transport diffusion",
                         alternative="boundary error",prediction="bulk decreases",falsifier="bulk rises",
@@ -117,12 +157,19 @@ def test_workflow_late_trial(tmp_path,monkeypatch,decision):
         if decision=="stale":
             base["terminal_sha256"]="changed"
         record=corrective.verify_release(root,base,child,wf.read(path),wf.read(path)["case_sha256"],correction,rows)
-        assert record["review"]["review"]["decision"]=="ACCEPT"
-        child_row=dict(base,scheme_trial=record,revision_of=parent,metrics=doc["metrics"],
+        child_row=dict(base,revision_of=parent,metrics=doc["metrics"],
                        correction_contract=contract,started_ns=first+10**9,finished_ns=first+2*10**9,
                        plan_sha256=m.lc.fr.content_digest(wf.read(path)))
+        if wf.read(path)["case_sha256"]==seed:
+            assert decision in JOINT and record is None
+            assert correction[-1]["review"]==dict(asset=seed,decision="ACCEPT",reason="synthetic independent review")
+        else:
+            assert record["review"]["review"]["decision"]=="ACCEPT"
+            child_row["scheme_trial"]=record
         child_row.update(saved(root/f"child{len(rows)}",root/wf.read(path)["case"]))
         child_row["readback"]=base["readback"]
+        if decision in JOINT:
+            child_row["readback"]=dict(base["readback"],raw=dict(base["readback"]["raw"],bulk=135-len(rows)))
         rows.append(child_row)
         return dict(state="CLOSED",new_submissions=1)
     monkeypatch.setattr(research_agent,"consult",consult)
@@ -145,6 +192,50 @@ def test_workflow_late_trial(tmp_path,monkeypatch,decision):
         asyncio.run(api.call_tool("workflow_run",dict(operation_id="op",enrollment_sha256=original)))
         return service.future.result()
     try:
+        if decision in JOINT:
+            if decision=="incomplete_transport":
+                (root/"k.cas.h5").write_bytes(b"partial HDF")
+            if decision in ("mixed_transport","changed_pinned"):
+                build(root/"k.cas.h5",k=1,mesh=2)
+            if decision=="changed_pinned":
+                with pytest.raises(ValueError,match="changed frozen scheme"):
+                    submit()
+                assert not calls and not rows and m.sha(task)==original
+                return
+            result=submit()
+            state={"mesh_over_budget":"INSUFFICIENT_TIME","joint_hold":"HOLD_AGENT_REVIEW"}.get(decision,"DIAGNOSE")
+            assert result["state"]==state,result
+            order=JOINT[decision]
+            selected=() if decision=="joint_hold" else order[1:] if decision.startswith("reject_") else order
+            remaining=set(stamps.values())
+            if decision=="mesh_over_budget":
+                remaining.remove(seed)
+            if decision in ("mixed_transport","incomplete_transport"):
+                remaining.remove(stamps["k"])
+                assert result["scheme_exclusions"]["k/scheme"]
+            assert len(offered)==len(order)
+            for option,name in zip(offered,order):
+                assert set(option)==remaining
+                assert all(v["cost_ns"]==2*10**9 for v in option.values())
+                assert all(v["experiment"]["axis"]==("space" if h==seed else "scheme")
+                           for h,v in option.items())
+                remaining.remove(stamps[name])
+            assert [r["input_sha256"] for r in rows]==[stamps[name] for name in selected]
+            assert result["new_submissions"]==len(selected)
+            for i,(name,row) in enumerate(zip(selected,rows)):
+                assert (row["first_submit_ns"],row["deadline_ns"],row["revision_of"])==(first,end,parent)
+                evidence=result["history"][i+1]["verification"]
+                if name=="mesh":
+                    assert "scheme_trial" not in row and "scheme_receipt" not in evidence
+                else:
+                    field=name+"/scheme"
+                    assert evidence["scheme_receipt"]["orders"][field]==1
+                    assert evidence["checks"]["scheme/"+field]["delta"]==-5-i
+            replay=submit()
+            assert replay["state"]==state and replay["new_submissions"]==0
+            assert calls==["propose","review"]*len(order) and len(rows)==len(selected)
+            assert m.sha(task)==original
+            return
         assert submit()["state"]=="DIAGNOSE"
         assert not calls and not rows
         build(root/"k.cas.h5",k=1)

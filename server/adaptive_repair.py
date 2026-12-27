@@ -158,7 +158,7 @@ def inspect_result(root, doc, report, trial):
     return result
 
 
-def propose(doc, report, out, note, policy=None):
+def propose(doc, report, out, note, policy=None, *, legacy_route=False, ranked=None):
     history = out["history"]
     latest = history[-1]
     fields = note["fields"]
@@ -181,7 +181,14 @@ def propose(doc, report, out, note, policy=None):
         note.update(field=changes[0],changed_fields=changes)
         return note,point,"SOURCE_CORRECTION"
     # Fit only comparable, valid results under the same recovered paper constants.
-    valid = [t for t in history if "residuals" in t and
+    from .numerical_verification import supported
+    from .trial_policy import enabled, route
+    learn = (enabled(doc) and not legacy_route and
+             doc["improvement"].get("parameter_learning")=="study-v3")
+    if learn and not supported(latest) and not note.get("numerical_redirect"):
+        return note,None,"DIAGNOSE"
+    valid = [t for t in history if "residuals" in t and supported(t) and
+             fields.keys()<=t["point"].keys() and
              all(t["point"][k]==v for k,v in fixed.items())]
     bounds = {k:v["bounds"] for k,v in fields.items() if k not in fixed}
     if not valid or not bounds or doc.get("diagnosis",{}).get("domain","calibration")!="calibration":
@@ -194,8 +201,7 @@ def propose(doc, report, out, note, policy=None):
     for t in valid:
         if assumption_search.retain(best,t):
             best = t
-    from .trial_policy import enabled, route
-    if (enabled(doc) and "residuals" in latest and not note.get("numerical_redirect")
+    if (not learn and enabled(doc) and "residuals" in latest and not note.get("numerical_redirect")
             and all(fields[k]["action"]=="ASSUMPTION" for k in bounds)):
         point, evidence = route(valid,best,bounds,history,doc["improvement"])
         note["response_policy"] = evidence
@@ -208,13 +214,13 @@ def propose(doc, report, out, note, policy=None):
             ("residuals" in latest or note.get("numerical_redirect")) and
             all(fields[k]["action"]=="ASSUMPTION" for k in bounds)):
         from .pareto_study import choose
-        selection=choose(valid,best,bounds,history,policy=policy)
+        selection=choose(valid,best,bounds,history,policy=policy,ranked=ranked)
         if selection:
             point,method,design=selection
             changed=sorted(k for k in bounds if point[k]!=best["point"][k])
             note.update(field=changed[0],changed_fields=changed,design=design)
             return note,point,method
-        if "property_case" in bounds:
+        if learn or "property_case" in bounds:
             return note,None,"EXHAUSTED"
     if (doc.get("improvement",{}).get("parameter_learning")=="study-v2" and
             "residuals" in latest and all(fields[k]["action"]=="ASSUMPTION" for k in bounds)):

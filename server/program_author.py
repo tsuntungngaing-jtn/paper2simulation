@@ -251,7 +251,7 @@ def complete(spec,target,payload,images,deadline,execute):
     return dict(reading,**spec)
 
 
-def resolved_point(doc,folder,report,note,out,point,method):
+def resolved_point(doc,folder,report,note,out,point,method,*,before_review=False,ranked=None):
     """Skip invalid cells and duplicate voxel layouts without spending a solver submission."""
     if not point:
         return point,method
@@ -266,9 +266,11 @@ def resolved_point(doc,folder,report,note,out,point,method):
     history=out["history"]
     seen={mask(t["point"]) for t in history}
     choices=[point]
-    if method in ("MC_EHVI","qNEHVI","space_filling","protected_minimax","zero_gain_expand"):
+    if ranked is not None:
+        choices.extend(p for p in ranked if p!=point)
+    elif method in ("MC_EHVI","qNEHVI","space_filling","protected_minimax","zero_gain_expand"):
         choices.extend(a["point"] for a in note["design"]["alternatives"] if a["point"]!=point)
-    if method!="SOURCE_CORRECTION" and out["best"] and not note["unresolved"]:
+    if not before_review and method!="SOURCE_CORRECTION" and out["best"] and not note["unresolved"]:
         for k,f in note["fields"].items():
             if f["action"]!="ASSUMPTION" or k not in spec["parameters"] or k=="property_case":
                 continue
@@ -290,8 +292,12 @@ def resolved_point(doc,folder,report,note,out,point,method):
             continue
         if i:
             note["field"]=next(k for k,v in candidate.items() if v!=out["best"]["point"][k])
-            note["agent"]["applied"]=False
-            method="RESOLVED_ALTERNATIVE"
+            if before_review:
+                note["changed_fields"]=sorted(k for k,v in candidate.items() if v!=out["best"]["point"][k])
+            else:
+                note["agent"]["applied"]=False
+                method="RESOLVED_ALTERNATIVE"
         return candidate,method
-    note["agent"]["applied"]=False
+    if not before_review:
+        note["agent"]["applied"]=False
     return None,"NO_RESOLVED_ALTERNATIVE"
