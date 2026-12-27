@@ -40,7 +40,7 @@ def documented_cost(evidence,reserve):
         return math.ceil(seconds*1e9)+reserve
 
 
-def rank_prepared(cfg,pool,seen,history,issues,left,default,reserve):
+def prepared_choices(cfg,pool,seen,history,issues,left,default,reserve):
     """Rank only the existing, hash-checked candidate pool. Costs never grant a release."""
     choices=[]
     last=history[-1]
@@ -57,7 +57,12 @@ def rank_prepared(cfg,pool,seen,history,issues,left,default,reserve):
             continue
         repeated=rejected and item["domain"]==last["method"]
         choices.append((repeated,item["domain"] not in issues,cost,index,stamp))
-    return min(choices) if choices else None
+    return sorted(choices)
+
+
+def rank_prepared(*args,**kwargs):
+    choices=prepared_choices(*args,**kwargs)
+    return choices[0] if choices else None
 
 
 def brief(doc,report,out):
@@ -221,6 +226,9 @@ def attach(folder,doc,report,out,execute):
         packet["research"]=dict(state=status if packet["watch_end_tick"] else "CLOCK_UNVERIFIED")
     packet["record"]=request.name
     out["next_review"]=packet
+    if out.get("prepared_review"):
+        out.setdefault("research_summary",dict(prepared=out["prepared_review"],
+            last_observation=packet["last_scores"],next_check=packet["research"]))
 
 def sealed_history(task):
     """Read sealed ordinary results only. No workflow writes, agent, drill or new budget."""

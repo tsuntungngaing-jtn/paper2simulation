@@ -43,6 +43,25 @@ def decision(out,spec,error):
     out["status"]=SUPPORTED if ok else CONFLICT
 
 
+def flux_signals(plan):
+    """Resolve declared inward reports by face, without touching a submitted plan."""
+    signals=dict(plan.get("signals",{}))
+    for balance_spec in plan.get("balances",{}).values():
+        names=balance_spec.get("native_inward")
+        if not isinstance(names,list):
+            continue
+        for face,key in balance_spec["outward"].items():
+            matches=[name for name in names if signals.get(name,{}).get("selection")==face]
+            if key in signals or len(matches)!=1:
+                continue
+            name=matches[0]
+            native=signals[name]
+            if native.get("normal")=="inward" and "native_report" not in native:
+                signals[key]=dict(native,normal="outward",native_report=name,
+                    expression="-("+native["expression"]+")",sign_source="native_inward / "+native["source"])
+    return dict(plan,signals=signals)
+
+
 def read_from(plan,row,observed):
     def read(key,unit):
         spec=plan["signals"][key]
@@ -59,8 +78,23 @@ def read_from(plan,row,observed):
             observed[key]=dict(spec,computed=si.number(pair["computed"]),reopened=value)
             require(consistent(observed[key]["computed"],value),"inconsistent independently reopened signal")
         elif row["solver"]=="fluent":
-            value=si.number(scalar(rb["raw"],key))
-            observed[key]=dict(spec,reopened=value)
+            if "native_report" in spec:
+                # Fluent flux reports can be positive INTO the control volume.
+                # Bind the original selection explicitly. Never infer sign from
+                # an inlet/outlet name, the measured value, or a target.
+                native=spec["native_report"]
+                original=plan["signals"][native]
+                require("native_report" not in original and text_fields(spec,"frame","sign_source")
+                        and spec.get("normal")=="outward" and original.get("normal") in ("inward","outward")
+                        and unit in set(UNITS.values())
+                        and all(spec[k]==original[k] for k in ("frame","selection","window","unit")),
+                        "inconsistent signed native flux binding")
+                raw=read(native,unit)
+                value=-raw if original["normal"]=="inward" else raw
+                observed[key]=dict(spec,native_value=raw,reopened=value)
+            else:
+                value=si.number(scalar(rb["raw"],key))
+                observed[key]=dict(spec,reopened=value)
         else:
             raise ValueError("no independent report adapter")
         return value
@@ -328,6 +362,8 @@ def assess(doc,row,events,scores,history=()):
         if result["native"]["warnings"]:
             gaps.append("review native warnings")
         result["context"]={k:plan.get(k) for k in ("regime","review","dataset","solution","version")}
+        if row["solver"]=="fluent":
+            plan=flux_signals(plan)
         read=read_from(plan,row,result["observations"])
         build=plan.get("builds",{}).get(asset,{})
         result["build"]=build
@@ -356,6 +392,7 @@ def assess(doc,row,events,scores,history=()):
             check("condition/"+name,spec,condition,read,build,name)
         for key in inventory["required_observations"]:
             if key not in conditions:
+                checks["condition/"+key]=dict(status=UNKNOWN,missing="missing local condition or branch")
                 gaps.append("missing local condition or branch: "+key)
         if "mass" in equations:
             flow=plan.get("flow",{})
@@ -375,6 +412,7 @@ def assess(doc,row,events,scores,history=()):
             gaps.append("identify governing balances and control volumes")
         for equation in equations:
             if not any(b.get("equation")==equation for b in balances.values()):
+                checks.setdefault("balance/"+equation,dict(status=UNKNOWN,missing="missing balance"))
                 gaps.append("missing "+equation+" balance")
         for name,spec in balances.items():
             def control(out,spec,read):

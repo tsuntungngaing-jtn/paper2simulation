@@ -196,6 +196,7 @@ def run(path, report, folder, doc, out, finish, execute):
     seeded = bool(seeds and enabled(doc) and not auto)
     point = {k:v["value"] for k,v in report["binding"].get("adjustable",{}).items()} if auto or seeded else {}
     generated_plans = {}
+    vetoes = {}
     controls = auto and doc.get("controls") and plan["solver"]=="comsol"
     if controls:
         from . import implementation_controls as impl
@@ -245,6 +246,15 @@ def run(path, report, folder, doc, out, finish, execute):
         if seeded and stamp in seeds:
             trial["trial_plan"] = dict(cfg.get("trial_costs",{}).get(stamp,{}),
                                        evidence=pool[stamp][1]["source"])
+            from .prepared_review import receipt
+            try:
+                review=receipt(folder,contract,seen[:-1],stamp)
+            except (KeyError,ValueError,TypeError,OSError) as exc:
+                return finish("REVISION_MISMATCH",reason=str(exc))
+            if review:
+                trial["trial_plan"]["research"]=review
+                vetoes.update(review["vetoes"])
+                out["prepared_review"]=review
         if stamp in generated_plans:
             trial["trial_plan"] = generated_plans[stamp]
             trial["axis"] = generated_plans[stamp]["field"]
@@ -320,7 +330,9 @@ def run(path, report, folder, doc, out, finish, execute):
         if error=="EXTRACTION_REVIEW" or (trial["events"].get("checkpoint_diagnostic") or {}).get("invalid"):
             issues.insert(0,"metric")
         guard = (path,wf.digest(doc),binding,list(seen))
-        extending = seeded and seeds.issubset(seen) and not needs_verification
+        available={h:entry for h,entry in pool.items() if h not in seen and h not in vetoes
+                   and permitted(verification_plan,h,entry[1],trial.get("verification"))}
+        extending = seeded and not available and not needs_verification
         if extending:
             if report["binding"].get("trial_policy_sha256") != wf.digest(cfg):
                 return finish("REVISION_MISMATCH", reason="Changed seed policy")
@@ -626,8 +638,7 @@ def run(path, report, folder, doc, out, finish, execute):
                     return finish("REVISION_MISMATCH")
                 continue
             guard += (folder,report,point,contract,note)
-        eligible={h:entry for h,entry in pool.items() if auto or extending or
-                  permitted(verification_plan,h,entry[1],trial.get("verification"))}
+        eligible=pool if auto or extending else available
         options = [(item["domain"] not in issues, i, h) for h,(i,item,_) in eligible.items() if h not in seen]
         if not options:
             if needs_verification:
@@ -637,11 +648,29 @@ def run(path, report, folder, doc, out, finish, execute):
             out["trial_basis"]=generated_plans[target]
             out["estimated_with_reserve_s"]=budget/1e9
         elif not auto and enabled(doc):
-            from .next_review import rank_prepared
-            ranked=rank_prepared(cfg,eligible,seen,out["history"],issues,left,budget,int(reserve*10**9))
-            if ranked is None:
+            from .next_review import prepared_choices
+            choices=prepared_choices(cfg,eligible,seen,out["history"],issues,left,budget,int(reserve*10**9))
+            if not choices:
                 return finish("INSUFFICIENT_TIME",reason="No remaining verified candidate fits the original clock")
-            _,_,budget,_,target=ranked
+            _,_,budget,_,target=choices[0]
+            if execute and cfg.get("research_agent") is True and trial.get("verification"):
+                if (report["binding"].get("trial_policy_sha256")!=wf.digest(cfg)
+                        or report["binding"].get("verification_sha256")!=wf.digest(verification_plan)):
+                    return finish("REVISION_MISMATCH")
+                from .prepared_review import select
+                try:
+                    frozen=report["binding"].get("repair_source")
+                    source=(root/doc["paper_file"],frozen["paper_sha256"]) if frozen else None
+                    review=select(folder,doc,contract,base,out["history"],choices,eligible,vetoes,source)
+                except (KeyError,ValueError,TypeError,RuntimeError,OSError) as exc:
+                    if managed_job.remaining(end)<=0:
+                        return finish("EXPIRED")
+                    return finish("HOLD_AGENT_REVIEW",reason=str(exc))
+                out["prepared_review"]=review
+                if review["review"]["decision"]!="ACCEPT":
+                    return finish("HOLD_AGENT_REVIEW",reason=review["review"]["reason"])
+                target=review["proposal"]["asset"]
+                budget=review["cost_ns"]
             out["estimated_with_reserve_s"]=budget/1e9
             out["trial_basis"]=cfg.get("trial_costs",{}).get(target)
         else:
