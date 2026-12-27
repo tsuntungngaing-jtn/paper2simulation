@@ -30,6 +30,13 @@ def choose(folder, doc, contract, base, history, choices, prior, paper):
     offered={h:dict(experiment=experiment(plan,h),source=item["source"],cost_ns=cost)
              for h,(item,cost) in choices.items()}
     observed=history[-1]["verification"]
+    # Keep the parent question separate from what the last child actually measured.
+    if len(history)>1:
+        parent=history[0]["verification"]
+        for option in offered.values():
+            address=option["experiment"].get("addresses")
+            if address not in observed["checks"] and address in parent["checks"]:
+                option["parent_check"]=dict(asset=parent["asset"],check=parent["checks"][address])
     packet=dict(contract=contract,attempts=[response(t) for t in history],
                 observations=observed.get("observations"),checks=observed["checks"],
                 metrics=doc["metrics"],regime=plan.get("regime"),options=offered,paper=paper,

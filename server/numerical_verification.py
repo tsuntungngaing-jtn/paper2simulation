@@ -583,10 +583,49 @@ def experiment(plan,stamp):
     return {}
 
 
-def permitted(plan,stamp,item,verification):
+def sibling_gap(plan,stamp,item,history):
+    """Recover only a pending numerical question, never a certificate or a fit."""
+    proposal=experiment(plan,stamp)
+    axis=proposal.get("axis")
+    address=proposal.get("addresses")
+    if (len(history)<2 or item.get("domain")!="numerics" or axis not in NUMERICAL
+            or proposal.get("domain","numerics")!="numerics" or item.get("sha256")!=stamp
+            or not isinstance(address,str)):
+        return False
+    parts=address.split("/",2)
+    if len(parts)!=3 or parts[0]!="accuracy" or parts[1]!=proposal.get("qoi"):
+        return False
+    spec=plan.get("accuracy",{}).get(parts[1],{}).get(parts[2],{})
+    parent=item.get("parent_sha256")
+    series=spec.get("series",[])
+    if (not parent or history[0]["asset"]!=parent or spec.get("axis")!=axis
+            or not isinstance(series,list) or not series or series[0]!=parent or stamp not in series):
+        return False
+    from .science_workflow import digest
+    first=history[0].get("verification") or {}
+    binding=first.get("binding",{})
+    if binding.get("verification")!=digest(plan):
+        return False
+    for index,trial in enumerate(history):
+        evidence=trial.get("verification") or {}
+        asset=trial["asset"]
+        current=evidence.get("binding",{})
+        if (asset==stamp or trial.get("reason") or trial.get("decision") in ("INVALID","HOLD","SUPERSEDED")
+                or evidence.get("asset")!=asset or evidence.get("reopen")!="VERIFIED"
+                or evidence.get("status")!=UNKNOWN or evidence.get("sample",{}).get("asset")!=asset
+                or any(not current.get(k) or current[k]!=binding.get(k)
+                       for k in ("identity","solver","verification"))):
+            return False
+        if index and (asset in series or address in evidence["checks"]):
+            return False
+    check=first["checks"].get(address,{})
+    return check.get("status")==UNKNOWN and check.get("axis")==axis
+
+
+def permitted(plan,stamp,item,verification,*,history=()):
     """An untrusted trial cannot license a fit. Use separately reviewed, frozen experiments."""
     if not verification:
-        return True
+        return not (history and plan)
     proposal=experiment(plan,stamp)
     if not isinstance(plan,dict) or plan.get("veto") is not False or proposal.get("veto") is True:
         return False
@@ -608,7 +647,8 @@ def permitted(plan,stamp,item,verification):
     if verification["status"]==SUPPORTED:
         return proposal.get("axis") in AXES
     if proposal.get("addresses") not in verification["checks"]:
-        return False
+        return bool(history and history[-1].get("verification")==verification
+                    and sibling_gap(plan,stamp,item,history))
     if verification["checks"][proposal["addresses"]]["status"] not in (UNKNOWN,CONFLICT):
         return False
     if item["domain"]=="numerics" and proposal.get("axis") in NUMERICAL:

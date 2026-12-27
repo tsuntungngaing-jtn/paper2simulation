@@ -211,7 +211,8 @@ def attach(folder,doc,report,out,execute):
         packet["untried"]={i["sha256"]:dict(source=i["source"],
             experiment=nv.experiment(doc["numerical_verification"],i["sha256"]),
             eligible_for_review=prior["review"]["decision"]!="HOLD" and i["sha256"] not in packet["vetoes"]
-                and nv.permitted(doc["numerical_verification"],i["sha256"],i,out["verification"]))
+                and nv.permitted(doc["numerical_verification"],i["sha256"],i,out["verification"],
+                                 history=out["history"]))
               for i in doc["improvement"].get("corrections",[]) if i["sha256"] not in used}
     if out.get("verification") or report.get("verification"):
         packet["verification"]=out.get("verification") or report["verification"]

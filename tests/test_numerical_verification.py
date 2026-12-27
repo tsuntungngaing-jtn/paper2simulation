@@ -58,6 +58,45 @@ def review(d,r,e):
     return nv.assess(d,r,e,science_review.evaluate(d["metrics"],r))
 
 
+@pytest.mark.parametrize("fault",["none","parent","used","veto","experiment","qoi","series","axis",
+    "foreign","unverified","conflict","missing","resolved","physical","changed","invalid"])
+def test_review_sibling_does_not_inherit_a_certificate(fault):
+    from server import science_workflow as wf
+    address="accuracy/bulk/wall"
+    item=dict(sha256="wall",domain="numerics",parent_sha256="grid")
+    proposal=dict(veto=False,qoi="bulk",axis="wall_mesh",addresses=address,hypothesis="wall gradient",
+        alternative="iteration drift",prediction="rise",falsifier="fall",source="slab",review="fixture")
+    spec=dict(axis="wall_mesh",series=["grid","wall"])
+    plan=dict(veto=False,experiments=dict(wall=proposal),accuracy=dict(bulk=dict(wall=spec)))
+    if fault=="parent": item["parent_sha256"]="other"
+    if fault=="veto": plan["veto"]=True
+    if fault=="experiment": proposal["veto"]=True
+    if fault=="qoi": proposal["qoi"]="pressure"
+    if fault=="series": spec["series"]=["grid","solver","wall"]
+    if fault=="axis": spec["axis"]="solver"
+    if fault=="physical": item["domain"]="material"
+    def row(asset):
+        v=dict(asset=asset,reopen="VERIFIED",status=nv.UNKNOWN,checks={},sample=dict(asset=asset),
+               binding=dict(verification=wf.digest(plan),identity=["paper","case","op"],solver="comsol"))
+        return dict(asset=asset,decision="VERIFY",verification=v)
+    history=[row("grid"),row("wall" if fault=="used" else "solver")]
+    first,last=[h["verification"] for h in history]
+    if fault!="missing":
+        first["checks"][address]=dict(status=nv.UNKNOWN,axis="wall_mesh")
+    if fault=="resolved": last["checks"][address]=dict(status=nv.SUPPORTED)
+    if fault=="foreign": last["binding"]["identity"][-1]="other"
+    if fault=="unverified": last["reopen"]="NOT_RUN"
+    if fault=="conflict": last["status"]=nv.CONFLICT
+    if fault=="changed": proposal["review"]="different review"
+    if fault=="invalid": history[-1]["decision"]="INVALID"
+    before=wf.digest(history)
+    assert not nv.permitted(plan,"wall",item,{},history=history)
+    assert nv.permitted({},"wall",item,None,history=history)
+    assert not nv.permitted(plan,"wall",item,last)
+    assert nv.permitted(plan,"wall",item,last,history=history)==(fault=="none")
+    assert wf.digest(history)==before and not nv.supported(history[-1])
+
+
 @pytest.mark.parametrize("solver",["comsol","fluent"])
 def test_analytic_slab(solver):
     doc,row,events=fixture(solver)

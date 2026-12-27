@@ -50,7 +50,7 @@ def packet_for(task):
             if k.startswith("condition/")}) for r,t in zip(rows,history,strict=True)])
     packet["untried"]={item["sha256"]:dict(source=item["source"],experiment=nv.experiment(plan,item["sha256"]),
         eligible_for_review="case" not in vetoes and item["sha256"] not in vetoes and
-            nv.permitted(plan,item["sha256"],item,last)) for item in cfg.get("corrections",[])
+            nv.permitted(plan,item["sha256"],item,last,history=history)) for item in cfg.get("corrections",[])
             if item["sha256"] not in seen}
     return packet,doc,rows
 

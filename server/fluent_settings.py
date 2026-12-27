@@ -7,7 +7,11 @@ from . import fluent_round as fr
 
 # Explicitly supported single-phase modes. Do not treat an inactive constant
 # behind a profile, component, target mass-flow or temperature BC as effective.
+MASS_INLET={"flow-spec":"0","frame-of-reference":"0","open-channel?":"#f",
+            "phase-spec":"0","system-coupling?":"#f"}
 MODES={
+    ("mass_flow_inlet","momentum.mass_flow_rate"):("mass-flow","kg/s",MASS_INLET),
+    ("mass_flow_inlet","thermal.total_temperature"):("t0","K",MASS_INLET),
     ("velocity_inlet","momentum.velocity"):("vmag","m/s",{"velocity-spec":"2","frame-of-reference":"0"}),
     ("velocity_inlet","thermal.temperature"):("t","K",{}),
     ("pressure_outlet","momentum.gauge_pressure"):("p","Pa",{"radial?":"#f","avg-press-spec?":"#f",

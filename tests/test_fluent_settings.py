@@ -25,6 +25,64 @@ THREADS="""(39 (19 velocity-inlet feed 1)(
 ZONES=[(19,"feed"),(23,"drain"),(42,"hot")]
 TEMP="readback.json boundaries.velocity_inlet.feed.thermal.temperature"
 
+MASS="""(39 (19 mass-flow-inlet feed 1)(
+ (frame-of-reference . 0)
+ (open-channel? . #f)
+ (phase-spec . 0)
+ (system-coupling? . #f)
+ (flow-spec . 0)
+ (mass-flow (constant . 1.2e-3) (profile "" ""))
+ (mass-flux (constant . 77) (profile "" ""))
+ (t0 (constant . 309) (profile "" ""))
+))
+"""
+INLET="setup.json boundaries.mass_flow_inlet.feed."
+
+
+@pytest.mark.parametrize("field,unit,key,value",[
+    ("momentum.mass_flow_rate","kg/s","mass-flow",.0012),
+    ("thermal.total_temperature","K","t0",309)])
+def test_mass_inlet_mode(field,unit,key,value):
+    def read(block=MASS,units=unit,energy=True):
+        return cas.constant(block,ZONES,INLET+field,units,energy)["reopened"]
+    assert read()==value
+    if unit=="K":
+        with pytest.raises(ValueError):
+            read(energy=False)
+    with pytest.raises(ValueError):
+        read(units="kg")
+    for old,new in (("flow-spec . 0","flow-spec . 1"),("frame-of-reference . 0","frame-of-reference . 1"),
+                    ("open-channel? . #f","open-channel? . #t"),("phase-spec . 0","phase-spec . 1"),
+                    ("system-coupling? . #f","system-coupling? . #t")):
+        with pytest.raises(ValueError):
+            read(MASS.replace(old,new))
+    line=next(s for s in MASS.splitlines() if s.startswith(" ("+key+" "))
+    with pytest.raises(ValueError):
+        read(MASS.replace(line,line.replace('profile ""','profile "inlet"')))
+
+
+def test_mass_inlet_checkpoint(tmp_path):
+    h5py=pytest.importorskip("h5py")
+    path=tmp_path/"result.cas.h5"
+    with h5py.File(path,"w") as f:
+        f["settings/Version"]=[b"24.2"]
+        f["settings/Solver"]=[b"ANSYS_FLUENT"]
+        f["settings/Thread Variables"]=[MASS.encode()]
+        f["settings/Rampant Variables"]=[b"(temperature/solve? #t)"]
+        f["meshes/1/faces/zoneTopology/name"]=[b"feed"]
+        f["meshes/1/faces/zoneTopology/id"]=[19]
+    row=dict(folder=str(tmp_path),input_sha256="base",saved={path.name:cas.fr._hash(path)},readback=dict(pid=42))
+    settings=dict(rate=dict(locator=INLET+"momentum.mass_flow_rate",unit="kg/s"),
+                  total=dict(locator=INLET+"thermal.total_temperature",unit="K"))
+    plan=dict(builds=dict(base=dict(settings=settings)),conditions={k:dict(role="input",
+        effective="setting_"+k,unit=s["unit"]) for k,s in settings.items()})
+    observations={}
+    assert cas.bind(plan,row,observations)==dict(setting_rate=.0012,setting_total=309)
+    assert observations["setting_rate"]["solution_reader_pid"]==42
+    with h5py.File(path,"a") as f:
+        f["settings/Thread Variables"][0]=MASS.replace("309","310").encode()
+    assert cas.bind(plan,row,{})==dict(setting_rate=None,setting_total=None)
+
 
 @pytest.mark.parametrize("field,unit,value",[
     ("velocity_inlet.feed.momentum.velocity","m/s",1.8),

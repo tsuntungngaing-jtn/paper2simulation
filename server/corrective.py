@@ -370,7 +370,7 @@ def run(path, report, folder, doc, out, finish, execute):
             issues.insert(0,"metric")
         guard = (path,wf.digest(doc),binding,list(seen))
         available={h:entry for h,entry in pool.items() if h not in seen and h not in vetoes
-                   and permitted(verification_plan,h,entry[1],trial.get("verification"))}
+                   and permitted(verification_plan,h,entry[1],trial.get("verification"),history=out["history"])}
         def supplement():
             from .fluent_scheme import propose
             require(report["binding"].get("trial_policy_sha256")==wf.digest(cfg)

@@ -80,7 +80,7 @@ JOINT = {
 
 
 @pytest.mark.parametrize("decision",["ACCEPT","HOLD","VETO","expired","stale","case_hold","late","two",
-                                     "no_seed","study_no_seed",*JOINT])
+                                     "no_seed","study_no_seed","siblings",*JOINT])
 def test_workflow_late_trial(tmp_path,monkeypatch,decision):
     root=tmp_path.resolve()
     task=root/"task.json"
@@ -105,6 +105,18 @@ def test_workflow_late_trial(tmp_path,monkeypatch,decision):
     nv=doc["numerical_verification"]
     nv["builds"][parent]=nv["builds"].pop("grid")
     nv["experiments"]={seed:dict(veto=True)}
+    if decision=="siblings":
+        del cfg["response_schemes"]
+        second=build(root/"local.cas.h5",mesh=3)
+        cfg["corrections"].append(dict(trial,case="local.cas.h5",sha256=second))
+        nv["accuracy"]["bulk"]={}
+        for h,axis in ((seed,"space"),(second,"local_mesh")):
+            nv["builds"][h]=dict(nv["builds"][parent],mesh=axis)
+            nv["accuracy"]["bulk"][axis]=dict(series=[parent,h],method="sensitivity",axis=axis,
+                unit="K",window="steady",definition="mean",next_check="resolve gradient")
+            nv["experiments"][h]=dict(veto=False,axis=axis,qoi="bulk",addresses="accuracy/bulk/"+axis,
+                source=trial["source"],hypothesis="truncation",alternative="stopping",
+                prediction="bulk falls",falsifier="bulk rises",review="synthetic")
     if decision in ("no_seed","study_no_seed"):
         del cfg["corrections"]
         nv["experiments"]={}
@@ -139,6 +151,13 @@ def test_workflow_late_trial(tmp_path,monkeypatch,decision):
     offered=[]
     def consult(payload,until,**kwargs):
         calls.append(payload["role"])
+        if decision=="siblings":
+            options=payload["options"]
+            assert set(options)==({second} if rows else {seed,second})
+            if rows:
+                assert "accuracy/bulk/local_mesh" not in payload["checks"]
+                assert options[second]["parent_check"]["asset"]==parent
+                assert options[second]["parent_check"]["check"]["status"]=="NEEDS_EVIDENCE"
         if decision in JOINT:
             if payload["role"]=="propose":
                 offered.append(payload["options"])
@@ -167,7 +186,9 @@ def test_workflow_late_trial(tmp_path,monkeypatch,decision):
         child_row=dict(base,revision_of=parent,metrics=doc["metrics"],
                        correction_contract=contract,started_ns=first+10**9,finished_ns=first+2*10**9,
                        plan_sha256=m.lc.fr.content_digest(wf.read(path)))
-        if wf.read(path)["case_sha256"]==seed:
+        if decision=="siblings":
+            assert record is None and correction[-1]["review"]["decision"]=="ACCEPT"
+        elif wf.read(path)["case_sha256"]==seed:
             assert decision in JOINT and record is None
             assert correction[-1]["review"]==dict(asset=seed,decision="ACCEPT",reason="synthetic independent review")
         else:
@@ -204,6 +225,16 @@ def test_workflow_late_trial(tmp_path,monkeypatch,decision):
         asyncio.run(api.call_tool("workflow_run",dict(operation_id="op",enrollment_sha256=original)))
         return service.future.result()
     try:
+        if decision=="siblings":
+            result=submit()
+            assert result["state"]=="DIAGNOSE" and result["new_submissions"]==2,result
+            assert [r["input_sha256"] for r in rows]==[seed,second]
+            assert all((r["revision_of"],r["first_submit_ns"],r["deadline_ns"])==(parent,first,end) for r in rows)
+            assert result["best"] is None and all(t["decision"]=="VERIFY" for t in result["history"])
+            assert "accuracy/bulk/space" not in result["verification"]["checks"]
+            assert submit()["new_submissions"]==0 and calls==["propose","review"]*2
+            assert m.sha(task)==original
+            return
         if decision in JOINT:
             if decision=="incomplete_transport":
                 (root/"k.cas.h5").write_bytes(b"partial HDF")
