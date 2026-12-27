@@ -58,6 +58,19 @@ def review(d,r,e):
     return nv.assess(d,r,e,science_review.evaluate(d["metrics"],r))
 
 
+@pytest.mark.parametrize("solver",["comsol","fluent"])
+def test_analytic_slab(solver):
+    doc,row,events=fixture(solver)
+    verified=review(doc,row,events)
+    assert verified["status"]==nv.SUPPORTED,verified
+    assert verified["bulk_re"]=="NOT_APPLICABLE"
+    assert verified["checks"]["accuracy/bulk/solution"]["absolute_error"]==0
+    if solver=="comsol":
+        assert not verified["native"]["native_converged_reported"]
+    events["reopen"]="NOT_VERIFIED"
+    assert review(doc,row,events)["status"]==nv.UNKNOWN
+
+
 @pytest.mark.parametrize("fault",["none","thermal","flow","reuse","missing","alias","changed","window"])
 def test_held_out_same_solution(tmp_path,fault):
     from server.rng_closure import render
@@ -129,19 +142,6 @@ def test_wall_matching_scope_and_heat_normalization():
     plan["conditions"]["thermal"]["quantity"]="system_k_w"
     r["readback"]["quantities"]["signed_shear"]=dict(computed=-1,reopened=-1)
     assert review(d,r,e)["status"]==nv.UNKNOWN
-
-
-@pytest.mark.parametrize("solver",["comsol","fluent"])
-def test_analytic_slab(solver):
-    doc,row,events=fixture(solver)
-    verified=review(doc,row,events)
-    assert verified["status"]==nv.SUPPORTED,verified
-    assert verified["bulk_re"]=="NOT_APPLICABLE"
-    assert verified["checks"]["accuracy/bulk/solution"]["absolute_error"]==0
-    if solver=="comsol":
-        assert not verified["native"]["native_converged_reported"]
-    events["reopen"]="NOT_VERIFIED"
-    assert review(doc,row,events)["status"]==nv.UNKNOWN
 
 
 @pytest.mark.parametrize("fault",["source","regime","wrong-target","paper","face","sign","missing","veto",

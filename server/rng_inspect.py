@@ -108,8 +108,8 @@ def inspect(path,pin,output):
         cfg=json.loads(path.read_text(encoding="utf-8-sig"))
         require(cfg["host"]==socket.gethostname() and cfg["action"]=="INSPECT_UNSOLVED"
                 and cfg["authorization_ref"].strip() and cfg["operation_id"].strip(),"wrong inspection scope")
-        seconds=cfg["timeout_s"]
-        require(type(seconds) is int and seconds>0,"bounded host timeout required")
+        if "timeout_s" in cfg:
+            require(type(cfg["timeout_s"]) is int and cfg["timeout_s"]>0,"bounded host timeout required")
         root=standalone.discover(os.environ.get("COMSOL_ROOT") or cfg["root"])
         require(root==Path(cfg["root"]).resolve(strict=True),"use the host COMSOL_ROOT")
         version=list(standalone.version(root))
@@ -128,8 +128,10 @@ def inspect(path,pin,output):
                     compiler_sha256=standalone.sha(compiler[0] if len(compiler)==1 else compiler[2]),
                     recipe_sha256=hashlib.sha256(code.encode()).hexdigest(),version=version,
                     submissions=0,first_submit_ns=None,scientific_pass="NOT_RUN",workers={})
-        end=time.monotonic()+seconds
+        # Explicit shared limits stay shared. Otherwise use the original host worker limit.
+        shared_end=time.monotonic()+cfg["timeout_s"] if "timeout_s" in cfg else None
         def launch(stage):
+            end=shared_end if shared_end is not None else time.monotonic()+standalone.WORKER_TIMEOUT_S
             def release(pid):
                 reason=standalone.resources(standalone.observe(),pid)
                 require(not reason,reason)

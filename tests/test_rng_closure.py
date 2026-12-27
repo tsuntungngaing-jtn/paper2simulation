@@ -93,7 +93,9 @@ class Closure(unittest.TestCase):
         routes = {"sst":AVAILABLE}
         self.assertEqual(rng.choose(routes),"investigate:comsol-equations")
         routes["comsol-equations"] = AVAILABLE
-        self.assertEqual(rng.choose(routes),"benchmark")
+        self.assertEqual(rng.choose(routes),"comsol-equations")
+        self.assertEqual(rng.match(dict(routes,fluent=AVAILABLE),
+                                   dict(solver="fluent",viscous="rng-ke"),None),"fluent")
         routes["comsol-equations"] = dict(AVAILABLE,benchmark="PASS")
         self.assertEqual(rng.choose(routes),"benchmark")
         self.assertEqual(rng.choose(dict(routes,fluent=AVAILABLE)),"fluent")

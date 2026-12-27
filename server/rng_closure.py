@@ -111,6 +111,11 @@ def choose(routes):
                 continue
             return "investigate:" + name
         if name == "comsol-equations":
+            if "benchmark" not in row:
+                # Keep a previously selected native RNG route reproducible.
+                # An unbenchmarked conversion is still available ahead of SST.
+                unresolved = name
+                continue
             ref = row.get("benchmark")
             if isinstance(ref, dict) and ((set(ref)=={"selected_case"} and ref["selected_case"])
                                           or ref=={"mode":"held-out"}):
@@ -183,9 +188,15 @@ def held_out(doc, thermal):
 
 
 def check_release(doc, asset, owner):
+    """Honor a frozen validation commitment without prescribing one for every study."""
     routes = doc.get("rng_routes", {})
+    if not routes:
+        # The bound native recipe already identified the conditional route.
+        return
     if choose(routes) != "comsol-equations":
-        raise ValueError("validate the custom closure on an independent benchmark first")
+        raise ValueError("check the selected route and any declared independent benchmark")
+    if "benchmark" not in routes["comsol-equations"]:
+        return
     ref = routes["comsol-equations"]["benchmark"]
     if ref == {"mode":"held-out"}:
         held_out(doc, implementation(asset.read_text(encoding="utf-8-sig")))

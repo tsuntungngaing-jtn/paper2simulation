@@ -16,7 +16,7 @@ def test_unsolved_probe_real_job_and_reopen(tmp_path,monkeypatch):
     source=tmp_path/"probe.json"
     source.write_text(json.dumps(dict(host=socket.gethostname(),action="INSPECT_UNSOLVED",
         authorization_ref="fixture",operation_id="probe",root=str(tmp_path),version=[6,3],
-        timeout_s=30,parameters=parameters())))
+        parameters=parameters())))
     child="""import pathlib,sys
 assert input()=='START'
 f=pathlib.Path('unsolved.mph')
@@ -36,7 +36,7 @@ pathlib.Path(stage+'.txt').write_text('tree')
     assert result["state"]=="UNSOLVED_TREE_REOPENED"
 
 
-@pytest.mark.parametrize("controls",[False,True,"reverted","lost","lost_pid","first","personal","held-out"])
+@pytest.mark.parametrize("controls",[False,True,"reverted","lost","lost_pid","first","personal","held-out","no-reference"])
 def test_fyp_managed(tmp_path,monkeypatch,request,controls):
     parent=tmp_path/"round"
     parent.mkdir()
@@ -103,14 +103,14 @@ temp="115" if "(10[W/(m^2*K)])*(T-300[K])" in source else "131" if "9500[W/m^2]"
             assert ctx["history"][-1]["decision"]=="REVERT"
         return dict(diagnosis="missing mechanism",next_check="balance",trials=[proposal])
     monkeypatch.setattr(research_agent,"consult",decide)
-    if controls in ("personal","held-out"):
+    if controls in ("personal","held-out","no-reference"):
         import json
         from pathlib import Path
         from scripts import managed_queue
         routes={k:dict(unavailable=True,source="synthetic unsupported route")
                 for k in ("comsol-equations","openfoam","fluent")}
         routes["sst"]=dict(scope=True,version=True,adapter=True,source="synthetic conversion")
-        if controls=="held-out":
+        if controls in ("held-out","no-reference"):
             from server.rng_closure import render
             for key in ("revision","improvement","controls","ordinary_recovery"):
                 t.doc.pop(key,None)
@@ -121,6 +121,9 @@ temp="115" if "(10[W/(m^2*K)])*(T-300[K])" in source else "131" if "9500[W/m^2]"
                 held_out=dict(wake=dict(field="flow",method="reference",unit="m/s",window="steady",
                     definition="mean speed",reference_source="separate experiment",value=1,
                     independence="unscored profile",matching_conditions="fixture")))
+            if controls=="no-reference":
+                routes["comsol-equations"].pop("benchmark")
+                t.doc["numerical_verification"].pop("held_out")
         t.doc["rng_routes"]=routes
         t.doc["metrics"]["bulk"]["reference"]=130
         put(t.task,t.doc)
@@ -151,12 +154,15 @@ temp="115" if "(10[W/(m^2*K)])*(T-300[K])" in source else "131" if "9500[W/m^2]"
         queued=asyncio.run(api.call_tool("workflow_run",args))
         assert json.loads(queued[0].text)["state"]=="QUEUED_ONLY"
         result=service.future.result()
-        if controls=="held-out":
+        if controls in ("held-out","no-reference"):
             assert result["state"]=="BLOCKED_REDIAGNOSE",result
             assert not result["scientific_pass"] and not result["case_complete"]
             verification=result["case"]["verification"]
             assert verification["paper_scores"]["bulk"]["status"]=="PASS"
-            assert verification["checks"]["held_out/wake"]["status"]=="NEEDS_EVIDENCE"
+            if controls=="held-out":
+                assert verification["checks"]["held_out/wake"]["status"]=="NEEDS_EVIDENCE"
+            else:
+                assert "held_out/wake" not in verification["checks"]
         else:
             assert result["state"]=="CONDITIONAL_PASS",result
             assert result["scientific_pass"] and not result["direct_reproduction_pass"]

@@ -14,6 +14,7 @@ from scripts.check_comsol_java import compile_worker, java_environment, sources,
 from .java_local import Job
 
 GIB = 1024**3
+WORKER_TIMEOUT_S = 300
 
 
 def sha(path):
@@ -245,7 +246,7 @@ def run_heat(root=None, check_only=False):
                     report.setdefault("workers",{})[stage]=pid
                     report["state"]="RUNNING"
                     save()
-                owned(cmd+["StandaloneComsol",stage],folder,env,folder/(stage+".log"),300,release)
+                owned(cmd+["StandaloneComsol",stage],folder,env,folder/(stage+".log"),WORKER_TIMEOUT_S,release)
 
             lifecycle(folder,report,launch,save)
             events = (folder/"events.log").read_text()

@@ -100,8 +100,9 @@ In a trusted Windows host context with existing authorization to use the
 installation for inspection, pin a local JSON file. Include `action`
 `INSPECT_UNSOLVED`, `host` (socket hostname), `operation_id`,
 `authorization_ref` (existing scope only), `root` (absolute Multiphysics
-directory), `version` (four file-version integers), positive integer
-`timeout_s` for the two workers and `parameters` as above. Use the
+directory), `version` (four file-version integers) and `parameters` as above.
+Omit `timeout_s` to use the standalone host's existing worker timeout.
+An explicit positive integer still limits the two workers together. Use the
 installation's javac or its unique Eclipse batch compiler. An explicit
 COMSOL_ROOT must match. Use a new output directory.
 
@@ -196,8 +197,10 @@ the existing frozen scientific task. Record findings under `comsol-equations`,
 For an applicable route record `scope`, `version`, `adapter` as true based
 on the current assignment, actual host version and verified runner. These
 are review findings and confer no permissions. Investigate missing evidence
-without asking again for an unchanged grant. Choose the COMSOL finding's
-`benchmark` from the evidence already within scope.
+without asking again for an unchanged grant. A conditional study can start
+without an independent benchmark when the physics review permits it.
+Omit `benchmark` when none is part of the study. Preserve any frozen
+validation commitments. Independent evidence can take these forms.
 
 - **Same case** uses `{"mode":"held-out"}`. Freeze independent, matched,
   unscored observations in `numerical_verification.held_out` keyed by actual
@@ -222,9 +225,9 @@ without asking again for an unchanged grant. Choose the COMSOL finding's
 - **Previously archived benchmark** keeps the absolute benchmark `task`,
   `task_sha256`, last `terminal_sha256` and archived `verification` object.
 
-If the custom benchmark is missing, pursue a supported native RNG route.
-Do not assume a native runner exists or declare SST eligible merely because
-the custom evidence is missing. Continue design and source checks.
+Report the unverified closure separately from the conditional paper score.
+Check supported native RNG routes in parallel. Missing evidence alone
+cannot establish native availability or SST eligibility.
 
 ## Matching surfaces and power scope
 

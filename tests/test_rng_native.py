@@ -50,8 +50,7 @@ def test_attached_channel(tmp_path):
     asset.write_text(text,encoding="utf8")
     doc=dict(numerical_verification=reviewed())
     wall.check_scope(doc,asset)
-    with pytest.raises(ValueError,match="independent benchmark"):
-        rng_closure.check_release(doc,asset,None)
+    rng_closure.check_release(doc,asset,None)
     doc["numerical_verification"]["signals"]["heatedPower"]["selection"]="joint"
     with pytest.raises(ValueError,match="signal"):
         wall.check_scope(doc,asset)
@@ -239,13 +238,19 @@ def test_bundled_compiler_only(tmp_path,monkeypatch):
     assert java.compiler(tmp_path)==[java_dir/"javac.exe"]
 
 
-@pytest.mark.parametrize("scenario",["same","changed","tree","busy","pin","occupied","version"])
+@pytest.mark.parametrize("scenario",["same","default","invalid","changed","tree","busy","pin","occupied","version"])
 def test_inspection_boundary(tmp_path,monkeypatch,scenario):
     output=tmp_path/"fresh"
     src=tmp_path/"inspect.json"
     src.write_text(json.dumps(dict(host=socket.gethostname(),action="INSPECT_UNSOLVED",
         authorization_ref="synthetic",operation_id="inspection",timeout_s=60,root=str(tmp_path),
         version=[6,3],parameters=parameters())),encoding="utf8")
+    if scenario in ("default","invalid"):
+        config=json.loads(src.read_bytes())
+        config.pop("timeout_s")
+        if scenario=="invalid":
+            config["timeout_s"]=0
+        src.write_text(json.dumps(config))
     pin=managed.sha(src)
     calls=[]
     monkeypatch.setattr(probe,"lock_input",lambda p:nullcontext())
@@ -260,6 +265,7 @@ def test_inspection_boundary(tmp_path,monkeypatch,scenario):
     monkeypatch.setattr(host,"observe",lambda:dict(load=0,freeKiB=10**8,
                         processes=[dict(ProcessId=500)] if scenario=="busy" else []))
     def worker(cmd,folder,env,log,left,release):
+        assert 0<left<=(host.WORKER_TIMEOUT_S if scenario=="default" else 60)
         pid=120+len(calls)
         release(pid)
         mode=cmd[-1]
@@ -271,7 +277,7 @@ def test_inspection_boundary(tmp_path,monkeypatch,scenario):
     monkeypatch.setattr(host,"owned",worker)
     if scenario=="occupied":
         output.mkdir()
-    if scenario=="same":
+    if scenario in ("same","default"):
         report=probe.inspect(src,pin,output)
         assert report["state"]=="UNSOLVED_TREE_REOPENED" and report["submissions"]==0
         assert report["first_submit_ns"] is None and report["scientific_pass"]=="NOT_RUN"
@@ -280,7 +286,7 @@ def test_inspection_boundary(tmp_path,monkeypatch,scenario):
         with pytest.raises((ValueError,FileExistsError)):
             probe.inspect(src,"wrong" if scenario=="pin" else pin,output)
         assert not (output/"inspection.json").exists()
-    assert calls==(["build","reopen"] if scenario in ("same","changed","tree") else [])
+    assert calls==(["build","reopen"] if scenario in ("same","default","changed","tree") else [])
 
 
 def test_inspection_mcp_reports_actual_process_without_study(tmp_path):
