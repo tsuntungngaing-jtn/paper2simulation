@@ -8,7 +8,7 @@ from test_case_revision import synthetic_stop
 from server import discovery, java_study_stop, research_agent
 
 
-@pytest.mark.parametrize("controls",[False,True,"reverted","lost","lost_pid","first","personal"])
+@pytest.mark.parametrize("controls",[False,True,"reverted","lost","lost_pid","first","personal","held-out"])
 def test_fyp_managed(tmp_path,monkeypatch,request,controls):
     parent=tmp_path/"round"
     parent.mkdir()
@@ -75,17 +75,29 @@ temp="115" if "(10[W/(m^2*K)])*(T-300[K])" in source else "131" if "9500[W/m^2]"
             assert ctx["history"][-1]["decision"]=="REVERT"
         return dict(diagnosis="missing mechanism",next_check="balance",trials=[proposal])
     monkeypatch.setattr(research_agent,"consult",decide)
-    if controls=="personal":
+    if controls in ("personal","held-out"):
         import json
         from pathlib import Path
         from scripts import managed_queue
         routes={k:dict(unavailable=True,source="synthetic unsupported route")
                 for k in ("comsol-equations","openfoam","fluent")}
         routes["sst"]=dict(scope=True,version=True,adapter=True,source="synthetic conversion")
+        if controls=="held-out":
+            from server.rng_closure import render
+            for key in ("revision","improvement","controls","ordinary_recovery"):
+                t.doc.pop(key,None)
+            routes["comsol-equations"]=dict(routes["sst"],benchmark={"mode":"held-out"})
+            t.recipe.write_text(render("void build(Model m){/*p2s:rng-build*/} void verifyTree(Model m){/*p2s:rng-verify*/}"))
+            t.doc["numerical_verification"]=dict(review="synthetic review",veto=False,
+                signals=dict(wake=dict(unit="m/s",selection="plane",expression="u",window="steady")),
+                held_out=dict(wake=dict(field="flow",method="reference",unit="m/s",window="steady",
+                    definition="mean speed",reference_source="separate experiment",value=1,
+                    independence="unscored profile",matching_conditions="fixture")))
         t.doc["rng_routes"]=routes
         t.doc["metrics"]["bulk"]["reference"]=130
         put(t.task,t.doc)
-        t.f.write(dict(case_id="Re300",operation_id="new300",recipe="recipe.java",root=str(root),viscous="sst"))
+        t.f.write(dict(case_id="Re300",operation_id="new300",recipe="recipe.java",root=str(root),
+                       viscous="sst" if controls=="personal" else "rng-ke"))
         case=dict(directory=root.name,case_id="Re300",operation_id="new300",task=t.task.name,
                   task_sha256=m.sha(t.task),admission="first-managed-v1",never_submitted=True,
                   reference=dict(case_id="Re300",source="fixture",metrics_sha256=m.wf.digest(t.doc["metrics"])))
@@ -111,8 +123,15 @@ temp="115" if "(10[W/(m^2*K)])*(T-300[K])" in source else "131" if "9500[W/m^2]"
         queued=asyncio.run(api.call_tool("workflow_run",args))
         assert json.loads(queued[0].text)["state"]=="QUEUED_ONLY"
         result=service.future.result()
-        assert result["state"]=="CONDITIONAL_PASS",result
-        assert result["scientific_pass"] and not result["direct_reproduction_pass"]
+        if controls=="held-out":
+            assert result["state"]=="BLOCKED_REDIAGNOSE",result
+            assert not result["scientific_pass"] and not result["case_complete"]
+            verification=result["case"]["verification"]
+            assert verification["paper_scores"]["bulk"]["status"]=="PASS"
+            assert verification["checks"]["held_out/wake"]["status"]=="NEEDS_EVIDENCE"
+        else:
+            assert result["state"]=="CONDITIONAL_PASS",result
+            assert result["scientific_pass"] and not result["direct_reproduction_pass"]
         with pytest.raises(ValueError,match="existing history"):
             prepare()
         row,=m.campaign.ledger_rows(t.task)

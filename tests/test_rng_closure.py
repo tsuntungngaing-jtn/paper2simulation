@@ -96,6 +96,8 @@ class Closure(unittest.TestCase):
         self.assertEqual(rng.choose(routes),"benchmark")
         routes["comsol-equations"] = dict(AVAILABLE,benchmark="PASS")
         self.assertEqual(rng.choose(routes),"benchmark")
+        self.assertEqual(rng.choose(dict(routes,fluent=AVAILABLE)),"fluent")
+        self.assertEqual(rng.choose(dict(routes,openfoam=AVAILABLE)),"openfoam")
         routes["comsol-equations"] = ABSENT
         self.assertEqual(rng.choose(routes),"investigate:openfoam")
         routes["fluent"] = AVAILABLE
@@ -110,6 +112,29 @@ class Closure(unittest.TestCase):
         self.assertEqual(rng.match(routes,dict(solver="fluent",viscous="sst"),None),"sst")
         routes["sst"] = dict(AVAILABLE,scope=False)
         self.assertEqual(rng.choose(routes),"investigate:sst")
+
+    def test_selected_reference_is_derived_only_from_a_completed_predecessor(self):
+        cases={"wind":dict(task="independent.json",task_sha256="pinned"),"paper":{}}
+        event=dict(physical_pass=True,complete=True,action="CONDITIONAL_PASS",
+                   terminal_chain=["a","b"],verification={"fixture":1})
+        def resolve(name,**change):
+            return rng.preceding_reference(Path("round"),cases,{"wind":dict(event,**change)},"paper",name)
+        ref=resolve("wind")
+        self.assertEqual(ref["terminal_sha256"],"b")
+        self.assertEqual(ref["task_sha256"],"pinned")
+        for bad in (dict(action="EXPIRED_UNMET"),dict(physical_pass=False),dict(verification={}),
+                    dict(terminal_chain=[]),dict(complete=False)):
+            with self.assertRaises(ValueError):
+                resolve("wind",**bad)
+        for name in ("paper","other"):
+            with self.assertRaises(ValueError):
+                resolve(name)
+        doc={"rng_routes":{"comsol-equations":dict(AVAILABLE,benchmark={"selected_case":"wind"})}}
+        with self.assertRaisesRegex(ValueError,"managed queue"):
+            rng.check_release(doc,None,None)
+        with patch.object(rng,"verify_benchmark") as verify:
+            rng.check_release(doc,None,MagicMock(rng_reference=ref))
+            verify.assert_called_once_with(ref,None)
 
     def test_fluent_prepared_readback(self):
         settings = MagicMock()

@@ -306,6 +306,17 @@ def dispatch(owner, run):
                 if verdict.get("improvement"):
                     result["native"]=dict(correction=verdict["improvement"])
                 return result
+            if not rows or retry_preparation:
+                routes=wf.read(owner.task).get("rng_routes",{})
+                ref=routes.get("comsol-equations",{}).get("benchmark")
+                if isinstance(ref,dict) and set(ref)=={"selected_case"}:
+                    from .rng_closure import preceding_reference, choose
+                    if choose(routes)=="comsol-equations":
+                        try:
+                            owner.rng_reference=preceding_reference(file.parent,cases,done,name,ref["selected_case"])
+                        except ValueError as exc:
+                            return dict(state="HOLD_PREPARATION",reason=str(exc),case_complete=False,
+                                        workflow_complete=False,scientific_pass=False)
             if not rows:
                 save(dict(action="RESERVED",complete=False,reserved=True))
                 db.execute("BEGIN IMMEDIATE")

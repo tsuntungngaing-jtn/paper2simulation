@@ -106,15 +106,19 @@ def choose(routes):
         if sourced and row.get("unavailable") is True:
             continue
         if not sourced or not all(row.get(key) is True for key in ("scope", "version", "adapter")):
-            if name in ("openfoam", "fluent"):
+            if name != "sst":
                 unresolved = unresolved or "investigate:" + name
                 continue
             return "investigate:" + name
         if name == "comsol-equations":
             ref = row.get("benchmark")
+            if isinstance(ref, dict) and ((set(ref)=={"selected_case"} and ref["selected_case"])
+                                          or ref=={"mode":"held-out"}):
+                return name
             if not isinstance(ref, dict) or not all(ref.get(k) for k in (
                     "task", "task_sha256", "terminal_sha256", "verification")):
-                return "benchmark"
+                unresolved = "benchmark"
+                continue
         return name
     return "no-supported-route"
 
@@ -124,6 +128,69 @@ def implementation(recipe):
         if MODEL in recipe and all(part in recipe for part in blocks(thermal)):
             return thermal
     raise ValueError("missing or changed RNG equations or readback")
+
+
+def preceding_reference(parent, cases, done, current, name):
+    """Resolve a frozen dependency from the current queue's audited journal only."""
+    if name not in cases or list(cases).index(name) >= list(cases).index(current):
+        raise ValueError("benchmark must precede this case in the frozen selection")
+    event = done.get(name, {})
+    if (event.get("complete") is not True or event.get("physical_pass") is not True
+            or event.get("action") not in ("PASS", "CONDITIONAL_PASS")
+            or not event.get("terminal_chain") or not event.get("verification")):
+        raise ValueError("no completed independent benchmark evidence in this round")
+    case = cases[name]
+    return dict(task=str(parent/name/case["task"]), task_sha256=case["task_sha256"],
+                terminal_sha256=event["terminal_chain"][-1], verification=event["verification"])
+
+
+def held_out(doc, thermal):
+    """Require a different observable and an independent reference, never a fitting target."""
+    from .numerical_verification import text_fields
+    from .scientific_readback import number
+    plan = doc.get("numerical_verification") or {}
+    refs = plan.get("held_out", {})
+    if (doc.get("rng_benchmark") or plan.get("veto") is not False
+            or not text_fields(plan,"review") or not isinstance(refs,dict)):
+        raise ValueError("need independently reviewed held-out validation")
+    metrics = doc["metrics"]
+    scored = {v.get("key",k) for k,v in metrics.items()} | set(metrics)
+    scored.update(s["report"] for v in metrics.values() for s in v.get("inputs",{}).values())
+    sources = {v["source"].strip().casefold() for v in metrics.values() if v.get("source")}
+    def locator(signal):
+        return tuple(signal.get(k) for k in ("expression","selection","window"))
+    used = {locator(plan["signals"][k]) for k in scored if k in plan["signals"]}
+    required = {"flow","thermal"} if thermal else {"flow"}
+    for key, spec in refs.items():
+        signal = plan["signals"][key]
+        if (spec.get("field") not in ("flow","thermal") or key in scored
+                or str(spec.get("reference_source")).strip().casefold() in sources
+                or spec.get("method") not in ("analytic","manufactured","reference")
+                or not text_fields(spec,"independence","matching_conditions","reference_source","unit","definition")
+                or locator(signal) in used
+                or not text_fields(signal,"expression","selection","window")
+                or signal.get("unit") != spec["unit"] or signal["window"]!=spec.get("window")):
+            raise ValueError("independent unscored reference with matching units required")
+        used.add(locator(signal))
+        number(spec["value"])
+        required.discard(spec["field"])
+    if required:
+        raise ValueError("missing held-out fields: " + ", ".join(sorted(required)))
+
+
+def check_release(doc, asset, owner):
+    routes = doc.get("rng_routes", {})
+    if choose(routes) != "comsol-equations":
+        raise ValueError("validate the custom closure on an independent benchmark first")
+    ref = routes["comsol-equations"]["benchmark"]
+    if ref == {"mode":"held-out"}:
+        held_out(doc, implementation(asset.read_text(encoding="utf-8-sig")))
+        return
+    if set(ref)=={"selected_case"}:
+        ref = getattr(owner, "rng_reference", None)
+        if not ref:
+            raise ValueError("resolve benchmark through the frozen managed queue")
+    verify_benchmark(ref, asset)
 
 
 def verify_benchmark(ref, asset):

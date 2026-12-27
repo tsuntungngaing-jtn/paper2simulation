@@ -71,6 +71,30 @@ def condition(out,spec,read,build,name):
     role=spec["role"]
     out.update(role=role,unit=spec["unit"])
     require(role in ("response","input","realization"),"unknown condition role")
+    if spec.get("kind") in ("equilibrium_wall","resistance"):
+        require(role=="realization","compare an independent implementation readback")
+        key=spec["quantity"]
+        if spec["kind"]=="equilibrium_wall":
+            units={"shear":"Pa","epsilon":"m^2/s^3","thermal_resistance":"m^2*K/W"}
+            require(text_fields(spec,"wall_basis","attachment_basis"),"justify the local wall treatment")
+            inputs=dict(distance="m",k="m^2/s^2",rho="kg/m^3",mu="Pa*s",speed="m/s",
+                        cmu="1",kappa="1",E="1")
+            if key=="thermal_resistance":
+                inputs.update(cp="J/(kg*K)",conductivity="W/(m*K)",prt="1")
+            values={k:read(spec[k],unit) for k,unit in inputs.items()}
+            forward=read(spec["signed_shear"],"Pa")>0
+            expected=si.equilibrium_wall(**values,attached=spec.get("attached") is True and forward)
+        else:
+            units={"unit_k_w":"K/W","system_k_w":"K/W"}
+            require(text_fields(spec,"power_basis"),"resolve the measured power scope")
+            expected=si.resistance(peak_k=read(spec["peak"],"K"),inlet_k=read(spec["inlet"],"K"),
+                power_w=read(spec["power"],"W"),equivalent_units=spec.get("equivalent_units"))
+        out["diagnostics"]=expected
+        require(out["unit"]==units[key] and key in expected,expected.get("missing","unresolved units or scope"))
+        actual=read(spec["observed"],out["unit"])
+        out.update(actual=actual,expected=expected[key],delta=actual-expected[key])
+        decision(out,spec,out["delta"])
+        return
     if spec.get("kind")=="bulk_re":
         require(spec.get("definition")=="constant_property_bulk","supply the problem-specific Reynolds definition")
         require(out["unit"]=="1","dimensionless Reynolds number required")
@@ -349,6 +373,21 @@ def assess(doc,row,events,scores,history=()):
             if item["status"] not in (SUPPORTED,"OBSERVED"):
                 gaps.append(name+": "+str(item.get("missing") or item.get("basis",{}).get("next_check")))
 
+        if uses_held_out(doc):
+            from .rng_closure import held_out, implementation
+            from .clinic_approval import sha
+            from pathlib import Path
+            recipe=Path(row["folder"])/"NativeRecipe.java"
+            try:
+                require(row["solver"]=="comsol" and sha(recipe)==asset,"changed closure recipe")
+                held_out(doc,implementation(recipe.read_text(encoding="utf-8-sig")))
+            except OSError as exc:
+                raise ValueError("missing native benchmark recipe") from exc
+            def compare(out,test,key):
+                value=read(key,test["unit"])
+                accuracy(out,test,key,test["unit"],[dict(values={key:value})])
+            for key,spec in plan["held_out"].items():
+                check("held_out/"+key,spec,compare,key)
         conditions=plan.get("conditions",{})
         if not conditions or not any(c.get("role")=="input" for c in conditions.values()):
             gaps.append("verify a prescribed setting, reviewed recipe and actual field")
@@ -466,6 +505,15 @@ def assess(doc,row,events,scores,history=()):
     return result
 
 
+def uses_held_out(doc):
+    routes=doc.get("rng_routes",{})
+    ref=routes.get("comsol-equations",{}).get("benchmark")
+    if ref=={"mode":"held-out"}:
+        from .rng_closure import choose
+        return choose(routes)=="comsol-equations"
+    return False
+
+
 def supported(report):
     return "verification" not in report or (report.get("verification") or {}).get("status")==SUPPORTED
 
@@ -552,6 +600,7 @@ def archive_matches(doc,base,rows,verification):
         key=wf.digest(list(local_cases.identity(base)[:2]))[:24]
         pin=wf.read(root/".paper2simu-science"/key/"submitted.json")
         if (wf.digest(pin)!=base["science_snapshot_sha256"] or pin["metrics"]!=doc["metrics"]
+                or ("rng_sources" in pin and pin["rng_sources"]!=wf.digest(doc.get("rng_routes")))
                 or pin["verification_sha256"]!=wf.digest(doc["numerical_verification"])):
             return False
         out=dict(history=[],best=None)

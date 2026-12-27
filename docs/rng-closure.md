@@ -58,8 +58,9 @@ The offline tests compare the source against decaying homogeneous turbulence
 η = 4.38 and a spatially varying manufactured transport operator. Test
 roundoff and integration tolerances apply only to these arithmetic checks.
 
-For native verification use a separate authorized benchmark task with
-`rng_benchmark: true`, the same generated closure and thermal mode, and
+Independence concerns the reference data and physical conditions. Use an
+existing authorized comparison where possible. For a distinct benchmark
+use `rng_benchmark: true`, the same generated closure and thermal mode, and
 independent `numerical_verification.accuracy` references for its outputs.
 Use the existing managed runner, save and independently reopen. Compare
 velocity, reattachment and near-wall observables for a matched separated
@@ -77,11 +78,65 @@ the existing frozen scientific task. Record findings under `comsol-equations`,
 For an applicable route record `scope`, `version`, `adapter` as true based
 on the current assignment, actual host version and verified runner. These
 are review findings and confer no permissions. Investigate missing evidence
-without asking again for an unchanged grant. The COMSOL finding's `benchmark`
-contains the absolute benchmark `task`, `task_sha256`, last `terminal_sha256`
-and the archived `verification` object. The workflow rechecks the terminal,
-independent reader and verification against the ledger before production
-release. Model preparation and benchmark execution need no prior benchmark result.
+without asking again for an unchanged grant. Choose the COMSOL finding's
+`benchmark` from the evidence already within scope.
+
+- **Same case** uses `{"mode":"held-out"}`. Freeze independent, matched,
+  unscored observations in `numerical_verification.held_out` keyed by actual
+  native signal names. Use the existing reference accuracy schema, including
+  `definition`, `unit`, `window`, `value`, `reference_source`, `matching_conditions`,
+  `independence`, method, applicability and justified budget targeting
+  `held_out/SIGNAL`. Use `field` equal to `flow` and, for thermal coupling,
+  include a separate `thermal` observation. Check that the source is independent
+  of calibration and scoring and that it tests the closure under review.
+  A prescribed inlet, algebraic consistency check or another geometry's data
+  cannot validate a wake. The references are known before submission. The
+  computed values come only from the independently reopened solution.
+  Absent measurements, unsupported tolerances and conflicts affect numerical
+  verification, corrective eligibility and archive replay. They do not change
+  the paper score or create a second submission.
+- **Earlier selected case** uses `{"selected_case":"BENCHMARK_DIRECTORY"}`
+  for a benchmark already covered by the same frozen ordered selection.
+  The managed queue resolves its task hash and completed journal evidence,
+  then replays the actual terminal and independent readback. Never add a
+  case to a frozen selection, relabel the paper as a benchmark, copy its
+  solution, or create a new budget for an existing operation.
+- **Previously archived benchmark** keeps the absolute benchmark `task`,
+  `task_sha256`, last `terminal_sha256` and archived `verification` object.
+
+If the custom benchmark is missing, pursue a supported native RNG route.
+Do not assume a native runner exists or declare SST eligible merely because
+the custom evidence is missing. Continue design and source checks.
+
+## Matching surfaces and power scope
+
+Use `python -m server.scientific_readback INPUT_JSON` to calculate diagnostics.
+Bind the matching signals in the reviewed numerical conditions to test actual
+reopened fields. Use `role=realization`, the independently measured `observed`
+signal, its unit and the usual condition budget. These diagnostics cannot
+substitute for an independent reference.
+
+- `kind=equilibrium_wall` uses local positive SI `distance,k,rho,mu,speed,cmu,kappa,E`
+  and a signed streamwise shear `signed_shear`. Record `wall_basis`,
+  `attachment_basis` and whether `attached` applies. Distance is the actual
+  wall-to-matching-surface distance. Use local k and the wall model's own
+  constants. Inlet seeds are inappropriate substitutes. With u* = Cμ^¼ √k,
+  y+ = ρ u* y/μ and U+ = ln(E y+)/κ, compare the traction magnitude
+  `shear` (Pa) to ρ u* |Ut|/U+ and `epsilon` (m²/s³) to u*³/(κy).
+  See [OpenFOAM wall viscosity](https://cpp.openfoam.org/v12/nutkWallFunctionFvPatchScalarField_8C_source.html)
+  and [dissipation](https://cpp.openfoam.org/v12/epsilonWallFunctionFvPatchScalarField_8C_source.html).
+  For `quantity=thermal_resistance` (m² K/W) add `cp,conductivity,prt` and
+  compare the temperature jump per unit heat flux to T+/(ρ cp u*) using
+  [Jayatilleke](https://cpp.openfoam.org/v12/alphatJayatillekeWallFunctionFvPatchScalarField_8C_source.html).
+  The log branch requires y+ above the upper intersection with the relevant
+  linear law. Outside that branch, at reversal or in non-equilibrium flow,
+  retain the gap and resolve the near-wall model independently. Checking
+  values does not impose traction or heat coupling on a native boundary.
+- `kind=resistance` uses `peak,inlet,power` report keys (K, K, W),
+  `power_basis` and `quantity=unit_k_w` or `system_k_w` (K/W). Include a
+  sourced `equivalent_units` count only for identical, equally powered
+  repeated domains. Report both values when justified. Preserve the original
+  denominator and never select it by proximity to a target.
 
 ## Native alternatives and conditional conclusion
 

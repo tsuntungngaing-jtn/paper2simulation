@@ -58,6 +58,79 @@ def review(d,r,e):
     return nv.assess(d,r,e,science_review.evaluate(d["metrics"],r))
 
 
+@pytest.mark.parametrize("fault",["none","thermal","flow","reuse","missing","alias","changed","window"])
+def test_held_out_same_solution(tmp_path,fault):
+    from server.rng_closure import render
+    from server.clinic_approval import sha
+    d,r,e=fixture()
+    code=tmp_path/"NativeRecipe.java"
+    code.write_text(render("void build(Model m){/*p2s:rng-build*/} void verifyTree(Model m){/*p2s:rng-verify*/}",True))
+    r.update(folder=str(tmp_path),input_sha256=sha(code))
+    d["rng_routes"]={"comsol-equations":dict(scope=True,adapter=True,version=True,
+                     source="synthetic",benchmark={"mode":"held-out"})}
+    plan=d["numerical_verification"]
+    plan["builds"][r["input_sha256"]]=plan["builds"].pop("grid")
+    plan["held_out"]={}
+    for name,field,unit,value in (("speed","flow","m/s",2),("surface","thermal","K",91)):
+        plan["signals"][name]=signal(unit,name)
+        plan["held_out"][name]=criterion("held_out/"+name,unit,.02,field=field,method="reference",
+            value=value,definition=name,window="steady",reference_source="independent fixture",
+            independence="never used for fitting",matching_conditions="same fixture")
+        v=value+int(fault==field)
+        r["readback"]["quantities"][name]=dict(computed=v,reopened=v)
+    if fault=="reuse": plan["held_out"]["speed"]["reference_source"]=d["metrics"]["bulk"]["source"]
+    if fault=="missing": plan["held_out"].pop("surface")
+    if fault=="alias": plan["signals"]["bulk"]=dict(plan["signals"]["surface"],source="other label")
+    if fault=="changed": code.write_text("different")
+    if fault=="window": plan["held_out"]["speed"]["window"]="peak"
+    result=review(d,r,e)
+    expected=nv.SUPPORTED if fault=="none" else nv.CONFLICT if fault in ("flow","thermal") else nv.UNKNOWN
+    assert result["status"]==expected,result
+    assert set(result["paper_scores"])=={"bulk"}
+    if fault=="none":
+        assert result["checks"]["held_out/speed"]["actual"]==2
+        assert result["checks"]["held_out/surface"]["actual"]==91
+
+
+def test_wall_matching_scope_and_heat_normalization():
+    from server.scientific_readback import equilibrium_wall,resistance
+    import math
+    inputs=dict(distance=.01,k=4,rho=1,mu=.0001,speed=8,cmu=1/16,kappa=.4,E=10,
+                cp=1000,conductivity=.1,prt=1)
+    result=equilibrium_wall(**inputs,attached=True)
+    assert result["y_plus_k"]==100 and result["epsilon"]==250
+    assert result["shear"]==pytest.approx(8*.4/math.log(1000))
+    assert result["thermal_resistance"]==pytest.approx(math.log(1000)/400)
+    assert "shear" not in equilibrium_wall(**inputs,attached=False)
+    assert "shear" not in equilibrium_wall(**dict(inputs,distance=.0001),attached=True)
+    assert "thermal_resistance" not in equilibrium_wall(**dict(inputs,conductivity=10),attached=True)
+    with pytest.raises(ValueError):
+        equilibrium_wall(**dict(inputs,distance=0),attached=True)
+    assert "system_k_w" not in resistance(peak_k=312,inlet_k=300,power_w=2)
+    assert resistance(peak_k=312,inlet_k=300,power_w=2,equivalent_units=3)["system_k_w"]==2
+    d,r,e=fixture()
+    plan=d["numerical_verification"]
+    fields=dict(inputs,signed_shear=result["shear"],peak=312,inlet=300,power=2,reported=2)
+    units=dict(distance="m",k="m^2/s^2",rho="kg/m^3",mu="Pa*s",speed="m/s",cmu="1",kappa="1",
+               E="1",signed_shear="Pa",peak="K",inlet="K",power="W",reported="K/W")
+    for key,unit in units.items():
+        plan["signals"][key]=signal(unit,key)
+        r["readback"]["quantities"][key]=dict(computed=fields[key],reopened=fields[key])
+    plan["conditions"]["stress"]=criterion("condition/stress","Pa",.01,role="realization",
+        kind="equilibrium_wall",quantity="shear",attached=True,wall_basis="fixture smooth wall",
+        attachment_basis="fixture attached flow",observed="signed_shear",signed_shear="signed_shear",
+        **{k:k for k in inputs})
+    plan["conditions"]["thermal"]=criterion("condition/thermal","K/W",.01,role="realization",
+        kind="resistance",quantity="system_k_w",power_basis="three identical repeats",equivalent_units=3,
+        observed="reported",peak="peak",inlet="inlet",power="power")
+    assert review(d,r,e)["status"]==nv.SUPPORTED
+    plan["conditions"]["thermal"]["quantity"]="unit_k_w"
+    assert review(d,r,e)["status"]==nv.CONFLICT
+    plan["conditions"]["thermal"]["quantity"]="system_k_w"
+    r["readback"]["quantities"]["signed_shear"]=dict(computed=-1,reopened=-1)
+    assert review(d,r,e)["status"]==nv.UNKNOWN
+
+
 @pytest.mark.parametrize("solver",["comsol","fluent"])
 def test_analytic_slab(solver):
     doc,row,events=fixture(solver)

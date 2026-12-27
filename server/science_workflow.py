@@ -351,11 +351,11 @@ def run(path, execute=False, built=False, *, supplement=None):
         and native["state"] in ("NOT_STARTED", "FAILED")
     )
     if execute and can_start:
+        if "rng_route" in binding and (doc.get("numerical_verification") or {}).get("veto") is True:
+            raise ValueError("independent numerical veto remains active")
         if binding.get("rng_route") == "comsol-equations":
-            from .rng_closure import choose, verify_benchmark
-            if choose(doc.get("rng_routes", {})) != "comsol-equations":
-                raise ValueError("validate the custom closure on an independent benchmark first")
-            verify_benchmark(doc["rng_routes"]["comsol-equations"]["benchmark"], asset)
+            from .rng_closure import check_release
+            check_release(doc, asset, owner)
         from contextlib import nullcontext
         permit=nullcontext()
         if planning:
