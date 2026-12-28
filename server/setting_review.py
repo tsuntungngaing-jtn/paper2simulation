@@ -2,7 +2,7 @@
 from pathlib import Path
 import argparse
 import time
-from . import campaign, managed_job, next_review, numerical_verification as nv
+from . import campaign, managed_job, next_review
 from . import prepared_review, science_workflow as wf
 from .revision_assets import immutable
 
@@ -48,10 +48,7 @@ def packet_for(task):
             **prepared_review.response(t),settings={k:v for k,v in t["verification"]["observations"].items()
             if k.startswith("setting_")},conditions={k:v for k,v in t["verification"]["checks"].items()
             if k.startswith("condition/")}) for r,t in zip(rows,history,strict=True)])
-    packet["untried"]={item["sha256"]:dict(source=item["source"],experiment=nv.experiment(plan,item["sha256"]),
-        eligible_for_review="case" not in vetoes and item["sha256"] not in vetoes and
-            nv.permitted(plan,item["sha256"],item,last,history=history)) for item in cfg.get("corrections",[])
-            if item["sha256"] not in seen}
+    packet["untried"]=next_review.untried(doc,history,vetoes)
     return packet,doc,rows
 
 

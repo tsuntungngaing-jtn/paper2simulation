@@ -98,6 +98,11 @@ def brief(doc,report,out):
     verification=last.get("verification") or report.get("verification") or {}
     for gap in verification.get("gaps",[]):
         check("numerics",gap,"Independent reopened evidence resolves this specific gap under the frozen budget.")
+    if any(gap.startswith("balance/") and "momentum" in gap.lower() for gap in verification.get("gaps",[])):
+        check("momentum","Recover the velocity vector and signed momentum flux on every control surface. "
+              "Include static pressure, viscous and applicable turbulent traction once, wall reactions, "
+              "sources and storage. Record missing components and the face normals.",
+              "A partial flux or an outlet pressure setting cannot establish momentum closure.")
     text=str(doc.get("metrics",{})).casefold()
     if re.search(r"pressure|delta_p|\bdp\b|压降|压差|darcy|friction|摩擦",text):
         check("flow","Compare signed inlet flux with whole-device flow times the documented domain fraction. Check symmetry before scaling.",
@@ -155,11 +160,35 @@ def brief(doc,report,out):
         next_owner="A01/A03",new_round_requires_explicit_scope=True)
 
 
+def untried(doc,history,vetoes):
+    """Keep an evidence question distinct from a trial eligible for release review."""
+    from . import numerical_verification as nv
+    cfg=doc["improvement"]
+    plan=doc["numerical_verification"]
+    last=history[-1]["verification"]
+    used={t["asset"] for t in history}
+    result={}
+    for item in cfg.get("corrections",[]):
+        h=item["sha256"]
+        if h in used:
+            continue
+        open_review="case" not in vetoes and h not in vetoes
+        eligible=open_review and nv.permitted(plan,h,item,last,history=history)
+        result[h]=dict(source=item["source"],experiment=nv.experiment(plan,h),
+            eligible_for_review=eligible,diagnostic_only=not eligible and open_review and
+                nv.diagnostic_candidate(plan,h,item,last,history=history),
+            cost_evidence=cfg.get("trial_costs",{}).get(h))
+    return result
+
+
 def dispatch(packet,doc):
     """Two isolated, non-executing consultations. Never feed replies to the release path."""
     from . import research_agent
     end=packet["deadline_ns"]
     fields=["hypothesis","evidence","prediction","falsifier","next_check","reason"]
+    diagnostic={h for h,v in packet.get("untried",{}).items() if v.get("diagnostic_only")}
+    if diagnostic:
+        fields+=["asset","alternative"]
     schema=dict(type="object",additionalProperties=False,required=fields,
                 properties={k:dict(type="string") for k in fields})
     results=[]
@@ -178,6 +207,15 @@ def dispatch(packet,doc):
                      "from field observations. Identify a discriminating new mechanism or an eligible unused "
                      "asset by exact hash. Retain vetoes. State what independent evidence would be needed "
                      "to revisit them. Never treat a new hypothesis as an authorized input.")
+        if diagnostic:
+            prompt+=(" Select one diagnostic_only hash in asset for evidence collection, or NONE if "
+                     "unsupported. Review the same hash independently. Compare competing mechanisms "
+                     "against parent-relative changes, actual iterations and cost evidence. Specify "
+                     "a buildable single change, affected observable, predicted direction, falsifier, "
+                     "and the missing source or saved-field measurement to acquire first. An unchanged "
+                     "iteration count does not demonstrate tighter solver accuracy. Distinguish "
+                     "a boundary setpoint, a face average and uncertainty of a difference. "
+                     "These hypotheses cannot change the frozen case or authorize an input fit.")
         if "numerical_followup" in packet:
             prompt+=(" Use the latest independently reopened evidence and prior prediction. Identify the "
                      "unresolved check and affected quantity. Compare a saved-field diagnostic with an "
@@ -187,6 +225,10 @@ def dispatch(packet,doc):
         payload=dict(role=role,diagnosis=packet,metrics=doc.get("metrics",{}),prior=results)
         try:
             answer=research_agent.consult(payload,until,prompt=prompt,schema=schema,watch_end_tick=tick)
+            if diagnostic and (answer.get("asset") not in diagnostic|{"NONE"}
+                    or (results and answer["asset"]!=results[0]["answer"]["asset"])
+                    or answer["hypothesis"].strip()==answer["alternative"].strip()):
+                raise ValueError("unbound diagnostic hypothesis")
             if (time.time_ns()>=until or time.perf_counter_ns()>=tick or managed_job.remaining(end)<=0 or set(answer)!=set(fields)
                     or any(not isinstance(v,str) or not v.strip() or len(v)>1800 for v in answer.values())):
                 raise ValueError("invalid or late review")
@@ -202,18 +244,16 @@ def attach(folder,doc,report,out,execute):
             or not trial_policy.requested(doc) or out.get("next_review")):
         return
     packet=brief(doc,report,out)
-    if out.get("prepared_review"):
-        from . import numerical_verification as nv, prepared_review
-        prior=out["prepared_review"]
-        packet["vetoes"]=prior["vetoes"]
+    if (out.get("prepared_review") or (out["state"]=="DIAGNOSE" and out.get("history")
+            and out["history"][-1].get("verification") and doc.get("numerical_verification")
+            and doc.get("improvement",{}).get("corrections"))):
+        from . import prepared_review
+        prior=out.get("prepared_review") or {}
+        packet["vetoes"]=dict(prior.get("vetoes",{}))
+        if prior.get("review",{}).get("decision")=="HOLD":
+            packet["vetoes"]["case"]=prior["review"]
         packet["trials"]=[prepared_review.response(t) for t in out["history"]]
-        used={t["asset"] for t in out["history"]}
-        packet["untried"]={i["sha256"]:dict(source=i["source"],
-            experiment=nv.experiment(doc["numerical_verification"],i["sha256"]),
-            eligible_for_review=prior["review"]["decision"]!="HOLD" and i["sha256"] not in packet["vetoes"]
-                and nv.permitted(doc["numerical_verification"],i["sha256"],i,out["verification"],
-                                 history=out["history"]))
-              for i in doc["improvement"].get("corrections",[]) if i["sha256"] not in used}
+        packet["untried"]=untried(doc,out["history"],packet["vetoes"])
     if out.get("verification") or report.get("verification"):
         packet["verification"]=out.get("verification") or report["verification"]
     cfg=doc.get("improvement",{})
@@ -257,8 +297,8 @@ def attach(folder,doc,report,out,execute):
     out["next_review"]=packet
     if "numerical_followup" in packet and "research_summary" in out:
         out["research_summary"]=dict(out["research_summary"],numerical_followup=packet["research"])
-    if out.get("prepared_review"):
-        out.setdefault("research_summary",dict(prepared=out["prepared_review"],
+    if "untried" in packet:
+        out.setdefault("research_summary",dict(prepared=out.get("prepared_review"),
             last_observation=packet["last_scores"],next_check=packet["research"]))
 
 def sealed_history(task):

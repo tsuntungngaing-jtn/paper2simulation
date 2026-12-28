@@ -110,7 +110,7 @@ def read_from(plan,row,observed):
     return read
 
 
-def condition(out,spec,read,build,name):
+def condition(out,spec,read,build,name,solver=None):
     role=spec["role"]
     out.update(role=role,unit=spec["unit"])
     require(role in ("response","input","realization"),"unknown condition role")
@@ -133,7 +133,7 @@ def condition(out,spec,read,build,name):
         if "mass" in spec:
             out["measured_mass_in_kg_s"]=read(spec["mass"],"kg/s")*(-1 if spec["normal"]=="outward" else 1)
     else:
-        if role=="input":
+        if role=="input" or solver=="fluent":
             require(not str(spec.get("observed","")).startswith("setting_"),"setting reused as measured response")
         actual=read(spec["observed"],out["unit"])
     out["actual"]=actual
@@ -418,13 +418,28 @@ def assess(doc,row,events,scores,history=()):
             except ERRORS as exc:
                 item.update(status=UNKNOWN,missing=str(exc))
             if item["status"] not in (SUPPORTED,"OBSERVED"):
-                gaps.append(name+": "+str(item.get("missing") or item.get("basis",{}).get("next_check")))
+                reason=str(item.get("missing") or spec.get("next_check"))
+                # A CAS pressure datum, an outlet field and the drop between two
+                # taps are three different quantities even when all are in Pa.
+                if fn is condition and spec.get("role")=="input" and row["solver"]=="fluent":
+                    setting=result["observations"].get(spec.get("effective"),{})
+                    if setting.get("field")=="momentum.gauge_pressure":
+                        field=result["observations"].get(spec.get("observed"),{})
+                        if "effective" in item:
+                            item["setting_minus_recipe_pa"]=item["stage_errors"][1]
+                            if field.get("selection")==setting["selection"]:
+                                item["field_minus_setting_pa"]=item["actual"]-item["effective"]
+                        reason+=". Check the reopened outlet face, gauge datum and averaging against the CAS."
+                        if plan.get("flow",{}).get("pressure_drop"):
+                            reason+=(" Bound pressure-drop uncertainty separately using both frozen tap reports "
+                                     "and their common reference.")
+                gaps.append(name+": "+reason)
 
         conditions=plan.get("conditions",{})
         if not conditions or not any(c.get("role")=="input" for c in conditions.values()):
             gaps.append("verify a prescribed setting, reviewed recipe and actual field")
         for name,spec in conditions.items():
-            check("condition/"+name,spec,condition,read,build,name)
+            check("condition/"+name,spec,condition,read,build,name,row["solver"])
         for key in inventory["required_observations"]:
             if key not in conditions:
                 checks["condition/"+key]=dict(status=UNKNOWN,missing="missing local condition or branch")
@@ -583,6 +598,43 @@ def experiment(plan,stamp):
     return {}
 
 
+def _reviewed(proposal):
+    return (proposal.get("veto") is False
+            and text_fields(proposal,"hypothesis","alternative","prediction","falsifier","review","source")
+            and not proposal["prediction"].strip().startswith("Resolve observed discrepancy:")
+            and proposal["falsifier"].strip()!="Unresolved discrepancy or invalid reopened result"
+            and proposal["hypothesis"].strip()!=proposal["alternative"].strip())
+
+
+def diagnostic_candidate(plan,stamp,item,verification,*,history=()):
+    """A frozen physical hypothesis can inform evidence collection. Never a release or a fit."""
+    proposal=experiment(plan,stamp)
+    domain=item.get("domain")
+    axes={"geometry":"geometry","material":"material","flow":"boundary","thermal":"boundary"}
+    if (not history or not verification or history[-1].get("verification")!=verification
+            or verification.get("status")!=UNKNOWN or plan.get("veto") is not False
+            or domain not in axes or proposal.get("domain")!=domain or proposal.get("axis")!=axes[domain]
+            or not _reviewed(proposal) or not text_fields(proposal,"qoi","addresses")
+            or item.get("origin")!="NEW_FROM_PAPER" or not text_fields(item,"source","parent_sha256","sha256")
+            or item["sha256"]!=stamp or item["parent_sha256"]!=history[0].get("asset")
+            or any(t.get("asset")==stamp for t in history)):
+        return False
+    from .science_workflow import digest
+    binding=verification.get("binding",{})
+    if binding.get("verification")!=digest(plan):
+        return False
+    for trial in (history[0],history[-1]):
+        evidence=trial.get("verification") or {}
+        sample=evidence.get("sample",{})
+        if (trial.get("reason") or trial.get("decision") in ("INVALID","HOLD","SUPERSEDED")
+                or evidence.get("reopen")!="VERIFIED" or evidence.get("asset")!=trial.get("asset")
+                or sample.get("asset")!=trial.get("asset") or proposal["qoi"] not in sample.get("values",{})
+                or any(not binding.get(k) or evidence.get("binding",{}).get(k)!=binding[k]
+                       for k in ("identity","solver","verification"))):
+            return False
+    return True
+
+
 def sibling_gap(plan,stamp,item,history):
     """Recover only a pending numerical question, never a certificate or a fit."""
     proposal=experiment(plan,stamp)
@@ -631,13 +683,7 @@ def permitted(plan,stamp,item,verification,*,history=()):
         return False
     if verification["status"]==SUPPORTED and not proposal:
         return True
-    if not text_fields(proposal,"hypothesis","alternative","prediction","falsifier","review","source"):
-        return False
-    if (proposal["prediction"].strip().startswith("Resolve observed discrepancy:")
-            or proposal["falsifier"].strip()=="Unresolved discrepancy or invalid reopened result"
-            or proposal["hypothesis"].strip()==proposal["alternative"].strip()):
-        return False
-    if proposal.get("veto") is not False:
+    if not _reviewed(proposal):
         return False
     if item["domain"]=="numerics" and proposal.get("axis")=="geometry" and not text_fields(proposal,"fixed_contour"):
         return False

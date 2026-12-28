@@ -24,6 +24,25 @@ def receipt(owner):
     return record
 
 
+def evidence_key(task):
+    """Wake a held comparison on a changed checkout or a late registered input.
+
+    This is a wake-up hint only. The owner rechecks the entire binding and
+    hashes the actual input under the ordinary revision transaction.
+    """
+    manifest=Path(__file__).resolve().parents[1]/"RELEASE_MANIFEST.json"
+    inputs={}
+    for field,spec in wf.read(task).get("improvement",{}).get("response_schemes",{}).items():
+        name=spec.get("case","")
+        if not name or Path(name).name!=name or ":" in name:
+            continue
+        file=task.parent/name
+        if file.is_file() and file.resolve()==file:
+            stat=file.stat()
+            inputs[field]=(stat.st_size,stat.st_mtime_ns)
+    return wf.digest([sha(manifest) if manifest.is_file() else None,inputs])
+
+
 def checkpoint(owner, step, **fields):
     # Only called under the enrolled host mutex. Do not store stop capabilities.
     from . import managed_workflow

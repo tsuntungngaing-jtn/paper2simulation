@@ -139,6 +139,33 @@ def test_real_stdio_rejects_foreign_operation(tmp_path):
     assert list(tmp_path.iterdir())==[profile]
 
 
+def test_original_comparison_wakes_once_for_a_late_slot(tmp_path,monkeypatch):
+    file,owner,rows=enrolled(tmp_path,monkeypatch)
+    owner.cfg["comparison_fyp_sha256"]="same registration"
+    owner.task.write_text(json.dumps(dict(improvement=dict(response_schemes={
+        "k/scheme":dict(case="late.cas.h5")}))))
+    rows.append(dict(state="CLOSED",submissions=1))
+    native=dict(phase="CLOSED",deadline_ns=progress.time.time_ns()+10**11)
+    monkeypatch.setattr(progress,"observe",lambda owner,rows:native)
+    calls=[]
+    def hold(self,case):
+        calls.append(case.key)
+        return dict(state="BLOCKED_REDIAGNOSE",native=dict(correction=dict(state="NO_BOUND_TRIAL")))
+    monkeypatch.setattr(managed.Service,"dispatch",hold)
+    service=managed.Service(file,owner.key)
+    try:
+        for name,n in [(None,1),("unrelated.cas.h5",1),("late.cas.h5",2),(None,2)]:
+            if name:
+                (tmp_path/name).write_bytes(b"fixture input")
+            service.call("op",owner.key,True)
+            result=service.future.result()
+            assert result["request"]["control"]["step"]=="HOLD_EVIDENCE"
+            assert calls==[owner.key]*n
+        assert rows==[dict(state="CLOSED",submissions=1)]
+    finally:
+        service.disconnect()
+
+
 def test_failed_worker_preserves_license_reason_and_no_clock(tmp_path):
     from server.case_revision import _failure_evidence
     message="Unexpected license problem; exiting"

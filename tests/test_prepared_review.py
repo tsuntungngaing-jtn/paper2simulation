@@ -59,3 +59,50 @@ def test_review_scope(tmp_path,monkeypatch):
     base["watch_end_tick"]=time.perf_counter_ns()
     with pytest.raises(TimeoutError):
         pr.select(tmp_path,doc,"other",base,[t],choices,pool,{})
+
+
+@pytest.mark.parametrize("decision",["ACCEPT","HOLD","VETO"])
+def test_sibling_after_local_veto(tmp_path,monkeypatch,decision):
+    offered=[]
+    def agent(data,until,**kw):
+        if data["role"]=="propose":
+            h,=data["options"]
+            offered.append(h)
+            assert set(data["retained_vetoes"])==set(offered[:-1])
+            return dict(asset=h,hypothesis="discretization bias",alternative="sampling bias",
+                        prediction="drop rises",falsifier="drop falls",evidence="synthetic",
+                        next_check="inspect saved cross section")
+        h=data["proposal"]["asset"]
+        return dict(asset=h,decision="VETO" if h=="grid" else decision,reason="synthetic review")
+    monkeypatch.setattr(pr.research_agent,"consult",agent)
+    base=dict(deadline_ns=time.time_ns()+10**11,watch_end_tick=time.perf_counter_ns()+10**11)
+    history=[dict(asset="base",decision="VERIFY",elapsed_s=1,selected_after=None,events={},
+                  verification=dict(checks={},gaps=["pressure"]))]
+    def select(*names):
+        pool={h:(0,dict(source="synthetic"),{}) for h in names}
+        return pr.select(tmp_path,dict(metrics={},numerical_verification={}),"same",base,history,
+                         [(False,False,100,0,h) for h in names],pool,{})
+    first=select("grid")
+    prior=pr.decision_file(tmp_path,"same",[])
+    raw=prior.read_bytes()
+    assert select("grid")==first
+    second=select("grid","solver")
+    assert offered==["grid","solver"] and second["review"]["decision"]==decision
+    assert prior.read_bytes()==raw and second["vetoes"]["grid"]==first["review"]
+    assert select("grid","solver")==second==pr.receipt(tmp_path,"same",[])
+    with pytest.raises(ValueError):
+        pr.receipt(tmp_path,"same",[],"grid")
+    if decision=="ACCEPT":
+        assert pr.receipt(tmp_path,"same",[],"solver")==second
+        # A genuine later approval cannot replace the veto it was based on.
+        prior.write_text(pr.wf.encode(dict(second,context=first["context"])))
+        with pytest.raises(ValueError,match="altered prepared"):
+            pr.receipt(tmp_path,"same",[],"solver")
+    elif decision=="HOLD":
+        assert select("wall")==second
+    else:
+        assert set(select("grid","solver","wall")["vetoes"])=={"grid","solver","wall"}
+    assert offered==(["grid","solver","wall"] if decision=="VETO" else ["grid","solver"])
+    prior.write_text(pr.wf.encode(dict(first,vetoes={})))
+    with pytest.raises(ValueError,match="altered prepared"):
+        pr.receipt(tmp_path,"same",[])

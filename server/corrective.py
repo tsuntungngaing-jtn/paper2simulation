@@ -387,6 +387,7 @@ def run(path, report, folder, doc, out, finish, execute):
             from . import prepared_review
             old=prepared_review.receipt(folder,contract,seen)
             if old:
+                out["prepared_review"]=old
                 vetoes.update(old["vetoes"])
                 available={h:v for h,v in available.items() if h not in vetoes}
                 if replay and old["review"]["decision"]!="VETO":

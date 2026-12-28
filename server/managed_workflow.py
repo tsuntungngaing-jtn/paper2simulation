@@ -536,13 +536,17 @@ class Service:
             progress.observe(owner,rows)
         # An identical read-only diagnosis has no new action. An elapsed clock
         # or changed ledger must always re-enter the original reconciliation.
+        comparison="comparison_fyp_sha256" in owner.cfg
         if prior and prior.get("ledger")==wf.digest(rows) and rows:
             control=prior["control"]
             if control["case_complete"]:
                 return progress.status(owner)
             if (control["step"] in ("HOLD_EVIDENCE","HOLD_BUDGET")
-                    and control["deadline_ns"] and time.time_ns()<control["deadline_ns"]):
+                    and control["deadline_ns"] and time.time_ns()<control["deadline_ns"]
+                    and (not comparison or prior.get("evidence_key")==progress.evidence_key(owner.task))):
                 return progress.status(owner)
+        # Capture before dispatch so a new input arriving during review is not lost.
+        signal=progress.evidence_key(owner.task) if comparison else None
         progress.checkpoint(owner,"DISPATCH",prior_submissions=sum(r.get("submissions",0) for r in rows))
         try:
             result=self.dispatch(owner)
@@ -568,6 +572,7 @@ class Service:
                 correction=dict(state=case["action"],deadline_ns=case["deadline_ns"],
                                 remaining_s=case["remaining_s"],new_submissions=0,**evidence)
         record=progress.checkpoint(owner,control["step"],state=result["state"],control=control,
+                                   **({"evidence_key":signal} if comparison else {}),
                                    verification=case.get("verification") or result.get("native",result).get("verification"),
                                    ledger=wf.digest(rows),observation=native,failure=result.get("failure"),
                                    remaining=result.get("remaining"),workflow_complete=result.get("workflow_complete"),

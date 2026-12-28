@@ -133,11 +133,38 @@ def dispatch(run, mode, path, execute, observations, *, owner=None):
                 raise ValueError("frozen register changed")
             done[name]=json.loads(event)
         current=next((k for k in cases if not done.get(k,{}).get("complete")),None)
+        def result_for(event):
+            closed=all(done.get(k,{}).get("complete") for k in cases)
+            return dict(case=event,workflow_complete=closed,
+                        **({"state":event["action"]} if owner is not None else {}),
+                        scientific_pass=closed and all(done[k]["physical_pass"] for k in cases),
+                        remaining=[k for k in cases if not done.get(k,{}).get("complete")])
         if current!=path.name:
+            # A crash can separate the committed comparison from its workflow
+            # projection. Re-project that exact terminal only, without a new row.
+            event=done.get(path.name,{})
+            if (owner is not None and current is None and event.get("owner")==owner.key
+                    and event.get("complete") is True and event.get("ledger")):
+                from . import campaign, fyp_managed
+                sealed=campaign.ledger_rows(path)
+                if (sealed and event["ledger"]==wf.digest(sealed)
+                        and event.get("operation")==sealed[-1]["operation_id"]
+                        and event.get("terminal")==sealed[-1]["state"]
+                        and event.get("first_submit_ns")==sealed[0]["first_submit_ns"]
+                        and event.get("deadline_ns")==sealed[0]["deadline_ns"]):
+                    expired=event["action"]=="EXPIRED_UNMET"
+                    native=fyp_managed.observe(owner,sealed)
+                    if ((expired and not event["physical_pass"] and time.time_ns()>=event["deadline_ns"]
+                            and native in (None,"EXPIRED_UNMET")) or
+                            (native is None and event["action"] in ("PASS","CONDITIONAL_PASS")
+                             and event["physical_pass"] is True)):
+                        return result_for(event)
             raise ValueError(f"no resubmission or skip, current={current}")
         def save(event):
             if owner is not None:
                 event["owner"]=owner.key
+                if event["complete"]:
+                    event["ledger"]=wf.digest([base,*rows])
                 if getattr(owner,"comparison_repair",None):
                     event["comparison_repair"]=owner.comparison_repair
                 if event["action"]=="EXPIRED_UNMET":
@@ -145,11 +172,7 @@ def dispatch(run, mode, path, execute, observations, *, owner=None):
             done[path.name]=event
             db.execute("INSERT INTO journal VALUES(?,?,?)",(pin,path.name,json.dumps(event)))
             db.commit()
-            closed=all(done.get(k,{}).get("complete") for k in cases)
-            return dict(case=event,workflow_complete=closed,
-                        **({"state":event["action"]} if owner is not None else {}),
-                        scientific_pass=closed and all(done[k]["physical_pass"] for k in cases),
-                        remaining=[k for k in cases if not done.get(k,{}).get("complete")])
+            return result_for(event)
         case=cases[path.name]
         ref=case.get("reference")
         if not ref and case.get("reference_file"):

@@ -218,6 +218,32 @@ class Compare(unittest.TestCase):
     def test_numerical_budget(self):
         self.managed_comparison("budget")
 
+    def test_numerical_diagnostic(self):
+        from server import research_agent
+        calls=[]
+        def research(packet,until,**kw):
+            calls.append(packet["role"])
+            if "options" in packet:
+                asset,=packet["options"]
+                if packet["role"]=="review":
+                    return dict(asset=asset,decision="ACCEPT",reason="independent grid contrast")
+            else:
+                evidence=packet["diagnosis"]
+                asset,=evidence["untried"]
+                self.assertTrue(evidence["untried"][asset]["diagnostic_only"])
+                self.assertFalse(evidence["untried"][asset]["eligible_for_review"])
+                self.assertFalse(evidence["execution_authorized"])
+                self.assertEqual([t["actual_iterations"] for t in evidence["trials"]],[3,3])
+            answer=dict(asset=asset,hypothesis="gradient",alternative="conductivity",
+                        prediction="lower peak",falsifier="peak rises",
+                        evidence="synthetic heated slab",next_check="read wall gradient")
+            if "diagnosis" in packet:
+                answer["reason"]="resolve input source before changing material"
+            return answer
+        with patch.object(research_agent,"consult",research):
+            self.managed_comparison("diagnostic")
+        self.assertEqual(calls,["propose","review"]*2)
+
     def test_numerical_omitted_plan(self):
         self.managed_comparison("omitted")
 
@@ -254,6 +280,12 @@ class Compare(unittest.TestCase):
                 for i,c in enumerate(pool)}
             if verify=="veto":
                 p["veto"]=True
+            if verify=="diagnostic":
+                cfg.update(research_agent=True,max_revisions="until_deadline")
+                p["conditions"]["cold"].pop("budget")
+                cfg["corrections"][0]["domain"]="material"
+                p["experiments"][pool[1]["sha256"]].update(veto=False,domain="material",
+                    axis="material",qoi="bulk",addresses="condition/conductivity")
             if verify=="no-axis":
                 cfg["max_revisions"]=0
             if verify=="omitted":
@@ -298,6 +330,15 @@ session.transcript.register_callback.side_effect=register""",
             args=dict(operation_id="p008",enrollment_sha256=key)
             self.assertIn("QUEUED_ONLY",str(asyncio.run(api.call_tool("workflow_run",args))))
             result=service.future.result(timeout=80)
+            if verify=="diagnostic":
+                self.assertEqual(result["state"],"BLOCKED_REDIAGNOSE",str(result)[:800])
+                trials=result["case"]["rounds"]
+                self.assertEqual([t["decision"] for t in trials],["REVERT","VERIFY"])
+                self.assertEqual(trials[-1]["asset"],pool[0]["sha256"])
+                self.assertEqual(result["case"]["next_review"]["research"]["state"],"REVIEWED")
+                self.assertFalse(result["case"]["physical_pass"])
+                self.assertEqual(len(m.campaign.ledger_rows(self.task)),2)
+                return
             if isinstance(verify,str):
                 rows=m.campaign.ledger_rows(self.task)
                 self.assertEqual(len(rows),1,str(result)[:800])
@@ -349,6 +390,19 @@ session.transcript.register_callback.side_effect=register""",
             self.assertTrue(result["workflow_complete"])
             self.assertTrue(all(r["terminal_sha256"] for r in rows))
             from scripts import managed_queue
+            if verify:
+                # Emulate loss of the projection after the FYP commit. Recover
+                # from that exact terminal without writing a second event.
+                record=next(self.folder.glob(".paper2simu-science/*/workflow-*.json"))
+                before=local.fr._hash(self.folder/".fyp.sqlite3")
+                record.write_text(json.dumps(dict(enrollment=key,identity=list(local.identity(doc)),
+                                                  step="DISPATCH")))
+                calls=launch.call_count
+                asyncio.run(api.call_tool("workflow_run",args))
+                recovered=service.future.result(timeout=30)
+                self.assertTrue(recovered.get("case_complete"),str(recovered)[:800])
+                self.assertEqual(launch.call_count,calls)
+                self.assertEqual(before,local.fr._hash(self.folder/".fyp.sqlite3"))
             # A fresh stdio host reads the sealed result, never the simulated
             # vendor command from this process. It must not issue a second Job.
             self.assertEqual(asyncio.run(managed_queue.supervise([(file,key)],once=True)),0)

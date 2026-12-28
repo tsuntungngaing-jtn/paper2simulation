@@ -19,6 +19,8 @@ def response(trial):
     return dict(asset=trial["asset"],decision=trial["decision"],scores=trial.get("scores"),
                 experiment=evidence.get("experiment"),gaps=evidence.get("gaps"),
                 termination=trial["events"].get("termination"),reopen=trial["events"].get("reopen"),
+                actual_iterations=trial["events"].get("actual_iterations"),
+                binding=evidence.get("binding"),measurement=evidence.get("sample",{}).get("values"),
                 elapsed_s=trial["elapsed_s"],selected=trial["selected_after"])
 
 
@@ -90,30 +92,52 @@ def decision_file(folder,contract,seen):
     return folder/("prepared-"+wf.digest([contract,seen])+".json")
 
 
+def _latest(folder,contract,seen):
+    """Only a local VETO can have an append-only successor at the same trial history."""
+    previous=None
+    while (path:=decision_file(folder,contract,seen)).exists():
+        record=wf.read(path)
+        key=record["request"]
+        packet=wf.read(folder/("options-"+key+".json"))
+        chosen=record["proposal"]["asset"]
+        review=record["review"]
+        retained=packet["retained_vetoes"]
+        expected={**retained,chosen:review} if review["decision"]=="VETO" else retained
+        if (wf.digest(packet)!=key or packet["contract"]!=contract
+                or [t["asset"] for t in packet["attempts"][1:]]!=seen
+                or wf.read(folder/("review-"+key+".json"))!={k:record[k] for k in ("request","proposal","review")}
+                or record["context"]!=wf.digest([contract,seen])
+                or review["asset"]!=chosen or chosen in retained or chosen not in packet["options"]
+                or record["cost_ns"]!=packet["options"][chosen]["cost_ns"] or record["vetoes"]!=expected
+                or (previous and any(retained.get(h)!=v for h,v in previous["vetoes"].items()))):
+            raise ValueError("altered prepared research decision")
+        if review["decision"]!="VETO":
+            return record,contract
+        previous=record
+        contract=wf.digest(["after-prepared-veto",contract,record])
+    return previous,contract
+
+
 def receipt(folder,contract,seen,asset=None):
-    path=decision_file(folder,contract,seen)
-    if not path.exists():
-        return None
-    record=wf.read(path)
-    key=record["request"]
-    if (wf.digest(wf.read(folder/("options-"+key+".json")))!=key
-            or wf.read(folder/("review-"+key+".json"))!={k:record[k] for k in ("request","proposal","review")}
-            or record["context"]!=wf.digest([contract,seen])
-            or (asset and (record["proposal"]["asset"]!=asset or record["review"]["decision"]!="ACCEPT"))):
+    record,_=_latest(folder,contract,seen)
+    if record and asset and (record["proposal"]["asset"]!=asset or record["review"]["decision"]!="ACCEPT"):
         raise ValueError("altered prepared research decision")
     return record
 
 
 def select(folder,doc,contract,base,history,choices,eligible,vetoes,source=None):
     seen=[t["asset"] for t in history[1:]]
-    options={h:(eligible[h][1],cost) for _,_,cost,_,h in choices}
-    existing=receipt(folder,contract,seen)
+    existing,contract=_latest(folder,contract,seen)
+    if existing:
+        vetoes.update(existing["vetoes"])
+    options={h:(eligible[h][1],cost) for _,_,cost,_,h in choices if h not in vetoes}
     if existing:
         if existing["review"]["decision"]=="ACCEPT":
             h=existing["proposal"]["asset"]
             if h not in options or options[h][1]!=existing["cost_ns"]:
                 raise ValueError("previously selected trial no longer available")
-        return existing
+        if existing["review"]["decision"]!="VETO" or not options:
+            return existing
     paper=[]
     if source:
         from .adaptive_repair import pages
