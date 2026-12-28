@@ -104,7 +104,13 @@ def reconcile_boot(owner, rows):
     owner.recovery=record
 
 
-def audit(row, root):
+def counter_candidate(owner,row):
+    return (row.get("solver")=="fluent" and (row.get("readback") or {}).get("iteration_evidence")=="UNKNOWN"
+            and owner.cfg.get("comparison_fyp_sha256") and not owner.cfg["r4"]
+            and owner.plan["version"] in ("24.2","25.2") and not row.get("revision_of"))
+
+
+def audit(row, root, *, terminal_only=False):
     folder = Path(row["folder"]).resolve(strict=True)
     require(folder.parent == root / ".paper2simu-local" and row.get("terminal_sha256")
             and row["state"] == "CLOSED" and row["exit_code"] == row["active_at_close"] == 0,
@@ -120,6 +126,11 @@ def audit(row, root):
                 and managed_job.verify_reader(row) == row["independent_sha256"]
                 and wf.read(folder/"reader-member.json") == wf.read(folder/"reader-ready.json")
                 == dict(pid=row["independent_pid"]), "UNVERIFIED_JAVA_REOPEN")
+    elif result["classification"]=="FLUENT_COUNTER_UNKNOWN":
+        from .fluent_reopen import inspect
+        evidence=inspect(row,result["saved_step"])
+        require(terminal_only or evidence["state"]=="MEASURED_ZERO", evidence["reason"])
+        return evidence
     else:
         require(result["classification"] == "MATCHED_RECEIPTS",
                 result.get("reason", "UNVERIFIED_FLUENT"))
@@ -135,9 +146,18 @@ class Enrollment:
         self.boot = None
         self.recovery = None
 
-    def check(self, row, base):
+    def check(self, row, base, *, terminal_only=False):
         self.check_binding(row,base)
-        audit(row,self.root)
+        if row is not base or not counter_candidate(self,row):
+            audit(row,self.root)
+            return
+        evidence=audit(row,self.root,terminal_only=terminal_only)
+        if evidence:
+            require(getattr(self,"recorded_counter",evidence)==evidence,
+                    "CHANGED_COUNTER_EVIDENCE")
+            if evidence["state"]!="NEEDED":
+                self.recorded_counter=evidence
+        return evidence
 
     def check_binding(self, row, base):
         require(lc.identity(row) == self.identity and row["solver"] == self.plan["solver"]
@@ -296,11 +316,18 @@ def settle_deadline(row):
             time.sleep(left/1e9)
 
 
+def counter_diagnosis(row, evidence):
+    return dict(state="DIAGNOSE",deadline_ns=row["deadline_ns"],
+                correction=dict(state="DIAGNOSE",new_submissions=0,reason=evidence["reason"],
+                                counter_reopen=evidence))
+
+
 def run(owner):
     owner.in_preflight=True
     task=owner.task
     doc=wf.read(task)
     rows=campaign.ledger_rows(task)
+    counter=None
     if len(rows)==1 and progress.unreleased(owner,rows[0]):
         rows=[]
     if rows:
@@ -319,7 +346,12 @@ def run(owner):
                                     correction=expired_revision(task,rows))
                     return dict(state="EXPIRED_UNMET",deadline_ns=row["deadline_ns"])
                 return dict(state="HOLD_RECONCILE",reason=row.get("error") or row["state"])
-            owner.check(row,rows[0])
+            if len(rows)==1 and counter_candidate(owner,row):
+                evidence=owner.check(row,row,terminal_only=True)
+                if evidence["state"]!="MEASURED_ZERO":
+                    counter=evidence
+            else:
+                owner.check(row,rows[0])
         if time.time_ns()>=rows[0]["deadline_ns"]:
             return dict(state="EXPIRED",deadline_ns=rows[0]["deadline_ns"])
     else:
@@ -350,6 +382,19 @@ def run(owner):
         if rows and expired(rows[0]):
             return dict(state="EXPIRED",deadline_ns=rows[0]["deadline_ns"])
         managed_job.check_open()
+        if counter:
+            if counter["state"]=="NEEDED":
+                from .fluent_reopen import collect
+                try:
+                    collect(owner,rows[0],counter["saved_step"])
+                except TimeoutError:
+                    if not expired(rows[0]):
+                        raise
+                counter=owner.check(rows[0],rows[0],terminal_only=True)
+            if expired(rows[0]):
+                return dict(state="EXPIRED",deadline_ns=rows[0]["deadline_ns"])
+            if counter["state"]!="MEASURED_ZERO":
+                return counter_diagnosis(rows[0],counter)
         if "comparison_fyp_sha256" in owner.cfg and not rows:
             from .version_comparison import compare
             receipt=compare(task,doc,owner.plan,True)
@@ -366,6 +411,8 @@ def run(owner):
             return dict(result,reason=(current[-1].get("error") if current else None)
                         or report.get("native_error") or report["native_state"],missing=report["next"])
         base=current[0]
+        if not rows and counter_candidate(owner,base):
+            return counter_diagnosis(base,owner.check(base,base,terminal_only=True))
         owner.check(base,base)
         result.update(parent_terminal_sha256=base["terminal_sha256"],parent_job=base["job_root_pid"],
                       termination=report["native_events"]["termination"])

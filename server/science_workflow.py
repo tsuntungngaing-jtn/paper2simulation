@@ -534,6 +534,7 @@ def run(path, execute=False, built=False, *, supplement=None):
             native.get("saved"),
             native.get("readback"),
             native.get("save_receipt_present"),
+            *([{"counter_reopen":owner.recorded_counter}] if getattr(owner,"recorded_counter",None) else []),
         ],
         "",
     )

@@ -255,7 +255,178 @@ class Compare(unittest.TestCase):
     def test_numerical_omitted_plan(self):
         self.managed_comparison("omitted")
 
-    def managed_comparison(self,verify,*,resume=False):
+    def test_numerical_counter_repaired_by_independent_reader(self):
+        self.managed_comparison("no-axis",counter="measured")
+
+    def test_numerical_counter_still_missing_expires_unmet(self):
+        self.managed_comparison("no-axis",counter="missing")
+
+    def test_numerical_counter_disagrees_with_native_stream(self):
+        self.managed_comparison("no-axis",counter="mismatch")
+
+    def test_numerical_counter_expired_before_reconnect(self):
+        self.managed_comparison("no-axis",counter="expired")
+
+    def test_numerical_counter_clock_exhausted_before_resume(self):
+        self.managed_comparison("no-axis",counter="suspended")
+
+    def test_numerical_counter_recovery_resumes_eligible_revision(self):
+        self.managed_comparison(True,counter="continue")
+
+    def counter_reconnect(self,scenario,script,file,key,args,launch,first):
+        import asyncio, threading
+        from server import fluent_reopen, managed_workflow as m
+        base,=m.campaign.ledger_rows(self.task)
+        self.assertEqual(base["state"],"CLOSED")
+        self.assertEqual(base["returned"]["telemetry"]["residual_rows"],316)
+        self.assertEqual(base["readback"]["iteration_evidence"],"UNKNOWN")
+        self.assertFalse(first.get("scientific_pass"))
+        self.assertFalse(first.get("case",{}).get("verification"))
+        if scenario=="continue":
+            self.assertEqual(first["state"],"HOLD_RECONCILE")
+            self.assertIn("unknown reopen count",str(first))
+        else:
+            self.assertEqual(first["control"]["step"],"REOPEN_COUNTER")
+        folder=Path(base["folder"])
+        supplement=folder/"counter-reopen"
+        original={n:local.fr._hash(folder/n) for n in (*base["saved"],"readback.json","terminal-c2.json")}
+        self.assertFalse(supplement.exists())
+        # A second real Python process inside the synthetic Job runs the actual
+        # read-only worker. Only PyFluent is mocked in this child.
+        wrapper=[sys.executable,"-I","-B","-c",
+                 "import sys,subprocess;sys.exit(subprocess.call(sys.argv[1:]))",
+                 sys.executable,"-I","-B","-c",script,str(fx.fixtures.ROOT),"counter-reopen"]
+        entered,release=threading.Event(),threading.Event()
+        def command():
+            entered.set()
+            if scenario=="measured" and not release.wait(15):
+                raise RuntimeError("test did not release synthetic reader")
+            return wrapper
+        with (tempfile.TemporaryDirectory() as d, patched_checkout(Path(d),self.archive),
+              patch.object(m.standalone,"observe",return_value={"processes":[]}) as host,
+              patch.object(fluent_reopen,"command",side_effect=command) as readers):
+            def connect(*,concurrent=False,drift=False):
+                service=m.Service(file,key)
+                self.addCleanup(service.disconnect)
+                api=m.create(service)
+                before=readers.call_count
+                status=asyncio.run(api.call_tool("workflow_status",args))
+                self.assertEqual(readers.call_count,before)
+                if drift:
+                    self.assertIn("HOLD_RECONCILE",str(status))
+                asyncio.run(api.call_tool("workflow_run",args))
+                if concurrent:
+                    try:
+                        service.future.add_done_callback(lambda _:entered.set())
+                        self.assertTrue(entered.wait(15))
+                        if service.future.done():
+                            self.fail(str(service.future.result())[:900])
+                        self.assertIn("IN_PROGRESS",str(asyncio.run(api.call_tool("workflow_run",args))))
+                        other=m.Service(file,key)
+                        self.addCleanup(other.disconnect)
+                        asyncio.run(m.create(other).call_tool("workflow_run",args))
+                        self.assertIn("allocation occupied",other.future.result(timeout=10)["reason"])
+                    finally:
+                        release.set()
+                out=service.future.result(timeout=45)
+                service.disconnect()
+                return out
+            def reject_drift(name):
+                path=folder/name
+                data=path.read_bytes()
+                try:
+                    path.write_bytes(b"wrong archived asset")
+                    self.assertEqual(connect(drift=True)["state"],"HOLD_RECONCILE")
+                finally:
+                    path.write_bytes(data)
+            def expire():
+                with patch("time.time_ns",return_value=base["deadline_ns"]+1):
+                    expired=connect()
+                self.assertEqual(expired["state"],"EXPIRED_UNMET",str(expired)[:900])
+                self.assertTrue(expired["case_complete"])
+                self.assertFalse(expired["scientific_pass"])
+                self.assertEqual(expired["case"]["deadline_ns"],base["deadline_ns"])
+            if scenario=="expired":
+                expire()
+                readers.assert_not_called()
+                launch.assert_called_once()
+                self.assertFalse(supplement.exists())
+                self.assertEqual([base],m.campaign.ledger_rows(self.task))
+                return
+            if scenario=="suspended":
+                from server import case_revision
+                with patch.object(case_revision,"RemainingWatch",side_effect=TimeoutError("original clock expired")):
+                    self.assertEqual(connect()["state"],"HOLD_RECONCILE")
+                self.assertFalse((supplement/"readback.json").exists())
+                self.assertEqual(wf.read(supplement/"suspended.json")["active_at_close"],0)
+                expire()
+                readers.assert_called_once()
+                launch.assert_called_once()
+                return
+            if scenario=="measured":
+                reject_drift("result.cas.h5")
+                host.return_value={"processes":[{"ProcessId":123,"Name":"fluent.exe"}]}
+                busy=connect()
+                self.assertIn("SIMULATION_BUSY",str(busy))
+                host.return_value={"processes":[]}
+                self.assertFalse(supplement.exists())
+                readers.assert_not_called()
+            result=connect(concurrent=scenario=="measured")
+            self.assertEqual(readers.call_count,1,str(result)[:900])
+            case=result["case"]
+            self.assertEqual(case["comparison_repair"]["original_archive"],local.fr._hash(self.archive))
+            self.assertEqual(case["owner"],key)
+            for k in ("first_submit_ns","deadline_ns"):
+                self.assertEqual(case[k],base[k])
+            fresh=wf.read(supplement/"readback.json")
+            expected={"missing":None,"mismatch":317}.get(scenario,316)
+            self.assertEqual([fresh["iterations_before"],fresh["iterations_after"]],[expected]*2)
+            proof=result["observation"]["counter_reopen"]
+            self.assertEqual(proof["terminal_sha256"],local.fr._hash(supplement/"terminal.json"))
+            self.assertEqual(proof["state"],"MEASURED_ZERO" if expected==316 else "UNVERIFIED")
+            self.assertEqual(proof["reason"],{"missing":"UNKNOWN_REOPEN_COUNT","mismatch":"REOPEN_COUNT_MISMATCH"}.get(scenario))
+            if scenario=="continue":
+                self.assertEqual(result["state"],"CONDITIONAL_PASS",str(result)[:900])
+                self.assertEqual([r["decision"] for r in case["rounds"]],["REVERT","KEEP"])
+                self.assertTrue(connect()["case_complete"])
+                readers.assert_called_once()
+                self.assertEqual(launch.call_count,2)
+                prior,child=m.campaign.ledger_rows(self.task)
+                self.assertEqual(prior,base)
+                self.assertEqual(child["deadline_ns"],base["deadline_ns"])
+                self.assertEqual(child["readback"]["iteration_evidence"],"MEASURED_ZERO")
+                return
+            self.assertFalse(case["complete"] or result["scientific_pass"])
+            if scenario=="measured":
+                self.assertEqual(case["verification"]["paper_scores"]["bulk"]["status"],"PASS")
+                self.assertEqual(result["native"]["state"],"DIAGNOSE_ONLY")
+                reject_drift("result.dat.h5")
+                reject_drift("counter-reopen/readback.json")
+                reject_drift("counter-reopen/terminal.json")
+            else:
+                self.assertEqual(result["state"],"BLOCKED_REDIAGNOSE")
+                self.assertFalse(case.get("verification"))
+            replay=connect()
+            self.assertFalse(replay.get("scientific_pass") or replay.get("case_complete"))
+            if scenario=="missing":
+                moved=folder/"missing-counter-evidence"
+                self.assertTrue(supplement.resolve().is_relative_to(self.root))
+                self.assertTrue(moved.resolve().is_relative_to(self.root))
+                supplement.rename(moved)
+                try:
+                    unavailable=connect()
+                    self.assertEqual(unavailable["state"],"HOLD_RECONCILE")
+                    self.assertFalse(unavailable.get("scientific_pass"))
+                    self.assertFalse(supplement.exists())
+                finally:
+                    moved.rename(supplement)
+                expire()
+            readers.assert_called_once()
+        launch.assert_called_once()
+        self.assertEqual([base],m.campaign.ledger_rows(self.task))
+        self.assertEqual(original,{n:local.fr._hash(folder/n) for n in original})
+
+    def managed_comparison(self,verify,*,resume=False,counter=None):
         import asyncio
         from server import managed_workflow as m, study_stop
         from test_improve_case import Loop
@@ -325,6 +496,29 @@ session.transcript.register_callback.side_effect=register""",
         if verify:
             script=script.replace('{"bulk":[100 if Path("current.cas.h5").read_bytes()==b"new" else 150]}',
                 '{"bulk":[100.02 if Path("current.cas.h5").read_bytes()==b"new" else 100],"setpoint":[90],"wall":[90],"left":[10 if Path("current.cas.h5").read_bytes()==b"new" else 12],"right":[-10]}')
+        if counter:
+            revision_script=script
+            self.plan.write_text(json.dumps(dict(wf.read(self.plan),iterations=320)))
+            # The independent reader has only the archived pair.
+            script=script.replace('Path("current.cas.h5").read_bytes()==b"new"','False')
+            script=script.replace('session.rp_vars.side_effect=[0,3] if sys.argv[2]=="solve" else [3,3]',
+                """session.rp_vars.side_effect=RuntimeError
+if sys.argv[2]=="reopen":
+    def unavailable(session,obs):
+        obs.extend([dict(source="rp_vars(iteration)",status="RuntimeError",value=None),
+                    dict(source="residual-history",status="MONITOR_PENDING",value=None)])
+    w.fr.iteration_count=unavailable
+if sys.argv[2]=="counter-reopen":
+    session.scheme.eval.return_value="""+repr({"missing":None,"mismatch":317}.get(counter,316)))
+            script=script.replace('cb("! 3 solution is converged")',
+                'cb("".join(f"{i} .01 .02 .03 0:00:01 {320-i}\\n" for i in range(1,317))+"!  316 solution is converged")')
+            script+="""
+if sys.argv[2]=="counter-reopen":
+    session.settings.file.read_case_data.assert_called_once_with(file_name=str(Path.cwd().parent/"result.cas.h5"))
+    session.settings.file.write_case_data.assert_not_called()
+    session.settings.solution.initialization.hybrid_initialize.assert_not_called()
+    session.settings.solution.run_calculation.iterate.assert_not_called()
+"""
         cmd=[sys.executable,"-I","-B","-c",script,str(fx.fixtures.ROOT),"solve",script]
         with (patch.object(m,"boot_marker",return_value=dict(record=1,started_ns=1)),
               patch.object(study_stop,"ensure",drill),
@@ -336,8 +530,19 @@ session.transcript.register_callback.side_effect=register""",
             self.addCleanup(service.disconnect)
             api=m.create(service)
             args=dict(operation_id="p008",enrollment_sha256=key)
-            self.assertIn("QUEUED_ONLY",str(asyncio.run(api.call_tool("workflow_run",args))))
-            result=service.future.result(timeout=80)
+            from contextlib import nullcontext
+            # Reproduce the previous host's persisted HOLD on an otherwise valid terminal.
+            old=patch.object(m.clinic_reconcile,"inspect_pair_member",
+                             return_value=dict(classification="HOLD_RECONCILE",reason="unknown reopen count"))
+            with (old if counter=="continue" else nullcontext(),
+                  patch("server.fluent_reopen.command",side_effect=AssertionError) as premature):
+                self.assertIn("QUEUED_ONLY",str(asyncio.run(api.call_tool("workflow_run",args))))
+                result=service.future.result(timeout=80)
+                premature.assert_not_called()
+            if counter:
+                service.disconnect()
+                launch.return_value=[sys.executable,"-I","-B","-c",revision_script,str(fx.fixtures.ROOT),"solve",revision_script]
+                return self.counter_reconnect(counter,script,file,key,args,launch,result)
             if verify=="diagnostic":
                 if resume:
                     self.assertEqual(result["control"]["step"],"RECOVER_RESEARCH_TOOL")

@@ -134,6 +134,7 @@ def observe(owner, rows):
     if not rows:
         return dict(phase="NO_SUBMISSION", submissions=0)
     base, last = rows[0], rows[-1]
+    counter=None
     jobs = set()
     for i, row in enumerate(rows):
         require(local_cases.identity(row) == owner.identity, "FOREIGN_OPERATION")
@@ -196,8 +197,11 @@ def observe(owner, rows):
                 and row["active_at_close"] == 0 and start <= row["empty_observed_ns"] <= row["finished_ns"]
                 and row["finished_ns"] <= time.time_ns(), "UNCONFIRMED_EXIT_OR_RESIDUE")
         if row["state"] == "CLOSED":
-            from .managed_workflow import audit
-            audit(row,owner.root)
+            from .managed_workflow import audit, counter_candidate
+            if row is base and counter_candidate(owner,row):
+                counter=owner.check(row,base,terminal_only=len(rows)==1)
+            else:
+                audit(row,owner.root)
         else:
             terminal = Path(row["folder"])/"terminal-c2.json"
             require(row is last and terminal.resolve(strict=True) == terminal
@@ -207,6 +211,7 @@ def observe(owner, rows):
                     "UNVERIFIED_FAILURE")
     state = last["state"]
     return dict(phase="RUNNING" if state in ("SUBMITTED","SAVING") else state,
+                **({"counter_reopen":counter} if counter else {}),
                 submissions=len(jobs), first_submit_ns=base.get("first_submit_ns") if jobs else None,
                 deadline_ns=base.get("deadline_ns") if jobs else None,
                 latest={k:last.get(k) for k in ("job_root_pid","job_created","submissions","exit_code",
@@ -248,6 +253,8 @@ def action(result, native):
     elif follow.get("state") in ("NO_BOUND_TRIAL","NO_FURTHER_SUPPORTED_CONTROL",
                              "CONTROL_ALREADY_TRIED","NO_RELEVANT_REFERENCE","SOURCE_CONFLICT"):
         step = "HOLD_EVIDENCE"
+    elif (follow.get("counter_reopen") or {}).get("state")=="NEEDED":
+        step = "REOPEN_COUNTER"
     elif review or state in ("BLOCKED_REDIAGNOSE","DIAGNOSE","REVIEW","EXHAUSTED"):
         step = "REDIAGNOSE"
     elif state == "HOLD_PREPARATION" or (native["phase"] == "NO_SUBMISSION" and state != "HOLD_RECONCILE"):

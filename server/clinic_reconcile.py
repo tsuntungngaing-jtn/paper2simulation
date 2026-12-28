@@ -125,8 +125,14 @@ def _inspect(row,folder,*,original_pair):
         need(raw and all(rb[k]==v for k,v in raw.items()) and raw["raw"] and
              raw["pid"]==read("observed.json")["pid"] and raw["pid"] not in (r["ready"]["pid"],r["job_root_pid"]) and
              rb["created_at"]>=r["job_created"],"independent reopen")
-        need(raw["iterations_before"]==raw["iterations_after"] and type(raw["iterations_before"]) is int
-             and raw["additional_iterations"]==0 and rb["iteration_evidence"]=="MEASURED_ZERO","unknown reopen count")
+        missing=(original_pair and row.get("terminal_sha256") and row.get("workflow_owner")
+                 and not row.get("revision_of") and rb["iteration_evidence"]=="UNKNOWN"
+                 and all(raw[k] is None for k in ("iterations_before","iterations_after","additional_iterations"))
+                 and raw.get("counter_observations") and all(o["value"] is None and o["status"]!="MEASURED"
+                                                            for o in raw["counter_observations"]))
+        need(missing or (type(raw["iterations_before"]) is type(raw["iterations_after"]) is int
+             and raw["iterations_before"]==raw["iterations_after"] and type(raw["additional_iterations"]) is int
+             and raw["additional_iterations"]==0 and rb["iteration_evidence"]=="MEASURED_ZERO"),"unknown reopen count")
         need(read("returned.json")==r["returned"] and read("ready.json")==r["ready"],"changed telemetry")
         from .round_events import converged
         if r["returned"].get("iteration_source")=="session-v1":
@@ -139,7 +145,14 @@ def _inspect(row,folder,*,original_pair):
             need(converged(dict(r,folder=str(folder))),"no converged native evidence")
             count=r["returned"]["iteration_delta"]
             after=read("iteration-output.json")["after"]
-        need(type(count) is int and count>0 and raw["iterations_before"]==after,"native count")
+        need(type(count) is int and count>0 and type(after) is int and after>=count,"native count")
+        if missing:
+            # Only the original Job's termination and checkpoint are established here.
+            if r["returned"].get("iteration_source")=="session-v1":
+                need(len(read("iteration-output.json")["lines"])==count+1,"incomplete iteration stream")
+            out.update(classification="FLUENT_COUNTER_UNKNOWN",saved_step=after,reason="unknown reopen count")
+            return out
+        need(raw["iterations_before"]==after,"native count")
         out.update(classification="MATCHED_RECEIPTS" if row.get("terminal_sha256") and row["state"]=="CLOSED"
                    else "RECOVERABLE_EVIDENCE_REVIEW",actual_iterations=count)
     except (ValueError,KeyError,OSError,TypeError,AttributeError) as exc:

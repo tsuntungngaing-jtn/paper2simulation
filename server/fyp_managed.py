@@ -198,7 +198,11 @@ def observe(owner, rows):
                 and windows_job.process_identity(row["job_root_pid"]) != row["job_created"],
                 "unresolved owner or Job")
         if row["state"]=="CLOSED":
-            owner.check(row,rows[0])
+            from .managed_workflow import counter_candidate
+            if len(rows)==1 and counter_candidate(owner,row):
+                owner.check(row,rows[0],terminal_only=True)
+            else:
+                owner.check(row,rows[0])
         elif row["state"]=="TIMEOUT" or time.time_ns()>=row["deadline_ns"]:
             require(row is rows[-1], "job after failed or timed out release")
             owner.check_binding(row,rows[0])

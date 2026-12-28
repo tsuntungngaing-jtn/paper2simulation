@@ -172,7 +172,7 @@ def test_pending_reviewer_waits_without_retry_until_original_expiry(tmp_path,mon
     assert not sealed["op-first"]["scientific_pass"]
 
 
-@pytest.mark.parametrize("step",["REDIAGNOSE","RECOVER_RESEARCH_TOOL"])
+@pytest.mark.parametrize("step",["REDIAGNOSE","RECOVER_RESEARCH_TOOL","REOPEN_COUNTER"])
 def test_stale_expiry_does_not_spin_or_skip(tmp_path,monkeypatch,step):
     profiles=[register(tmp_path,name) for name in ("first","next")]
     calls=[]
@@ -183,6 +183,27 @@ def test_stale_expiry_does_not_spin_or_skip(tmp_path,monkeypatch,step):
     monkeypatch.setattr(runner,"invoke",invoke)
     assert asyncio.run(runner.supervise(profiles))==3
     assert calls==["op-first"]
+
+
+def test_counter_reentry_then_unmet_handoff(tmp_path,monkeypatch):
+    profiles=[register(tmp_path,name) for name in ("first","next")]
+    end=1+local_cases.FOUR_HOURS_NS
+    tick=SimpleNamespace(now=end-10**9)
+    monkeypatch.setattr(runner,"time",SimpleNamespace(time_ns=lambda:tick.now))
+    calls=[]
+    async def sleep(seconds):
+        tick.now+=round(seconds*10**9)
+    async def invoke(profile,digest,op):
+        calls.append((op,tick.now))
+        if tick.now<end:
+            assert len(calls)<=2 and op=="op-first"
+            return dict(state="BLOCKED_REDIAGNOSE",
+                        control=dict(step="REOPEN_COUNTER" if len(calls)==1 else "REDIAGNOSE",deadline_ns=end))
+        return finish((profile,digest),"EXPIRED_UNMET" if op=="op-first" else "PASS")
+    monkeypatch.setattr(runner.asyncio,"sleep",sleep)
+    monkeypatch.setattr(runner,"invoke",invoke)
+    assert asyncio.run(runner.supervise(profiles))==0
+    assert calls==[("op-first",end-10**9)]*2+[("op-first",end),("op-next",end)]
 
 
 def test_mixed_or_changed_profiles(tmp_path):

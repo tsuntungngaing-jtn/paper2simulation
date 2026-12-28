@@ -328,6 +328,8 @@ def requirements(doc):
 
 def assess(doc,row,events,scores,history=()):
     """Recompute each decision from this sealed trial and its same-case predecessors."""
+    from .fluent_reopen import effective
+    row=effective(row)
     plan=doc.get("numerical_verification") or {}
     result=dict(status=UNKNOWN,asset=row.get("input_sha256"),observations={},checks={},gaps=[],
                 termination=events.get("termination"),reopen=events.get("reopen"),

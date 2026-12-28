@@ -135,7 +135,8 @@ def fluent_modern(plan, mode):
     import ansys.fluent.core as pf
     from .windows_job import lock_input
     root = Path.cwd()
-    output = root/"result.cas.h5"
+    pair_root = root.parent if mode=="counter-reopen" else root
+    output = pair_root/"result.cas.h5"
     target = plan["version"]
     from .clinic_urf import PROFILES
     if target=="25.2" and getattr(pf,"__version__",None)!=PROFILES[target][1]:
@@ -151,15 +152,16 @@ def fluent_modern(plan, mode):
         vendor_label=canonical_release(observed)!=version
         if canonical_release(observed) not in ALIASES[target]:
             raise ValueError("unexpected Fluent version")
-        if mode == "reopen":
-            with lock_input(output), lock_input(root/"result.dat.h5"):
+        if mode in ("reopen","counter-reopen"):
+            with lock_input(output), lock_input(pair_root/"result.dat.h5"):
                 pair = fr._read_receipt(root/"saved.json")
-                if pair != {n:fr._hash(root/n) for n in ("result.cas.h5","result.dat.h5")}:
+                if pair != {n:fr._hash(pair_root/n) for n in ("result.cas.h5","result.dat.h5")}:
                     raise ValueError("checkpoint changed")
                 post_start = time.monotonic_ns()
                 settings.file.read_case_data(file_name=str(output))
                 observation = []
                 before = fr.iteration_count(session, observation)
+                split = len(observation)
                 from .native_reports import verify
                 verify(settings,plan)
                 values = settings.solution.report_definitions.compute(report_defs=plan["reports"])
@@ -171,6 +173,7 @@ def fluent_modern(plan, mode):
                 elapsed(root,"post-time.json",plan,post_start)
                 identity = dict(version=canonical_release(observed),version_display=version) if vendor_label else dict(version=version)
                 fr.publish(root/"readback.json", dict(pid=os.getpid(),**identity,raw=values,
+                           **({"counter_split":split} if mode=="counter-reopen" else {}),
                            counter_observations=observation, iterations_before=before,iterations_after=after,additional_iterations=delta))
                 fr.wait_for(root/"observed.json")
             return
@@ -198,7 +201,11 @@ def fluent_modern(plan, mode):
 def worker(mode):
     plan = fr.read(Path.cwd()/"plan.json")
     try:
-        if plan["solver"] == "comsol":
+        if mode == "counter-reopen":
+            if plan["solver"]!="fluent" or plan["version"] not in ("24.2","25.2"):
+                raise ValueError("invalid Fluent checkpoint reader")
+            fluent_modern(plan,mode)
+        elif plan["solver"] == "comsol":
             if mode == "independent":
                 comsol(plan, independent=True)
             else:

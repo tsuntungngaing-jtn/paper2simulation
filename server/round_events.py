@@ -151,6 +151,8 @@ def checkpoint_changed(row):
 
 
 def describe(row):
+    from .fluent_reopen import effective
+    row=effective(row)
     ret = row.get("returned", {})
     from . import fluent_trace
     count = ret.get("iteration_delta")

@@ -132,6 +132,11 @@ def dispatch(run, mode, path, execute, observations, *, owner=None):
             if pin!=old:
                 raise ValueError("frozen register changed")
             done[name]=json.loads(event)
+            if owner is not None and name==path.name and "counter_reopen" in done[name]:
+                proof=done[name]["counter_reopen"]
+                if done[name]["owner"]!=owner.key or getattr(owner,"recorded_counter",proof)!=proof:
+                    raise ValueError("changed comparison counter receipt")
+                owner.recorded_counter=proof
         current=next((k for k in cases if not done.get(k,{}).get("complete")),None)
         def result_for(event):
             closed=all(done.get(k,{}).get("complete") for k in cases)
@@ -154,6 +159,9 @@ def dispatch(run, mode, path, execute, observations, *, owner=None):
                         and event.get("deadline_ns")==sealed[0]["deadline_ns"]):
                     expired=event["action"]=="EXPIRED_UNMET"
                     native=fyp_managed.observe(owner,sealed)
+                    if not expired and (sealed[0].get("readback") or {}).get("iteration_evidence")=="UNKNOWN":
+                        if (event.get("counter_reopen") or {}).get("state")!="MEASURED_ZERO":
+                            raise ValueError("unverified counter on comparison replay")
                     if ((expired and not event["physical_pass"] and time.time_ns()>=event["deadline_ns"]
                             and native in (None,"EXPIRED_UNMET")) or
                             (native is None and event["action"] in ("PASS","CONDITIONAL_PASS")
@@ -167,6 +175,8 @@ def dispatch(run, mode, path, execute, observations, *, owner=None):
                     event["ledger"]=wf.digest([base,*rows])
                 if getattr(owner,"comparison_repair",None):
                     event["comparison_repair"]=owner.comparison_repair
+                if getattr(owner,"recorded_counter",None):
+                    event["counter_reopen"]=owner.recorded_counter
                 if event["action"]=="EXPIRED_UNMET":
                     retain_expired_evidence(event,done.get(path.name),[base,*rows])
             done[path.name]=event

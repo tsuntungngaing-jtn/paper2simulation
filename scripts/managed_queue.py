@@ -86,6 +86,12 @@ def comparison_closed(profile,digest,operation,result):
     event=latest[cfg["task"]]
     rows=campaign.ledger_rows(root/cfg["task"])
     request=result.get("request") or {}
+    if rows and (rows[0].get("readback") or {}).get("iteration_evidence")=="UNKNOWN":
+        proof=(request.get("observation") or {}).get("counter_reopen")
+        require(proof and ((proof["state"]=="NEEDED" and not event.get("counter_reopen"))
+                or event.get("counter_reopen")==proof)
+                and (event["action"]=="EXPIRED_UNMET" or proof["state"]=="MEASURED_ZERO"),
+                "unverified counter outcome")
     require(rows and local_cases.identity(rows[0])==local_cases.identity(cfg)
             and request.get("enrollment")==digest==event.get("owner")
             and request.get("ledger")==wf.digest(rows)==event.get("ledger",request.get("ledger"))
@@ -237,6 +243,12 @@ async def supervise(profiles, *, once=False):
             continue
         if once:
             return 3
+        if comparison and control.get("step")=="REOPEN_COUNTER":
+            # Explicitly re-enter the same durable registration, never resubmit its baseline.
+            if notified==(name,"REOPEN_COUNTER") or not control.get("deadline_ns") or began>=control["deadline_ns"]:
+                return 3
+            notified=(name,"REOPEN_COUNTER")
+            continue
         if result["state"] in ("RUNNING","PREPARING"):
             await asyncio.sleep(5)
             continue
