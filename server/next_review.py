@@ -173,7 +173,8 @@ def untried(doc,history,vetoes):
         if h in used:
             continue
         open_review="case" not in vetoes and h not in vetoes
-        eligible=open_review and nv.permitted(plan,h,item,last,history=history)
+        eligible=open_review and nv.permitted(plan,h,item,last,history=history,
+            prepared_metrics=doc.get("metrics",{}) if trial_policy.enabled(doc) and cfg.get("research_agent") is True else ())
         result[h]=dict(source=item["source"],experiment=nv.experiment(plan,h),
             eligible_for_review=eligible,diagnostic_only=not eligible and open_review and
                 nv.diagnostic_candidate(plan,h,item,last,history=history),

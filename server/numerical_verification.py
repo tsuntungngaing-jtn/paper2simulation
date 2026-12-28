@@ -692,7 +692,42 @@ def sibling_gap(plan,stamp,item,history):
     return check.get("status")==UNKNOWN and check.get("axis")==axis
 
 
-def permitted(plan,stamp,item,verification,*,history=()):
+def _initial_limit_option(plan,stamp,item,proposal,history):
+    """Permission to ask about convergence only. No usable parent response exists."""
+    axis=proposal["axis"]
+    qoi=proposal.get("qoi")
+    parts=proposal["addresses"].split("/",2)
+    if (axis not in NUMERICAL-{"sampling","quadrature"} or proposal.get("domain","numerics")!="numerics"
+            or item.get("origin")!="NEW_FROM_PAPER" or not text_fields(item,"source")
+            or len(parts)!=3 or parts[:2]!=["accuracy",qoi] or not qoi):
+        return False
+    parent=history[0]["asset"]
+    spec=plan.get("accuracy",{}).get(qoi,{}).get(parts[2],{})
+    series=spec.get("series")
+    if (spec.get("axis")!=axis or not isinstance(series,list) or not series
+            or series[0]!=parent or stamp not in series):
+        return False
+    for trial in history:
+        evidence=trial.get("verification") or {}
+        if (not _limited(trial,history[0]) or evidence.get("asset")!=trial.get("asset")
+                or evidence.get("status")!=UNKNOWN or evidence.get("reopen")!="VERIFIED"
+                or any(s.get("status") in ("PASS","FAIL") for s in trial.get("scores",{}).values())):
+            return False
+    builds=plan.get("builds",{})
+    a,b=builds.get(parent,{}),builds.get(stamp,{})
+    mesh_change=axis in ("space","local_mesh","wall_mesh")
+    if (not a.get("fixed") or a["fixed"]!=b.get("fixed") or not a.get("mesh") or not b.get("mesh")
+            or (a["mesh"]!=b["mesh"])!=mesh_change):
+        return False
+    for name,condition in plan.get("conditions",{}).items():
+        if condition.get("role")=="input":
+            left=a.get("settings",{}).get(name)
+            if not left or left!=b.get("settings",{}).get(name):
+                return False
+    return True
+
+
+def permitted(plan,stamp,item,verification,*,history=(),prepared_metrics=()):
     """An untrusted trial cannot license a fit. Use separately reviewed, frozen experiments."""
     if not verification:
         return not (history and plan)
@@ -709,6 +744,9 @@ def permitted(plan,stamp,item,verification,*,history=()):
                 or proposal.get("axis") not in NUMERICAL|{"geometry","scheme"}
                 or not text_fields(proposal,"addresses")):
             return False
+        if prepared_metrics and all(t.get("reason")=="LIMIT_UNCONFIRMED" for t in history):
+            return (proposal.get("qoi") in prepared_metrics
+                    and _initial_limit_option(plan,stamp,item,proposal,history))
         address=proposal["addresses"].split("/",2)
         series=()
         if len(address)==3 and address[0]=="accuracy":

@@ -62,8 +62,13 @@ def choose(folder, doc, contract, base, history, choices, prior, paper):
                 or answer["asset"] not in offered):
             raise ValueError("unbound prepared response")
     saved=wf.read(path) if path.exists() else None
+    context=""
+    if history[0].get("reason")=="LIMIT_UNCONFIRMED":
+        context="The parent reached its iteration limit. No valid parent contrast exists. "
+        if all(t.get("reason")=="LIMIT_UNCONFIRMED" for t in history):
+            context+="Test convergence only, using independent evidence for the proposed numerical change. "
     design=saved["proposal"] if saved else ask("propose",
-        "Use the signed changes from the common parent and the last reopened response. "
+        (context or "Use the signed changes from the common parent and the last reopened response. ")+
         "Cite the relevant paper page or frozen experiment source. Distinguish a saved-field "
         "check from a new solve. Never claim to have seen an unavailable figure. "
         "Choose one supplied asset by exact hash. Propose a discriminating mechanism with a "
@@ -75,7 +80,7 @@ def choose(folder, doc, contract, base, history, choices, prior, paper):
             or design["prediction"].startswith("Resolve observed discrepancy:")
             or design["falsifier"].strip()=="Unresolved discrepancy or invalid reopened result"):
         raise ValueError("non-discriminating proposal")
-    review=saved["review"] if saved else ask("review",
+    review=saved["review"] if saved else ask("review",context+
         "Independently check the proposal against the exact frozen asset, source and observed "
         "response. ACCEPT a discriminating test, VETO this asset for unsupported or confounded "
         "inference, or HOLD for a case-wide scientific veto. Repeat the proposal hash.",REVIEW,

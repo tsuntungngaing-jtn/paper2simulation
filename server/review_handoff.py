@@ -24,6 +24,26 @@ def measured_cap(doc,report,row):
             and events.get("save")==events.get("reopen")=="VERIFIED")
 
 
+def prepared_cap(doc,report,row):
+    """Route a managed initial limit to prepared review, never to study learning."""
+    from . import managed_job, science_workflow as wf
+    owner=managed_job.binding.get()
+    cfg=doc.get("improvement",{})
+    events=report.get("native_events") or {}
+    cap=(row.get("returned") or {}).get("iteration_limit")
+    pin=report.get("binding") or {}
+    plan=doc.get("numerical_verification") or {}
+    return bool(events.get("termination")=="LIMIT_UNCONFIRMED" and row.get("solver")=="fluent"
+            and owner and row.get("workflow_owner") and row["workflow_owner"]==getattr(owner,"key",None)
+            and not row.get("revision_of") and row.get("terminal_sha256")
+            and events.get("iteration_source")=="session-v1" and type(cap) is int and cap>0
+            and events.get("actual_iterations")==cap and events.get("reopen_iterations")=="MEASURED_ZERO"
+            and events.get("save")==events.get("reopen")=="VERIFIED"
+            and cfg.get("trial_policy")=="response-v1" and cfg.get("research_agent") is True
+            and cfg.get("corrections") and plan.get("veto") is False
+            and pin.get("trial_policy_sha256")==wf.digest(cfg) and pin.get("verification_sha256")==wf.digest(plan))
+
+
 def review(doc, report, row, execute):
     entry = continuation(doc, report, execute)
     result = dict(entry=entry, native_state=report["native_state"],
@@ -39,7 +59,8 @@ def review(doc, report, row, execute):
         return dict(result, action="RECONCILE_PARENT")
     # A successful parent and an independent stop drill are different processes.
     result["stop_drill"] = "NOT_CHECKED"
-    retry=measured_cap(doc,report,row)
+    prepared=prepared_cap(doc,report,row)
+    retry=prepared or measured_cap(doc,report,row)
     if row["solver"]=="fluent" and events["termination"]!="CONVERGED" and not retry:
         return dict(result, action="DIAGNOSE_CONVERGENCE")
     if entry != "ENTER_CORRECTION":
@@ -60,6 +81,7 @@ def review(doc, report, row, execute):
     if time.time_ns() >= row["deadline_ns"] or time.perf_counter_ns() >= row["watch_end_tick"]:
         return dict(result, action="EXPIRED")
     if (report.get("queue") and report["queue"][0].get("read_only")
+            and not (prepared and report["queue"][0].get("domain")=="numerics")
             or doc["improvement"].get("max_revisions") == 0):
         return dict(result, action="DIAGNOSE_ONLY")
     axes = sorted(report.get("binding", {}).get("adjustable", {}))

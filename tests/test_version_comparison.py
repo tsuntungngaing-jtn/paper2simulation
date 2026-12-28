@@ -310,6 +310,46 @@ class Compare(unittest.TestCase):
     def test_numerical_external_limit_expired_before_upgrade(self):
         self.managed_comparison("stream-limit",expired_first=True)
 
+    def test_numerical_external_initial_limit(self):
+        self.initial_limit("ACCEPT")
+
+    def test_numerical_external_initial_limit_veto(self):
+        self.initial_limit("VETO")
+
+    def test_numerical_external_initial_limit_late_review(self):
+        self.initial_limit("LATE")
+
+    def test_numerical_external_initial_limit_expired(self):
+        self.initial_limit("EXPIRED")
+
+    def initial_limit(self,decision):
+        calls=[]
+        def consult(packet,until,**kw):
+            design=dict(hypothesis="iteration instability",alternative="underresolved gradient",
+                        prediction="reach native convergence",falsifier="limit reached again",
+                        evidence="synthetic solver series",next_check="check native termination")
+            if "options" not in packet:
+                answer=dict(design,asset="NONE",reason="no measured parent contrast")
+                return {k:answer[k] for k in kw["schema"]["required"]}
+            calls.append(packet["role"])
+            parent,=packet["attempts"]
+            self.assertEqual((parent["decision"],parent["termination"],parent["actual_iterations"]),
+                             ("INVALID","LIMIT_UNCONFIRMED",1000))
+            self.assertIsNone(parent["measurement"])
+            self.assertIsNone(parent["selected"])
+            asset,=packet["options"]
+            if packet["role"]=="review":
+                if decision=="LATE":
+                    raise TimeoutError("synthetic review timeout")
+                return dict(asset=asset,decision=decision,reason="synthetic independent decision")
+            return dict(design,asset=asset)
+        with patch("server.research_agent.consult",consult):
+            self.managed_comparison("initial-limit",resume=decision=="ACCEPT",expired_first=decision=="EXPIRED")
+        if decision=="LATE":
+            self.assertTrue(calls and calls==["propose","review"]*calls.count("review"))
+        else:
+            self.assertEqual(calls,[] if decision=="EXPIRED" else ["propose","review"])
+
     def test_numerical_external_experiment(self):
         from scripts import managed_queue
         from server import campaign, recovery
@@ -556,6 +596,15 @@ class Compare(unittest.TestCase):
                 for i,c in enumerate(pool)}
             if verify=="veto":
                 p["veto"]=True
+            if verify=="initial-limit":
+                cfg.update(research_agent=True,max_revisions="until_deadline")
+                stamp=pool[0]["sha256"]
+                parent=pool[0]["parent_sha256"]
+                p["builds"][stamp]["mesh"]=p["builds"][parent]["mesh"]
+                p["experiments"][stamp].update(axis="solver",qoi="bulk",addresses="accuracy/bulk/iteration",
+                    hypothesis="iteration instability",alternative="spatial error",source="solver sensitivity",
+                    prediction="native convergence",falsifier="limit reached again")
+                p["accuracy"]["bulk"]["iteration"]=dict(axis="solver",series=[parent,stamp],definition="mean")
             if verify=="stream-limit":
                 p["balances"]["power"].pop("budget")
                 cfg["max_revisions"]="until_deadline"
@@ -617,7 +666,7 @@ session.transcript.register_callback.side_effect=register""",
     for name in ("result.cas.h5","result.dat.h5"):
         Path(name).write_bytes((source/name).read_bytes())
     return""")
-        if verify=="stream-limit":
+        if verify in ("stream-limit","initial-limit"):
             self.plan.write_text(json.dumps(dict(wf.read(self.plan),iterations=1000,checkpoint_interval=250)))
             script=script.replace('session.rp_vars.side_effect=[0,3] if sys.argv[2]=="solve" else [3,3]',
                 '''limited=Path("current.cas.h5").read_bytes()==b"new"
@@ -634,6 +683,9 @@ else:
     session.settings.solution.run_calculation.iterate.side_effect=chunk""")
             script=script.replace("Path('result.dat.h5')","Path(file_name.replace('.cas.h5','.dat.h5'))")
             script=script.replace("call_count==(1 if","call_count==((4 if limited else 1) if")
+            if verify=="initial-limit":
+                script=script.replace('limited=Path("current.cas.h5").read_bytes()==b"new"',
+                                      'limited=Path("current.cas.h5").read_bytes()!=b"new"')
         if counter:
             plan=dict(wf.read(self.plan),iterations=320)
             if self.folder.parent!=self.home:
@@ -696,12 +748,71 @@ if sys.argv[2]=="counter-reopen":
                         return dict(classification="HOLD_RECONCILE",reason="unverified iteration stream")
                     return inspect(row,folder)
                 old=patch.object(m.clinic_reconcile,"inspect_pair_member",previous)
-            with (old if counter=="continue" or verify=="stream-limit" else nullcontext(),
+            prior_hold=verify=="initial-limit" and (expired_first or resume)
+            if prior_hold:
+                old=patch.object(m.clinic_reconcile,"inspect_pair_member",
+                    return_value=dict(classification="HOLD_RECONCILE",reason="unbound iteration limit"))
+            with (old if counter=="continue" or verify=="stream-limit" or prior_hold else nullcontext(),
                   patch("server.saved_face_review.collect",return_value=None) if verify=="saved-faces" else nullcontext(),
                   patch("server.fluent_reopen.command",side_effect=AssertionError) as premature):
                 self.assertIn("QUEUED_ONLY",str(asyncio.run(api.call_tool("workflow_run",args))))
                 result=service.future.result(timeout=80)
                 premature.assert_not_called()
+            if verify=="initial-limit":
+                from server import fluent_trace
+                service.disconnect()
+                if prior_hold:
+                    self.assertEqual(result["state"],"HOLD_RECONCILE")
+                    self.assertEqual(result["reason"],"unbound iteration limit")
+                    original,=m.campaign.ledger_rows(self.task)
+                    if resume:
+                        with tempfile.TemporaryDirectory() as d, patched_checkout(Path(d),self.archive):
+                            upgraded=m.Service(file,key)
+                            self.addCleanup(upgraded.disconnect)
+                            asyncio.run(m.create(upgraded).call_tool("workflow_run",args))
+                            result=upgraded.future.result(timeout=80)
+                            upgraded.disconnect()
+                            self.assertEqual(result["case"]["comparison_repair"]["original_archive"],
+                                             local.fr._hash(self.archive))
+                rows=m.campaign.ledger_rows(self.task)
+                base=rows[0]
+                if prior_hold:
+                    self.assertEqual(base,original)
+                self.assertEqual(fluent_trace.verified(base,complete_limit=True),(1000,False))
+                self.assertEqual(base["readback"]["iteration_evidence"],"MEASURED_ZERO")
+                self.assertEqual(len(rows),1+int(resume),str(result)[:1400])
+                if not expired_first:
+                    self.assertEqual(result["state"],"BLOCKED_REDIAGNOSE",str(result)[:1000])
+                if resume:
+                    self.assertEqual(rows[1]["input_sha256"],pool[0]["sha256"])
+                    self.assertEqual(rows[1]["revision_of"],base["input_sha256"])
+                for row in rows:
+                    self.assertEqual(row["workflow_owner"],key)
+                    self.assertEqual(row["deadline_ns"],base["deadline_ns"])
+                    self.assertEqual(row["first_submit_ns"],base["first_submit_ns"])
+                with tempfile.TemporaryDirectory() as d, patched_checkout(Path(d),self.archive):
+                    for expiry in ([True] if expired_first else [False,True]):
+                        host=m.Service(file,key)
+                        self.addCleanup(host.disconnect)
+                        with patch("time.time_ns",return_value=base["deadline_ns"]+1) if expiry else nullcontext():
+                            asyncio.run(m.create(host).call_tool("workflow_run",args))
+                            result=host.future.result(timeout=30)
+                            host.disconnect()
+                        self.assertEqual(result["state"],"EXPIRED_UNMET" if expiry else "BLOCKED_REDIAGNOSE",str(result)[:1200])
+                        first,*later=result["case"]["rounds"]
+                        self.assertEqual((first["decision"],first["reason"],first["selected_after"]),
+                                         ("INVALID","LIMIT_UNCONFIRMED",None))
+                        self.assertFalse(first["verification"].get("sample"))
+                        self.assertFalse(any(s["status"] in ("PASS","FAIL") for s in first["scores"].values()))
+                        self.assertEqual([t["decision"] for t in later],["VERIFY"] if resume else [])
+                        if later:
+                            self.assertEqual(later[0]["trial_plan"]["research"]["review"]["decision"],"ACCEPT")
+                            self.assertFalse(later[0]["verification"]["checks"]["accuracy/bulk/iteration"].get("differences"))
+                        self.assertFalse(result["scientific_pass"])
+                        self.assertEqual(result["case_complete"],expiry)
+                        self.assertEqual(m.campaign.ledger_rows(self.task),rows)
+                        self.assertEqual(launch.call_count,len(rows))
+                return
             if counter:
                 service.disconnect()
                 launch.return_value=[sys.executable,"-I","-B","-c",revision_script,str(fx.fixtures.ROOT),"solve",revision_script]

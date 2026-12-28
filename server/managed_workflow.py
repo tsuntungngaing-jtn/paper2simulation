@@ -131,12 +131,9 @@ def audit(row, root, *, terminal_only=False):
         evidence=inspect(row,result["saved_step"])
         require(terminal_only or evidence["state"]=="MEASURED_ZERO", evidence["reason"])
         return evidence
-    elif result["classification"]=="FLUENT_LIMIT_UNCONFIRMED":
-        # Only the terminal and independent readback are established. The
-        # scientific assessment still rejects this revision for scoring.
-        require(row.get("revision_of") and row.get("workflow_owner"),"UNBOUND_LIMIT")
     else:
-        require(result["classification"] == "MATCHED_RECEIPTS",
+        # A sealed limit establishes accounting and reopen only, never convergence.
+        require(result["classification"] in ("MATCHED_RECEIPTS","FLUENT_LIMIT_UNCONFIRMED"),
                 result.get("reason", "UNVERIFIED_FLUENT"))
 
 
@@ -428,9 +425,10 @@ def run(owner):
         owner.check(base,base)
         result.update(parent_terminal_sha256=base["terminal_sha256"],parent_job=base["job_root_pid"],
                       termination=report["native_events"]["termination"])
-        from .review_handoff import measured_cap, review
+        from .review_handoff import measured_cap, prepared_cap, review
         if (result["termination"] in ("UNKNOWN","LIMIT_UNCONFIRMED")
-                or (base["solver"]=="fluent" and result["termination"]!="CONVERGED")) and not measured_cap(doc,report,base):
+                or (base["solver"]=="fluent" and result["termination"]!="CONVERGED")) and not (
+                    measured_cap(doc,report,base) or prepared_cap(doc,report,base)):
             from .next_review import attach
             result.update(state="DIAGNOSE_CONVERGENCE")
             attach(owner.folder,doc,report,result,True)

@@ -144,9 +144,18 @@ def _inspect(row,folder,*,original_pair):
             count,done=proof
             limited=not done
             if limited:
-                need(not missing and r.get("revision_of") and r.get("workflow_owner")
+                if r.get("revision_of"):
+                    submitted=r["revision_submit_ns"]
+                else:
+                    # A managed first submission has its own frozen snapshot and
+                    # no revision lineage. A partial child is not a baseline.
+                    need(r.get("science_snapshot_sha256") and "revision_of" not in r
+                         and "revision_submit_ns" not in r and "parent_job" not in r
+                         and "parent_job" not in r.get("evidence",{}),"unbound initial limit")
+                    submitted=r["first_submit_ns"]
+                need(not missing and r.get("workflow_owner")
                      and row.get("terminal_sha256") and r=={k:v for k,v in row.items() if k!="terminal_sha256"}
-                     and r["first_submit_ns"]<=r["revision_submit_ns"]<=r["returned"]["at_ns"]
+                     and r["first_submit_ns"]<=submitted<=r["returned"]["at_ns"]
                      <=r["empty_observed_ns"]<=r["finished_ns"],"unbound iteration limit")
                 from .response_evidence import scalar
                 from .local_cases import identity

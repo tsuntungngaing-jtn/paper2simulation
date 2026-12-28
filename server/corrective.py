@@ -185,6 +185,8 @@ def run(path, report, folder, doc, out, finish, execute):
     limit = cfg.get("max_revisions", "until_deadline" if enabled(doc) else None)
     reserve = number(cfg.get("reserve_s",0))
     parent = base["input_sha256"]
+    from .review_handoff import prepared_cap
+    initial_limit=prepared_cap(doc,report,base)
     out.update(first_submit_ns=first, deadline_ns=end, actions=report["queue"])
     if (plan_path.parent != root or base["submissions"] != 1 or base["active_at_close"] != 0
             or not 0 < first <= time.time_ns() or end-first != local.FOUR_HOURS_NS
@@ -283,6 +285,8 @@ def run(path, report, folder, doc, out, finish, execute):
                             "unbound recorded scheme review")
                 else:
                     review=receipt(folder,contract,seen[:-1],stamp)
+                    if initial_limit and all(t.get("reason")=="LIMIT_UNCONFIRMED" for t in out["history"]):
+                        require(review,"missing prepared limit review")
             except (KeyError,ValueError,TypeError,OSError) as exc:
                 return finish("REVISION_MISMATCH",reason=str(exc))
             if review:
@@ -370,7 +374,8 @@ def run(path, report, folder, doc, out, finish, execute):
             issues.insert(0,"metric")
         guard = (path,wf.digest(doc),binding,list(seen))
         available={h:entry for h,entry in pool.items() if h not in seen and h not in vetoes
-                   and permitted(verification_plan,h,entry[1],trial.get("verification"),history=out["history"])}
+                   and permitted(verification_plan,h,entry[1],trial.get("verification"),history=out["history"],
+                                 prepared_metrics=doc["metrics"] if initial_limit else ())}
         def supplement():
             from .fluent_scheme import propose
             require(report["binding"].get("trial_policy_sha256")==wf.digest(cfg)

@@ -251,13 +251,14 @@ def dispatch(run, mode, path, execute, observations, *, owner=None):
                     status=observe(owner,[base,*rows])
                     if status and not (status=="EXPIRED_UNMET" and result["state"]==status):
                         verdict=dict(verdict=status)
-                    # The previous release could hold before the last revision
+                    # The previous release could hold before the last Job
                     # reached the scientific journal. Rebuild only on a first
                     # reconnect after expiry, never by restarting correction.
-                    if (rows and verdict.get("verdict")=="EXPIRED"
+                    last=rows[-1] if rows else base
+                    if (verdict.get("verdict")=="EXPIRED"
                             and len(done.get(path.name,{}).get("rounds") or [])!=len(rows)+1
-                            and rows[-1].get("returned",{}).get("iteration_source")=="session-v1"
-                            and describe(rows[-1])["termination"]=="LIMIT_UNCONFIRMED"):
+                            and last.get("returned",{}).get("iteration_source")=="session-v1"
+                            and describe(last)["termination"]=="LIMIT_UNCONFIRMED"):
                         from .next_review import sealed_history
                         _,sealed,trials,_,_=sealed_history(path)
                         if sealed!=[base,*rows] or trials[-1].get("reason")!="LIMIT_UNCONFIRMED":

@@ -97,6 +97,60 @@ def test_review_sibling_does_not_inherit_a_certificate(fault):
     assert wf.digest(history)==before and not nv.supported(history[-1])
 
 
+@pytest.mark.parametrize("scenario",[
+    "first","solver","time","space","wall_mesh","local_mesh",
+    "sampling","quadrature","geometry","material","physical","parent","used","foreign","unknown",
+    "score","sample","source","origin","review","veto","case-veto","qoi","series","axis",
+    "missing-build","fixed","settings","changed-grid","unchanged-grid"])
+def test_prepared_limit_is_reviewable_without_inventing_a_control(scenario):
+    axis=scenario if scenario in nv.AXES else "solver"
+    if scenario=="unchanged-grid": axis="space"
+    plan=slab("base","tried","next")
+    if axis=="time": plan["regime"]="transient conduction"
+    item=dict(sha256="next",parent_sha256="base",domain="numerics",origin="NEW_FROM_PAPER",
+              source="synthetic conduction study")
+    proposal=dict(axis=axis,qoi="bulk",addresses="accuracy/bulk/test",veto=False,domain="numerics",
+        hypothesis="unresolved iteration",alternative="poor conditioning",prediction="residual decay",
+        falsifier="residual stagnation",source=item["source"],review="independent fixture")
+    plan["experiments"]={"next":proposal}
+    spec=plan["accuracy"]["bulk"]["test"]=dict(axis=axis,series=["base","next"])
+    child=plan["builds"]["next"]
+    if axis in ("solver","time") or scenario=="unchanged-grid": child["mesh"]=plan["builds"]["base"]["mesh"]
+    if scenario=="changed-grid": child["mesh"]="different"
+    if scenario=="missing-build": plan["builds"].pop("next")
+    if scenario=="fixed": child["fixed"]="different material"
+    if scenario=="settings": child["settings"]["cold"]["value"]=92
+    if scenario=="physical": item["domain"]="material"
+    if scenario=="parent": item["parent_sha256"]="other"
+    if scenario=="source": item["source"]=""
+    if scenario=="origin": item["origin"]="HISTORICAL"
+    if scenario=="review": proposal.pop("review")
+    if scenario=="veto": proposal["veto"]=True
+    if scenario=="case-veto": plan["veto"]=True
+    if scenario=="qoi": proposal["qoi"]="other"
+    if scenario=="series": spec["series"]=["other","next"]
+    if scenario=="axis": spec["axis"]="space"
+    def capped(asset,pid):
+        events=dict(job_key=["host","paper","case","op","fluent",pid,123+pid,asset],
+            save="VERIFIED",reopen="VERIFIED",termination="LIMIT_UNCONFIRMED",actual_iterations=1000,
+            iteration_source="session-v1",reopen_iterations="MEASURED_ZERO")
+        verification=dict(asset=asset,status=nv.UNKNOWN,reopen="VERIFIED",checks={},termination=events["termination"])
+        return dict(asset=asset,events=events,decision="INVALID",reason=events["termination"],verification=verification)
+    history=[capped("base",1)]
+    if scenario!="first": history.append(capped("next" if scenario=="used" else "tried",2))
+    if scenario=="foreign": history[-1]["events"]["job_key"][3]="other"
+    if scenario=="unknown": history[0]["events"]["reopen_iterations"]="UNKNOWN"
+    if scenario=="score": history[0]["residuals"]={"bulk":0}
+    if scenario=="sample": history[0]["verification"]["sample"]=dict(asset="base")
+    before=wf.digest(history)
+    evidence=history[-1]["verification"]
+    assert not nv.permitted(plan,"next",item,evidence,history=history)
+    allowed=scenario in ("first","solver","time","space","wall_mesh","local_mesh")
+    assert not nv.permitted(plan,"next",item,evidence,history=history,prepared_metrics=("pressure",))
+    assert nv.permitted(plan,"next",item,evidence,history=history,prepared_metrics=("bulk",))==allowed
+    assert wf.digest(history)==before and not nv.supported(history[-1])
+
+
 @pytest.mark.parametrize("solver",["comsol","fluent"])
 def test_analytic_slab(solver):
     doc,row,events=fixture(solver)
