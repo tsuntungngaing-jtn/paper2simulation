@@ -58,7 +58,7 @@ def resistance(*, peak_k, inlet_k, power_w, equivalent_units=None):
 
 
 def equilibrium_wall(*, distance, k, rho, mu, speed, cmu, kappa, E, attached,
-                     cp=None, conductivity=None, prt=None):
+                     cp=None, conductivity=None, prt=None, composite=False):
     """Smooth stationary wall, equilibrium log layer, local SI values at a matching point."""
     for value in (distance,k,rho,mu,speed,cmu,kappa,E):
         number(value,True)
@@ -67,6 +67,27 @@ def equilibrium_wall(*, distance, k, rho, mu, speed, cmu, kappa, E, attached,
     out=dict(y_plus_k=yp,k_velocity_m_s=scale)
     if attached is not True:
         return dict(out,missing="resolve separation, reversal or non-equilibrium wall treatment")
+    if composite:
+        # Select the upper linear/log intersection, never the spurious small root.
+        lm=math.log(E*max(yp,1/kappa))/kappa
+        if math.log(E/kappa)<1:
+            raise ValueError("no momentum crossover")
+        gamma=.001*yp**4/(1+yp)
+        viscous=2*(mu/rho)*k/distance**2
+        log=scale**3/(kappa*distance)
+        out.update(shear=number(mu*speed/distance*max(1,yp/lm)),
+                   epsilon=number(viscous*math.exp(-gamma)+(log*math.exp(-1/gamma) if gamma else 0)),
+                   momentum="linear" if yp<=lm else "log")
+        if any(v is not None for v in (cp,conductivity,prt)):
+            pr=mu*number(cp,True)/number(conductivity,True)
+            ratio=pr/number(prt,True)
+            offset=9.24*(ratio**0.75-1)*(1+0.28*math.exp(-0.007*ratio))
+            if math.log(E/(kappa*ratio))+kappa*offset<1:
+                raise ValueError("no thermal crossover")
+            lt=prt*(math.log(E*max(yp,1/(kappa*ratio)))/kappa+offset)
+            out.update(thermal_resistance=number(distance/conductivity/max(1,pr*yp/lt)),
+                       thermal="linear" if pr*yp<=lt else "log")
+        return out
     up=math.log(E*yp)/kappa
     # Above the upper intersection of the linear and logarithmic laws.
     if yp<=1/kappa or not 0<up<yp:

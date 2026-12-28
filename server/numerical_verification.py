@@ -67,7 +67,7 @@ def read_from(plan,row,observed):
     return read
 
 
-def condition(out,spec,read,build,name):
+def condition(out,spec,read,build,name,composite=False):
     role=spec["role"]
     out.update(role=role,unit=spec["unit"])
     require(role in ("response","input","realization"),"unknown condition role")
@@ -83,7 +83,8 @@ def condition(out,spec,read,build,name):
                 inputs.update(cp="J/(kg*K)",conductivity="W/(m*K)",prt="1")
             values={k:read(spec[k],unit) for k,unit in inputs.items()}
             forward=read(spec["signed_shear"],"Pa")>0
-            expected=si.equilibrium_wall(**values,attached=spec.get("attached") is True and forward)
+            expected=si.equilibrium_wall(**values,attached=spec.get("attached") is True and forward,
+                                         composite=composite)
         else:
             units={"unit_k_w":"K/W","system_k_w":"K/W"}
             require(text_fields(spec,"power_basis"),"resolve the measured power scope")
@@ -373,17 +374,25 @@ def assess(doc,row,events,scores,history=()):
             if item["status"] not in (SUPPORTED,"OBSERVED"):
                 gaps.append(name+": "+str(item.get("missing") or item.get("basis",{}).get("next_check")))
 
-        if (plan.get("wall_model") or {}).get("method")=="rng-equilibrium" and row["solver"]=="comsol":
+        wall_method=(plan.get("wall_model") or {}).get("method")
+        if wall_method in ("rng-equilibrium","rng-composite") and row["solver"]=="comsol":
             from . import rng_native
             from .clinic_approval import sha
             from pathlib import Path
             recipe=Path(row["folder"])/"NativeRecipe.java"
             try:
                 require(sha(recipe)==asset,"changed native wall recipe")
-                rng_native.check_scope(doc,recipe,read=read)
+                params=rng_native.check_scope(doc,recipe,read=read)
             except OSError as exc:
                 raise ValueError("missing native wall recipe") from exc
-            result["wall_gaps"]=rng_native.applicability(rb["quantities"])
+            result["wall_gaps"]=rng_native.applicability(rb["quantities"],params)
+            if "postProbe" in params:
+                from .rng_post import assess as inspect_post
+                result["post"]=inspect_post(params,rb["quantities"])
+                result["wall_gaps"].extend(result["post"]["gaps"])
+            if "epsilonInlet" in params:
+                result["epsilon_flux_residual_m5_s4"]=(
+                    rb["quantities"]["epsFlux"]["reopened"]-rb["quantities"]["epsFeed"]["reopened"])
             checks["wall/validity"]=dict(status=UNKNOWN if result["wall_gaps"] else "OBSERVED",
                 basis=plan["wall_model"],missing=result["wall_gaps"])
             gaps.extend(result["wall_gaps"])
@@ -406,7 +415,7 @@ def assess(doc,row,events,scores,history=()):
         if not conditions or not any(c.get("role")=="input" for c in conditions.values()):
             gaps.append("verify a prescribed setting, reviewed recipe and actual field")
         for name,spec in conditions.items():
-            check("condition/"+name,spec,condition,read,build,name)
+            check("condition/"+name,spec,condition,read,build,name,wall_method=="rng-composite")
         for key in inventory["required_observations"]:
             if key not in conditions:
                 gaps.append("missing local condition or branch: "+key)

@@ -112,15 +112,29 @@ OUTWARD={"massInOutward","massOut","energyInOutward","energyOut","jointOutward",
          "momentumInX","momentumOutX","dragWall"}
 
 
-def reports(post):
+def reports(post,params=None):
+    p=params or {}
+    raw=list(REPORTS)
+    if "epsilonInlet" in p:
+        raw.extend([
+            ("epsFeed","IntSurface","rngInlet","u*rngEin","m^5/s^4"),
+            ("epsFlux","IntSurface","rngInlet","u*rngE-rngD*rngE*rngZx","m^5/s^4"),
+            ("epsInletMax","MaxSurface","rngInlet","rngE","m^2/s^3")])
+    if "wallLaw" in p:
+        raw.extend([("minDragCoefficient","MinSurface","rngWall","rngDrag","kg/(m^2*s)"),
+                    ("epsWallMin","MinSurface","rngWall","rngEw","m^2/s^3")])
     if post:
-        return REPORTS+POST_REPORTS,dict(DERIVED,postReactionX=POST_REACTION)
-    return REPORTS,DERIVED
+        if "postProbe" in p:
+            raw=[(key,kind,"rngFlat" if key=="minStress" else face,expr,unit)
+                 for key,kind,face,expr,unit in raw]
+            raw.append(("minStressAll","MinSurface","rngWall","rngDrag*rngUx","Pa"))
+        return raw+POST_REPORTS,dict(DERIVED,postReactionX=POST_REACTION)
+    return raw,DERIVED
 
 
 def signals(params=None):
     post=params is not None and params["postR"]>0
-    raw,derived=reports(post)
+    raw,derived=reports(post,params)
     rows=raw+[(key,"derived",*spec) for key,spec in derived.items()]
     result={name:dict(source="NativeRecipe/"+kind,selection=selection,expression=expr,
                       unit=unit,window="steady") for name,kind,selection,expr,unit in rows}
@@ -145,11 +159,19 @@ def reductions(post=False):
     return "\n        ".join(output)
 
 
+def inlet_trace(p,*,composite=False):
+    """Scale implied by the prescribed inlet k, not by initialization or a solution."""
+    from .scientific_readback import equilibrium_wall
+    return equilibrium_wall(distance=p["rngGap"],k=p["rngKin"],rho=p["rngRho"],mu=p["rngMu"],
+        speed=p["rngSpeed"],cmu=p["rngCmuW"],kappa=p["rngKappa"],E=p["rngElog"],attached=True,
+        cp=p["rngCp"],conductivity=p["rngKf"],prt=p["rngPrt"],composite=composite)
+
+
 def render(params):
-    if not isinstance(params,dict) or set(params)!=set(UNITS):
+    if not isinstance(params,dict) or set(params)-{"wallLaw","epsilonInlet","postProbe"}!=set(UNITS):
         raise ValueError("supply exactly the reviewed channel parameters in SI")
-    for key,value in params.items():
-        number(value,key not in ("postR","rngPout","rngLoad","postX"))
+    for key in UNITS:
+        number(params[key],key not in ("postR","rngPout","rngLoad","postX"))
     p=params
     if not (0<p["hotStart"]<p["hotEnd"]<p["bodyL"]
             and 0<=p["postR"]<min(p["spanW"]/2,p["postX"],p["bodyL"]-p["postX"])
@@ -166,6 +188,34 @@ def render(params):
                  "-rngRho*rngCp*(u*d(rngFluidRise,x)+v*d(rngFluidRise,y)+w*d(rngFluidRise,z))/1[W/(m*K)]"),
                 ("heats","rngSolidRise","rngKs/1[W/(m*K)]","0")])
     source=TEMPLATE.read_text(encoding="utf8")
+    inlet='"DirichletBoundary","rngInlet","r","log(rngEin/rngE0)"'
+    if "epsilonInlet" in p:
+        if p["epsilonInlet"]!="upstream-flux":
+            raise ValueError("unknown epsilon inlet")
+        # Outward D*d_n(epsilon) = (-u.n)*(epsilon_feed-epsilon).
+        # The PDE transports log(epsilon/E0) with c=D*epsilon/E0/(1 m²/s).
+        inlet='"FluxBoundary","rngInlet","g","u*(rngEin-rngE)/rngE0/1[m^2/s]"'
+    source=source.replace("/*EPS_INLET*/",inlet)
+    variables=VARIABLES.copy()
+    if "wallLaw" in p:
+        if p["wallLaw"]!="composite":
+            raise ValueError("unknown wall treatment")
+        inlet_trace(p,composite=True)  # check existence of both upper intersections
+        # Linear and log layers meet at the upper root. Extend the log function
+        # constantly below the minimum of (linear - log) to avoid its small root.
+        variables.update(
+            rngLm="log(rngElog*max(rngYp,1/rngKappa))/rngKappa",
+            rngLt="rngPrt*(log(rngElog*max(rngYp,1/(rngKappa*rngRatio)))/rngKappa+rngPj)",
+            rngDrag="rngMu/rngGap*max(1,rngYp/rngLm)",
+            rngRwall="rngGap/rngKf/max(1,rngPr*rngYp/rngLt)",
+            rngGamma="0.001*rngYp^4/(1+rngYp)",
+            rngEw="2*(rngMu/rngRho)*rngK/rngGap^2*exp(-rngGamma)"
+                  "+if(rngGamma>0,rngUstar^3/(rngKappa*rngGap)*exp(-1/rngGamma),0[m^2/s^3])")
+    if "postProbe" in p:
+        from .rng_post import augment
+        if p["postR"]<=0:
+            raise ValueError("post sampling requires a post")
+        source=augment(source,p)
     post=p["postR"]>0
     source=source.replace("/*POST_GROUPS*/",',"rngPost","rngFlat"' if post else "")
     if not post:
@@ -173,8 +223,8 @@ def render(params):
         source=re.sub(r"^ +// BEGIN POST\n.*?^ +// END POST\n","",source,flags=re.M|re.S)
     return TAG+json.dumps(params,sort_keys=True)+"\n"+MODEL+"\n"+source.replace(
         "/*PARAMETERS*/",table((key,str(p[key])+"["+unit+"]") for key,unit in UNITS.items())).replace(
-        "/*VARIABLES*/",table(VARIABLES.items())).replace("/*TRANSPORT*/",table(eqs)).replace(
-        "/*REPORTS*/",table(reports(post)[0])).replace("/*REDUCTIONS*/",reductions(post))
+        "/*VARIABLES*/",table(variables.items())).replace("/*TRANSPORT*/",table(eqs)).replace(
+        "/*REPORTS*/",table(reports(post,p)[0])).replace("/*REDUCTIONS*/",reductions(post))
 
 
 def verify(source):
@@ -188,13 +238,14 @@ def check_scope(doc,asset,*,read=None):
     plan=doc.get("numerical_verification") or {}
     wall=plan.get("wall_model") or {}
     params=verify(asset.read_text(encoding="utf8"))
-    if (wall.get("method")!="rng-equilibrium" or plan.get("veto") is not False
+    composite="wallLaw" in params
+    if (wall.get("method")!=("rng-composite" if composite else "rng-equilibrium") or plan.get("veto") is not False
             or not isinstance(plan.get("review"),str) or not plan["review"].strip()
-            or wall.get("attached_high_re") is not True
+            or (not composite and wall.get("attached_high_re") is not True)
             or not all(isinstance(wall.get(k),str) and wall[k].strip() for k in
                        ("matching_surface","inlet_basis","outlet_basis","regime_basis"))):
-        raise ValueError("review matching distance, high-Re attachment, inlet turbulence and outlet reverse flow")
-    if params["postR"]>0 and (not isinstance(wall.get("wake_evidence"),str) or not wall["wake_evidence"].strip()):
+        raise ValueError("review matching distance, attachment, inlet turbulence and outlet reverse flow")
+    if params["postR"]>0 and "postProbe" not in params and (not isinstance(wall.get("wake_evidence"),str) or not wall["wake_evidence"].strip()):
         raise ValueError("review separation and reattachment around the post before release")
     available=signals(params)
     for key,spec in plan.get("signals",{}).items():
@@ -222,22 +273,31 @@ def check_scope(doc,asset,*,read=None):
                 total=read("postPressureX","N")+read("postViscousX","N")
                 if not consistent(read("postReactionX","N"),total):
                     raise ValueError("inconsistent post reaction components")
+    return params
 
 
-def applicability(values):
+def applicability(values,params=None):
     """Branch inequalities are model domain constraints, not numerical error tolerances."""
     gaps=[]
-    for key in ("upMin","momentumBranch","heatBranch","minStress","minResistance"):
+    branches=("minDragCoefficient","epsWallMin") if params and "wallLaw" in params else (
+        "upMin","momentumBranch","heatBranch")
+    for key in (*branches,"minStress","minResistance"):
         if number(values[key]["reopened"])<=0:
             gaps.append("outside attached equilibrium wall assumptions: "+key)
     for key in ("backIn","backOut"):
         if number(values[key]["reopened"])!=0:
             gaps.append("review reversed boundary flux and incoming data: "+key)
+    if params and "epsilonInlet" in params:
+        for key in ("epsFeed","epsFlux"):
+            if number(values[key]["reopened"])<=0:
+                gaps.append("nonpositive epsilon transport at the prescribed positive inlet: "+key)
     return gaps
 
 
 def initial_warning(p):
     """Screen the initial scale assuming attachment. Only reopened fields establish applicability."""
+    if "wallLaw" in p:
+        return
     from .scientific_readback import equilibrium_wall
     try:
         check=equilibrium_wall(distance=p["rngGap"],k=p["rngK0"],rho=p["rngRho"],mu=p["rngMu"],

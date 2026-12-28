@@ -170,6 +170,53 @@ temperature relative to the inlet. Bind only matching definitions to
 scores. Undefined ratios have no score. Changing the power scope,
 pressure convention or length requires a distinct reviewed definition.
 
+## Inlet and wall repair
+
+Before a managed profile exists, run the following on the existing channel parameters
+or inspection configuration and the existing physics review. Use a fresh output directory.
+
+```sh
+python -m server.rng_research original.json review.md draft --consult
+python -m server.rng_native draft/parameters.json draft/NativeRecipe.java --compile-only MULTIPHYSICS_ROOT
+```
+
+The first command writes `proposal.json` and, when a change is available,
+`parameters.json`. Omit `--consult` for arithmetic replay. In a prepared task
+with an active numerical veto, `workflow_run` returns the draft changes under
+`correction` and consults the existing researcher when enabled. Review the
+prediction, competing explanation and falsifier. A draft has no release
+authority. Use the usual inspection on the changed recipe and the existing
+independent review before submission. Keep the original for comparison.
+
+- `epsilonInlet="upstream-flux"` retains prescribed k and interprets εin as
+  the upstream feed. With inward velocity u at x=0, the transported flux is
+  uε − D∂xε = uεin. The wall supplies the edge value. Check `epsFlux`
+  against `epsFeed`, the inlet distribution and backflow on reopening.
+  This is a conditional scalar transport application of the
+  [Danckwerts inflow](https://doc.comsol.com/6.3/doc/com.comsol.help.porous/porous_ug_chemsptrans.08.68.html).
+  Keep a documented pointwise inlet fixed if required by the source.
+- `wallLaw="composite"` uses `wall_model.method="rng-composite"`. Match
+  [momentum](https://cpp.openfoam.org/v12/nutkWallFunctionFvPatchScalarField_8C_source.html)
+  and [heat](https://cpp.openfoam.org/v12/alphatJayatillekeWallFunctionFvPatchScalarField_8C_source.html)
+  at their separate upper linear/log intersections. Low-branch shear is μUt/d,
+  thermal resistance d/kf. Use the [OpenCFD exponential blend](https://api.openfoam.com/2212/epsilonWallFunctionFvPatchScalarField_8C_source.html)
+  of 2νk/d² and u*³/(κd) for ε. The virtual distance d and bulk production
+  stay fixed. This conditional matching-surface approximation does not reproduce
+  finite-volume first-cell production, resolve transition or establish attachment.
+  Check the upstream basis, matching distance, wall shear and local resolution.
+  Compare the inlet and wall changes separately where each is admissible.
+- A circular `postProbe` specifies `angles_rad` from the upstream pole,
+  `heights_m` above the base, outward `offsets_m` and downstream `wake_m`
+  from the rear pole. The draft derives exploratory spacing from mesh bounds.
+  Check the actual [interpolated coordinates](https://doc.comsol.com/6.3/doc/com.comsol.help.comsol/comsol_api_results.52.075.html)
+  after reopening. `minStress` then covers only flat walls, `minStressAll`
+  retains the whole-wall projection. The poles are separate. Only overlapping
+  sign changes in local tangential viscous traction and nearby velocity support
+  candidate separation or reattachment. Use independently justified absolute
+  uncertainty bands in `postProbe.errors` (`shear_pa`, `velocity_m_s`, `basis`).
+  Without them retain samples and unresolved status. Examine axial flow and
+  wall streamlines for three-dimensional effects. Wake recovery is separate.
+
 ## Independent verification
 
 The offline tests compare the source against decaying homogeneous turbulence

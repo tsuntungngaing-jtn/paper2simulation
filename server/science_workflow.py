@@ -228,7 +228,7 @@ def run(path, execute=False, built=False, *, supplement=None):
         if custom:
             from . import rng_native
             if asset.read_text(encoding="utf-8-sig").startswith(rng_native.TAG):
-                binding["rng_wall"]="equilibrium"
+                binding["rng_wall"]=rng_native.verify(asset.read_text(encoding="utf-8-sig")).get("wallLaw","equilibrium")
         if "rng_routes" in doc:
             binding["rng_route"] = match(doc["rng_routes"], plan, asset)
             binding["rng_sources"] = digest(doc["rng_routes"])
@@ -354,6 +354,16 @@ def run(path, execute=False, built=False, *, supplement=None):
         and not native.get("first_submit_ns")
         and native["state"] in ("NOT_STARTED", "FAILED")
     )
+    wall_review=None
+    if ((built or execute) and "rng_wall" in binding and not changed and not pin.exists()
+            and not native.get("first_submit_ns") and native["state"]=="NOT_STARTED"
+            and (doc.get("numerical_verification") or {}).get("veto") is True):
+        from .rng_research import propose
+        wall_review=propose(rng_native.verify(asset.read_text(encoding="utf-8-sig")),
+            doc["numerical_verification"].get("review"),folder,
+            consult=execute and doc.get("improvement",{}).get("research_agent") is True,
+            task=digest(doc))
+        can_start=False
     if execute and can_start:
         if "rng_wall" in binding:
             from .rng_native import check_scope
@@ -630,6 +640,9 @@ def run(path, execute=False, built=False, *, supplement=None):
         report["next"] = ["仅作事后对比，缺少提交前的指标快照，保留原提交"]
     if verification and verification["gaps"]:
         report["next"].insert(0,verification["next_action"])
+    if wall_review:
+        report["correction"]=wall_review
+        report["next"].insert(0,wall_review["next_check"])
     report["verdict"] = (
         "PASS"
         if passed

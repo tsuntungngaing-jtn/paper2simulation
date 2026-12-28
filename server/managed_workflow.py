@@ -375,6 +375,9 @@ def run(owner):
                     baseline_verdict=report["verdict"],deadline_ns=report.get("deadline_ns"))
         if report.get("verification"):
             result["verification"]=report["verification"]
+        if not current and report.get("correction",{}).get("state")=="RNG_REVIEW":
+            return dict(result,state="HOLD_PREPARATION",correction=report["correction"],
+                        reason="independent numerical veto remains active",missing=report["next"])
         if not current or report["native_state"]!="CLOSED":
             return dict(result,reason=(current[-1].get("error") if current else None)
                         or report.get("native_error") or report["native_state"],missing=report["next"])

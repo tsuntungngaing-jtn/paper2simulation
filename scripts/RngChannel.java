@@ -250,7 +250,7 @@ final class NativeRecipe {
             property(eq,"f",spec[3],build);
         }
         boundary(m,build,"rngk","kin","DirichletBoundary","rngInlet","r","log(rngKin/rngK0)");
-        boundary(m,build,"rnge","ein","DirichletBoundary","rngInlet","r","log(rngEin/rngE0)");
+        boundary(m,build,"rnge","ein",/*EPS_INLET*/);
         // k has natural zero diffusive flux, epsilon comes from the local matching k.
         boundary(m,build,"rnge","ew","DirichletBoundary","rngWall","r","log(rngEw/rngE0)");
         boundary(m,build,"heatf","tin","DirichletBoundary","rngInlet","r","0");

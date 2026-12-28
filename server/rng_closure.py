@@ -233,7 +233,8 @@ def verify_benchmark(ref, asset):
         raise ValueError("different benchmark closure")
     if new.startswith(rng_native.TAG):
         before,after=rng_native.verify(old),rng_native.verify(new)
-        if any(before[k]!=after[k] for k in ("rngCmuW","rngElog","rngKappa","rngPrt")):
+        if any(before.get(k)!=after.get(k) for k in
+               ("rngCmuW","rngElog","rngKappa","rngPrt","wallLaw","epsilonInlet")):
             raise ValueError("different benchmark wall coefficients")
     accuracy = doc["numerical_verification"]["accuracy"]
     if not doc["metrics"] or not all(any(

@@ -36,7 +36,7 @@ pathlib.Path(stage+'.txt').write_text('tree')
     assert result["state"]=="UNSOLVED_TREE_REOPENED"
 
 
-@pytest.mark.parametrize("controls",[False,True,"reverted","lost","lost_pid","first","personal","held-out","no-reference"])
+@pytest.mark.parametrize("controls",[False,True,"reverted","lost","lost_pid","first","personal","held-out","no-reference","wall-veto","wall-trial"])
 def test_fyp_managed(tmp_path,monkeypatch,request,controls):
     parent=tmp_path/"round"
     parent.mkdir()
@@ -103,7 +103,7 @@ temp="115" if "(10[W/(m^2*K)])*(T-300[K])" in source else "131" if "9500[W/m^2]"
             assert ctx["history"][-1]["decision"]=="REVERT"
         return dict(diagnosis="missing mechanism",next_check="balance",trials=[proposal])
     monkeypatch.setattr(research_agent,"consult",decide)
-    if controls in ("personal","held-out","no-reference"):
+    if controls in ("personal","held-out","no-reference","wall-veto","wall-trial"):
         import json
         from pathlib import Path
         from scripts import managed_queue
@@ -124,6 +124,25 @@ temp="115" if "(10[W/(m^2*K)])*(T-300[K])" in source else "131" if "9500[W/m^2]"
             if controls=="no-reference":
                 routes["comsol-equations"].pop("benchmark")
                 t.doc["numerical_verification"].pop("held_out")
+        if controls in ("wall-veto","wall-trial"):
+            from server import rng_native
+            from test_rng_native import reviewed
+            from test_rng_research import channel,reply
+            for key in ("revision","controls","ordinary_recovery"):
+                t.doc.pop(key,None)
+            routes["comsol-equations"]=routes["sst"].copy()
+            params=channel()
+            trial=controls=="wall-trial"
+            plan=t.doc["numerical_verification"]=reviewed(veto=not trial)
+            if trial:
+                params.update(wallLaw="composite",epsilonInlet="upstream-flux")
+                plan["wall_model"].update(method="rng-composite",attached_high_re=False)
+            plan["signals"]=rng_native.signals(params)
+            t.recipe.write_text(rng_native.render(params))
+            def consult(payload,end,**kw):
+                calls.append(payload)
+                return reply()
+            monkeypatch.setattr(research_agent,"consult",consult)
         t.doc["rng_routes"]=routes
         t.doc["metrics"]["bulk"]["reference"]=130
         put(t.task,t.doc)
@@ -154,6 +173,21 @@ temp="115" if "(10[W/(m^2*K)])*(T-300[K])" in source else "131" if "9500[W/m^2]"
         queued=asyncio.run(api.call_tool("workflow_run",args))
         assert json.loads(queued[0].text)["state"]=="QUEUED_ONLY"
         result=service.future.result()
+        if controls=="wall-veto":
+            assert result["state"]=="HOLD_PREPARATION" and not result["case_complete"],result
+            proposal=result["native"]["correction"]
+            assert proposal["research_summary"]==reply() and len(calls)==1
+            assert proposal["changes"]==dict(wallLaw="composite",epsilonInlet="upstream-flux")
+            assert proposal["execution_authorized"] is False
+            assert not m.campaign.ledger_rows(t.task) and not list((root/".paper2simu-science").glob("*/submitted.json"))
+            assert m.sha(file)==key
+            return
+        if controls=="wall-trial":
+            row,=m.campaign.ledger_rows(t.task)
+            assert row["state"]=="CLOSED" and row["submissions"]==1
+            assert row["deadline_ns"]-row["first_submit_ns"]==14400*10**9
+            assert not result["scientific_pass"] and not result["case_complete"]
+            return
         if controls in ("held-out","no-reference"):
             assert result["state"]=="BLOCKED_REDIAGNOSE",result
             assert not result["scientific_pass"] and not result["case_complete"]
