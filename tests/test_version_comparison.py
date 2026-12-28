@@ -507,8 +507,14 @@ class Compare(unittest.TestCase):
 
     def managed_comparison(self,verify,*,resume=False,counter=None,expired_first=False):
         import asyncio
-        from server import managed_workflow as m, study_stop
+        from server import managed_workflow as m, study_stop, fluent_reopen
         from test_improve_case import Loop
+        # A timed-out observer can leave its worker running past the inner
+        # mocks. Keep vendor commands disabled until all services disconnect.
+        for module in (local, fluent_reopen):
+            guard=patch.object(module,"command",side_effect=AssertionError("synthetic worker only"))
+            guard.start()
+            self.addCleanup(guard.stop)
         t=Loop()
         t.setUp()
         self.addCleanup(t.doCleanups)
