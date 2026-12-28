@@ -737,6 +737,8 @@ def continue_authorized(path, report, execute):
         fields+=("verification","verification_progress","history")
     if result.get("state")=="TIMEOUT":
         fields+=("proposal",)
+    if getattr(managed_job.binding.get(),"rng_review",None) and "history" not in fields:
+        fields+=("history",)
     return {key: result.get(key) for key in fields}
 
 

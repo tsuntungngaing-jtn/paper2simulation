@@ -128,6 +128,8 @@ def run(path, execute=False, *, supplement=None):
         protect(path.parent)
     source_doc = wf.read(path)
     doc = dict(source_doc)
+    from .managed_job import binding as live_owner
+    rng_review=getattr(live_owner.get(),"rng_review",None)
     cfg = doc.get("improvement", {})
     if supplement is not None:
         from .supplement import Evidence
@@ -164,6 +166,10 @@ def run(path, execute=False, *, supplement=None):
                 out["review_error"]=str(exc)
         from .next_review import attach
         attach(folder,source_doc,report,out,execute)
+        if rng_review and state!="REQUESTED":
+            # Keep the pre-trial judgment distinct from the post-trial diagnosis.
+            out.setdefault("research_summary",dict(reviewed=True,review=rng_review["key"],
+                candidate=rng_review["request"]["candidate"],**rng_review["reply"]))
         data = wf.encode(out)
         journal = folder / "improvements"
         journal.mkdir(exist_ok=True)
@@ -189,7 +195,7 @@ def run(path, execute=False, *, supplement=None):
         return finish("DIAGNOSE",reason="Incomplete transient solution; preserve fields and diagnose numerics",
                       actions=report["numerical_first"],time_history=report.get("time_history",[]),
                       last_partial=report.get("last_partial"))
-    auto = (report.get("binding",{}).get("repair_source") and cfg
+    auto = rng_review or (report.get("binding",{}).get("repair_source") and cfg
             and not cfg.get("prepared") and not doc.get("calibration_plan"))
     if (cfg.get("corrections") or auto) and report["verdict"] in ("FAILED","REVIEW"):
         from . import corrective

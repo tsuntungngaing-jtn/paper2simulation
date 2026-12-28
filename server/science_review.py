@@ -172,6 +172,9 @@ def evaluate(metrics, row):
             if spec.get("native_unit", spec["unit"]) != spec["unit"]:
                 raise ValueError("单位不一致")
             if row["solver"] == "comsol":
+                if key=="etaEq10":
+                    from .rng_eta import verify
+                    verify(rb["quantities"])
                 value = rb["quantities"][key]["reopened"]
             elif formula_name(metrics,name) is not None:
                 formula=formula_name(metrics,name)

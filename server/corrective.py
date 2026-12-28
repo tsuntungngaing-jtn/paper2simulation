@@ -141,15 +141,31 @@ def verify_release(root, base, task, child, stamp, guard, history):
         generated = materialize(root,folder,doc,report,plan,base,point,contract,note,False)
         require(wf.read(folder/("decision-"+wf.digest(note)+".json"))==note,
                 "changed repair evidence")
+    owner=managed_job.binding.get()
+    recovery=base["state"]=="FAILED" and getattr(owner,"rng_review",None)
+    if recovery:
+        from .rng_recovery import verify
+        require(owner.task==source,"changed recovery task")
+        seed=verify(owner,base,doc,binding)
+        if not history:
+            require(not auto and stamp==seed["sha256"],"wrong first numerical recovery")
+            generated=seed
+        else:
+            require(history[0]["input_sha256"]==seed["sha256"] and history[0]["state"]=="CLOSED",
+                    "missing reviewed recovery")
     require(local.fr.content_digest(plan) == base["plan_sha256"] and
             candidates(root,doc,plan,base,generated)[stamp][2] == child, "changed recovery input")
     if base["state"] == "FAILED":
-        require(failed_binding(root,base)==binding, "failed checkpoint changed")
+        if not recovery:
+            require(failed_binding(root,base)==binding, "failed checkpoint changed")
     else:
         require(base["state"]=="CLOSED" and base["exit_code"]==0 and
                 not round_events.checkpoint_changed(base), "closed checkpoint changed")
     child_doc = wf.read(task)
     request = child_doc["revision"]
+    if recovery:
+        require(request==dict(doc["revision"],parent_sha256=base["input_sha256"],
+                input_sha256=stamp,reason=request["reason"]), "changed numerical recovery request")
     require(child_doc == dict(doc, plan=child_doc["plan"], revision=request)
             and wf.read(root/child_doc["plan"]) == child
             and request.get("authorized") is True, "changed corrective task")
@@ -184,7 +200,11 @@ def run(path, report, folder, doc, out, finish, execute):
     if execute and (req.get("authorized") is not True or not str(req.get("reason") or "").strip()
                     or req.get("parent_sha256",parent)!=parent or req.get("input_sha256")):
         return finish("NO_REVISION_AUTHORITY")
-    binding = failed_binding(root,base) if base["state"]=="FAILED" else None
+    owner=managed_job.binding.get()
+    recovery=base["state"]=="FAILED" and getattr(owner,"rng_review",None)
+    binding = None
+    if base["state"]=="FAILED":
+        binding = wf.digest(recovery) if recovery else failed_binding(root,base)
     from . import physics_agent
     physics = physics_agent.active(root,cfg)
     auto = not cfg.get("corrections")
@@ -192,6 +212,11 @@ def run(path, report, folder, doc, out, finish, execute):
     study = bool(auto and doc.get("study") and "construction" in doc and plan["solver"]=="fluent")
     cap = plan.get("iterations")
     pool = candidates(root,doc,plan,base)
+    if recovery:
+        from .rng_recovery import verify
+        seed=verify(owner,base,doc,binding)
+        auto=False
+        pool.update(candidates(root,doc,plan,base,seed))
     seeds = set(pool)
     seeded = bool(seeds and enabled(doc) and not auto)
     point = {k:v["value"] for k,v in report["binding"].get("adjustable",{}).items()} if auto or seeded else {}
@@ -200,6 +225,12 @@ def run(path, report, folder, doc, out, finish, execute):
     if controls:
         from . import implementation_controls as impl
         point.update(impl.initial(doc))
+    if recovery:
+        reply=recovery["reply"]
+        generated_plans[seed["sha256"]]=dict(field="solver",source=seed["source"],
+            hypothesis=recovery["request"]["hypothesis"],prediction=recovery["request"]["prediction"],
+            review=recovery["key"],alternative=reply["alternative"],falsifier=reply["falsifier"],
+            next_check=reply["next_check"])
     contract = wf.digest([report["binding"],first,end,binding,cfg,req])
     lock = folder/"correction-contract.json"
     if lock.exists() and wf.read(lock)["contract"] != contract:
@@ -219,6 +250,8 @@ def run(path, report, folder, doc, out, finish, execute):
     while True:
         stamp = row["input_sha256"]
         if row is not base:
+            if recovery and not seen:
+                require(stamp==seed["sha256"],"wrong first numerical recovery")
             if (stamp not in pool or stamp in seen or row["revision_of"]!=parent
                     or row.get("correction_contract") != contract
                     or local.identity(row)!=local.identity(plan) or row["first_submit_ns"]!=first
@@ -252,8 +285,19 @@ def run(path, report, folder, doc, out, finish, execute):
             trial["trial_plan"]=out["trial_basis"]
             trial["axis"]=trial["trial_plan"]["implementation"]["key"]
         trial["decision"] = "INVALID" if error else "REVERT"
-        from .numerical_verification import record as verify_trial, supported, permitted
-        verify_trial(science,report,row,trial,out)
+        from .numerical_verification import record as verify_trial, supported, permitted as measured_trial
+        permitted=measured_trial
+        if recovery and row["state"]=="FAILED":
+            trial.update(scores={},finished_ns=row["finished_ns"])
+            error="RNG_SOURCE_ASSEMBLY" if row is base else "NATIVE_REVIEW"
+            if row is base:
+                # There is no field response before assembly succeeds. Only the
+                # specific reviewed numerical experiment can supply that response.
+                from functools import partial
+                from .rng_recovery import assembly_trial
+                permitted=partial(assembly_trial,seed)
+        else:
+            verify_trial(science,report,row,trial,out)
         needs_verification=not supported(trial)
         verification_plan=doc.get("numerical_verification") or {}
         if trial.get("verification"):
@@ -291,6 +335,8 @@ def run(path, report, folder, doc, out, finish, execute):
                     prediction_error=None if expected is None else actual-expected,
                     scope="score response only; mechanism unverified")
         trial["selected_after"] = out["best"]["asset"] if out["best"] else None
+        if recovery and row is not base and row["state"]=="FAILED":
+            return finish("DIAGNOSE",reason="Recovered assembly has no valid solution. Inspect its native log and domain traces.")
         estimate = max(estimate,row["finished_ns"]-row.get("started_ns",first))
         replay = len(seen)<len(rows)
         if replay and not auto and (not seeded or rows[len(seen)]["input_sha256"] in seeds):

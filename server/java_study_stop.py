@@ -131,8 +131,13 @@ def ensure(path):
         if recovery:
             for child in children:
                 managed_job.binding.get().check(child,base)
-        if (not base or base["state"]!="CLOSED" or base["submissions"] != 1 or (children and not recovery)
-                or base["active_at_close"] != 0 or base["exit_code"] != 0
+        clean = base and base["state"] == "CLOSED" and base["exit_code"] == 0
+        if base and base["state"] == "FAILED" and managed_job.binding.get() is not None:
+            # check_drill already bound this owner's authorization, parent and clocks.
+            from .rng_recovery import eligible
+            clean = eligible(base)
+        if (not clean or base["submissions"] != 1 or (children and not recovery)
+                or base["active_at_close"] != 0
                 or base["plan_sha256"] != lc.fr.content_digest(plan)
                 or base["input_sha256"] != lc.fr._hash(root/plan["recipe"])
                 or base["deadline_ns"]-base["first_submit_ns"] != lc.FOUR_HOURS_NS):

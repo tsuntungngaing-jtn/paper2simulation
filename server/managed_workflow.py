@@ -18,9 +18,9 @@ from .windows_job import lock_input
 def runtime_identity(route="managed"):
     """Report code actually loaded here. Do not infer a Git revision from a working directory."""
     import hashlib, marshal, sys
-    from . import __version__, rng_closure, rng_native, rng_inspect, numerical_verification
+    from . import __version__, rng_closure, rng_native, rng_inspect, numerical_verification, rng_recovery
     functions=[rng_native.render,rng_inspect.inspect,rng_closure.check_release,
-               wf.run,numerical_verification.assess,Service.call]
+               wf.run,numerical_verification.assess,Service.call,rng_recovery.resume]
     return dict(route=route,package=__version__,python=sys.version.split()[0],pid=os.getpid(),
         template_sha256=sha(rng_native.TEMPLATE),
         code_sha256={f.__module__+"."+f.__qualname__:hashlib.sha256(marshal.dumps(f.__code__)).hexdigest()
@@ -152,6 +152,12 @@ class Enrollment:
 
     def check(self, row, base):
         self.check_binding(row,base)
+        if (row is base and row["state"]=="FAILED" and row["solver"]=="comsol"
+                and "fyp_sha256" in self.cfg and self.cfg["action"]=="RUN_AND_REVIEW"):
+            from .rng_recovery import eligible
+            require(Path(row["folder"]).parent==self.root/".paper2simu-local" and eligible(row),
+                    "HOLD_RECOVER_NUMERICS: no verified RNG source failure")
+            return
         audit(row,self.root)
 
     def check_binding(self, row, base):
@@ -331,7 +337,9 @@ def run(owner):
                         return dict(state="EXPIRED_UNMET",deadline_ns=row["deadline_ns"],
                                     correction=expired_revision(task,rows))
                     return dict(state="EXPIRED_UNMET",deadline_ns=row["deadline_ns"])
-                return dict(state="HOLD_RECONCILE",reason=row.get("error") or row["state"])
+                if not (row is rows[0] and row["state"]=="FAILED" and row["solver"]=="comsol"
+                        and "fyp_sha256" in owner.cfg):
+                    return dict(state="HOLD_RECONCILE",reason=row.get("error") or row["state"])
             owner.check(row,rows[0])
         if time.time_ns()>=rows[0]["deadline_ns"]:
             return dict(state="EXPIRED",deadline_ns=rows[0]["deadline_ns"])
@@ -375,6 +383,10 @@ def run(owner):
                     baseline_verdict=report["verdict"],deadline_ns=report.get("deadline_ns"))
         if report.get("verification"):
             result["verification"]=report["verification"]
+        if (rows and rows[0]["state"]=="FAILED" and report["verdict"]=="FAILED"
+                and "fyp_sha256" in owner.cfg and rows[0]["solver"]=="comsol"):
+            from .rng_recovery import resume
+            return resume(owner,rows,doc,report,result)
         if not current and report.get("correction",{}).get("state")=="RNG_REVIEW":
             return dict(result,state="HOLD_PREPARATION",correction=report["correction"],
                         reason="independent numerical veto remains active",missing=report["next"])

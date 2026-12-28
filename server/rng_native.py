@@ -115,6 +115,11 @@ OUTWARD={"massInOutward","massOut","energyInOutward","energyOut","jointOutward",
 def reports(post,params=None):
     p=params or {}
     raw=list(REPORTS)
+    if p.get("stationary")=="coupled":
+        # Extrema of the saved fluid solution, not of rejected Newton iterates.
+        raw.extend((name+bound,bound+"Volume","rngFluid",field,"1")
+                   for name,field in (("logK","rngQ"),("logEpsilon","rngZ"))
+                   for bound in ("Min","Max"))
     if "epsilonInlet" in p:
         raw.extend([
             ("epsFeed","IntSurface","rngInlet","u*rngEin","m^5/s^4"),
@@ -141,6 +146,9 @@ def signals(params=None):
     outward=(OUTWARD-{"dragWall"}) | set(POST_MOMENTUM.values()) if post else OUTWARD
     for key in outward:
         result[key].update(normal="outward",frame="fixed")
+    if (params or {}).get("stationary")=="coupled":
+        from . import rng_eta
+        result.update(rng_eta.signals())
     return result
 
 
@@ -167,8 +175,33 @@ def inlet_trace(p,*,composite=False):
         cp=p["rngCp"],conductivity=p["rngKf"],prt=p["rngPrt"],composite=composite)
 
 
+def _log_variables(variables,composite):
+    # Cancel epsilon/k analytically in the production term before exponentiation.
+    # At zero strain R multiplies S², whose derivative w.r.t. velocity is zero.
+    variables.update(
+        rngNut="0.0845*rngK0^2/rngE0*exp(2*rngQ-rngZ)",
+        rngEta="if(abs(rngS2)>0,sqrt(abs(rngS2))*rngK0/rngE0*exp(rngQ-rngZ),0)",
+        rngR="if(rngEta>1,(1/rngEta-1/4.38)/((1/rngEta)^3+0.012)/rngEta,"
+             "rngEta*(1-rngEta/4.38)/(1+0.012*rngEta^3))",
+        rngSe="(1.42-rngR)*0.0845*rngK*rngS2-1.68*rngE0^2/rngK0*exp(2*rngZ-rngQ)",
+        rngUstar="rngCmuW^0.25*sqrt(rngK0)*exp(0.5*rngQ)",
+        rngUp="(log(rngElog*rngRho*rngCmuW^0.25*sqrt(rngK0)*rngGap/rngMu)+0.5*rngQ)/rngKappa",
+        rngLogEw="log((rngCmuW^0.25*sqrt(rngK0))^3/(rngKappa*rngGap*rngE0))+1.5*rngQ",
+        rngWallLog="rngLogEw",
+        rngEw="rngE0*exp(rngWallLog)")
+    if composite:
+        # Compute the wall Dirichlet trace directly as logaddexp(a,b).
+        # The second summand has zero weight at gamma=0. COMSOL if is lazy.
+        variables.update(
+            rngViscLog="log(2*(rngMu/rngRho)*rngK0/(rngGap^2*rngE0))+rngQ-rngGamma",
+            rngOuterLog="if(rngGamma>0,rngLogEw-1/rngGamma,rngViscLog)",
+            rngWallLog="if(rngGamma>0,if(rngViscLog>=rngOuterLog,"
+                       "rngViscLog+log(1+exp(rngOuterLog-rngViscLog)),"
+                       "rngOuterLog+log(1+exp(rngViscLog-rngOuterLog))),rngViscLog)")
+
+
 def render(params):
-    if not isinstance(params,dict) or set(params)-{"wallLaw","epsilonInlet","postProbe"}!=set(UNITS):
+    if not isinstance(params,dict) or set(params)-{"wallLaw","epsilonInlet","postProbe","stationary"}!=set(UNITS):
         raise ValueError("supply exactly the reviewed channel parameters in SI")
     for key in UNITS:
         number(params[key],key not in ("postR","rngPout","rngLoad","postX"))
@@ -216,15 +249,20 @@ def render(params):
         if p["postR"]<=0:
             raise ValueError("post sampling requires a post")
         source=augment(source,p)
+    if "stationary" in p:
+        from . import rng_eta, rng_stationary
+        _log_variables(variables,"wallLaw" in p)
+        source=rng_eta.augment(source).replace("log(rngEw/rngE0)","rngWallLog")
     post=p["postR"]>0
     source=source.replace("/*POST_GROUPS*/",',"rngPost","rngFlat"' if post else "")
     if not post:
         # Keep the unobstructed recipe byte-identical to its frozen version.
         source=re.sub(r"^ +// BEGIN POST\n.*?^ +// END POST\n","",source,flags=re.M|re.S)
-    return TAG+json.dumps(params,sort_keys=True)+"\n"+MODEL+"\n"+source.replace(
+    source=TAG+json.dumps(params,sort_keys=True)+"\n"+MODEL+"\n"+source.replace(
         "/*PARAMETERS*/",table((key,str(p[key])+"["+unit+"]") for key,unit in UNITS.items())).replace(
         "/*VARIABLES*/",table(variables.items())).replace("/*TRANSPORT*/",table(eqs)).replace(
         "/*REPORTS*/",table(reports(post,p)[0])).replace("/*REDUCTIONS*/",reductions(post))
+    return rng_stationary.augment(source,p) if "stationary" in p else source
 
 
 def verify(source):

@@ -264,6 +264,15 @@ def sealed_history(task):
                 finished_ns=row["finished_ns"],elapsed_s=(row["finished_ns"]-row["revision_submit_ns"])/1e9,
                 selected_after=best["asset"] if best else None))
             continue
+        if row is base and row["state"]=="FAILED" and row["solver"]=="comsol":
+            from .rng_recovery import eligible
+            if not eligible(row):
+                raise ValueError("unverified failure")
+            history.append(dict(asset=row["input_sha256"],decision="INVALID",reason="RNG_SOURCE_ASSEMBLY",
+                method="baseline",events=round_events.describe(row),scores={},point={},
+                finished_ns=row["finished_ns"],elapsed_s=(row["finished_ns"]-row["first_submit_ns"])/1e9,
+                selected_after=None))
+            continue
         if row["state"]!="CLOSED" or row["exit_code"]!=0:
             raise ValueError("unverified history")
         audit(row,task.parent)

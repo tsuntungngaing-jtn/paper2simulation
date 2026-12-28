@@ -11,6 +11,7 @@ public final class NativeComsol {
         void inspect(Model copy,int index,Path out) throws Exception;
     }
     static CheckpointObserver observer;
+    static java.util.function.Consumer<Model> configureStationary;
     private static final PrintStream control = System.out;
     private static final BufferedReader input =
         new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
@@ -495,6 +496,7 @@ public final class NativeComsol {
             m.study(NativeRecipe.STUDY).createAutoSequences("sol");
             String seq = solver(m);
             if (!m.sol(seq).isEmpty()) throw new IllegalStateException("unexpected prior result");
+            if (tx==null && configureStationary!=null) configureStationary.accept(m);
             if (tx!=null) tx.configure(m,seq);
             if (phase!=null) phase.controls(m,seq,tx.feature);
             event("HELD " + key);

@@ -199,6 +199,11 @@ def observe(owner, rows):
                 "unresolved owner or Job")
         if row["state"]=="CLOSED":
             owner.check(row,rows[0])
+        elif (row is rows[0] and row["state"]=="FAILED" and row["solver"]=="comsol"
+              and (row is not rows[-1] or time.time_ns()<row["deadline_ns"])):
+            # Verification permits review only. A retry still needs the original
+            # revision authority, an independent review and the writer transaction.
+            owner.check(row,rows[0])
         elif row["state"]=="TIMEOUT" or time.time_ns()>=row["deadline_ns"]:
             require(row is rows[-1], "job after failed or timed out release")
             owner.check_binding(row,rows[0])
@@ -206,6 +211,12 @@ def observe(owner, rows):
             settle_deadline(row)
             terminal(row,owner.root/".paper2simu-local",None,time.time_ns(),managed_failure=True)
             return "EXPIRED_UNMET"
+        elif (row is rows[-1] and row is not rows[0] and rows[0]["state"]=="FAILED"
+              and row["solver"]=="comsol" and row.get("parent_binding")):
+            # A failed numerical revision has no score. Preserve the diagnosis,
+            # without inferring that another trial is authorized.
+            owner.check_binding(row,rows[0])
+            terminal(row,owner.root/".paper2simu-local",None,time.time_ns(),verify_failed=True)
         else:
             raise ValueError("HOLD_RECOVER_NUMERICS: verify failed Job before recovery")
 
