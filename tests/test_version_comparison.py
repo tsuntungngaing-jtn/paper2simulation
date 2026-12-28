@@ -237,7 +237,10 @@ class Compare(unittest.TestCase):
     def test_numerical_pending_diagnostic_resumes_review_only(self):
         self.diagnostic_review(True)
 
-    def diagnostic_review(self,resume):
+    def test_numerical_saved_faces_replay_and_expiry(self):
+        self.diagnostic_review(False,faces=True)
+
+    def diagnostic_review(self,resume,*,faces=False):
         from server import research_agent
         calls=[]
         def research(packet,until,**kw):
@@ -253,6 +256,15 @@ class Compare(unittest.TestCase):
                 self.assertFalse(evidence["untried"][asset]["eligible_for_review"])
                 self.assertFalse(evidence["execution_authorized"])
                 self.assertEqual([t["actual_iterations"] for t in evidence["trials"]],[3,3])
+                if faces and len(calls)>4:
+                    fields=evidence["saved_fields"]
+                    for index,(job,trial) in enumerate(zip(fields["jobs"],evidence["trials"],strict=True)):
+                        self.assertEqual(job["asset"],trial["asset"])
+                        self.assertEqual(job["terminal_sha256"],trial["binding"]["terminal"])
+                        for name,value in (("forward_flux",5.+index),("reverse_flux",1.)):
+                            measure=job["observations"][name]
+                            self.assertEqual((measure["unit"],measure["by_zone"]["feed"]),("kg/s",value))
+                        self.assertEqual(job["observations"]["geometry"]["by_zone"]["feed"],1.5*(index+1))
             answer=dict(asset=asset,hypothesis="gradient",alternative="conductivity",
                         prediction="lower peak",falsifier="peak rises",
                         evidence="synthetic heated slab",next_check="read wall gradient")
@@ -262,8 +274,8 @@ class Compare(unittest.TestCase):
                     answer["reason"]="x"*1801
             return answer
         with patch.object(research_agent,"consult",research):
-            self.managed_comparison("diagnostic",resume=resume)
-        self.assertEqual(calls,["propose","review"]*2+(["review"] if resume else []))
+            self.managed_comparison("saved-faces" if faces else "diagnostic",resume=resume)
+        self.assertEqual(calls,["propose","review"]*(3 if faces else 2)+(["review"] if resume else []))
 
     def test_numerical_omitted_plan(self):
         self.managed_comparison("omitted")
@@ -553,7 +565,9 @@ class Compare(unittest.TestCase):
                         hypothesis="iteration error",alternative="flux integration error",
                         source="independent solver sensitivity",prediction="power imbalance falls",
                         falsifier="power imbalance persists")
-            if verify=="diagnostic":
+            if verify in ("diagnostic","saved-faces"):
+                if verify=="saved-faces":
+                    p["required_observations"]=["forward_flux","reverse_flux"]
                 cfg.update(research_agent=True,max_revisions="until_deadline")
                 p["conditions"]["cold"].pop("budget")
                 cfg["corrections"][0]["domain"]="material"
@@ -590,6 +604,19 @@ session.transcript.register_callback.side_effect=register""",
         if verify:
             script=script.replace('{"bulk":[100 if Path("current.cas.h5").read_bytes()==b"new" else 150]}',
                 '{"bulk":[100.02 if Path("current.cas.h5").read_bytes()==b"new" else 100],"setpoint":[90],"wall":[90],"left":[10 if Path("current.cas.h5").read_bytes()==b"new" else 12],"right":[-10]}')
+        if verify=="saved-faces":
+            # Synthetic vendor writes genuine HDF5 pairs. The real managed reader must
+            # use the distinct mesh and face values belonging to each Job.
+            from test_face_observations import pair
+            for i in (0,1):
+                source=self.root/("synthetic"+str(i))
+                source.mkdir()
+                pair(source,index=i)
+            script=script.replace("    Path(file_name).write_bytes(b'fake case')", f"""
+    source=Path({str(self.root)!r})/("synthetic1" if Path("current.cas.h5").read_bytes()==b"new" else "synthetic0")
+    for name in ("result.cas.h5","result.dat.h5"):
+        Path(name).write_bytes((source/name).read_bytes())
+    return""")
         if verify=="stream-limit":
             self.plan.write_text(json.dumps(dict(wf.read(self.plan),iterations=1000,checkpoint_interval=250)))
             script=script.replace('session.rp_vars.side_effect=[0,3] if sys.argv[2]=="solve" else [3,3]',
@@ -670,6 +697,7 @@ if sys.argv[2]=="counter-reopen":
                     return inspect(row,folder)
                 old=patch.object(m.clinic_reconcile,"inspect_pair_member",previous)
             with (old if counter=="continue" or verify=="stream-limit" else nullcontext(),
+                  patch("server.saved_face_review.collect",return_value=None) if verify=="saved-faces" else nullcontext(),
                   patch("server.fluent_reopen.command",side_effect=AssertionError) as premature):
                 self.assertIn("QUEUED_ONLY",str(asyncio.run(api.call_tool("workflow_run",args))))
                 result=service.future.result(timeout=80)
@@ -729,7 +757,7 @@ if sys.argv[2]=="counter-reopen":
                     self.assertEqual(rows[-1]["input_sha256"],pool[1]["sha256"])
                     self.assertEqual(rows[-1]["revision_of"],base["input_sha256"])
                 return
-            if verify=="diagnostic":
+            if verify in ("diagnostic","saved-faces"):
                 if resume:
                     self.assertEqual(result["control"]["step"],"RECOVER_RESEARCH_TOOL")
                     previous=result["case"]
@@ -766,6 +794,62 @@ if sys.argv[2]=="counter-reopen":
                 self.assertEqual(result["case"]["next_review"]["research"]["state"],"REVIEWED")
                 self.assertFalse(result["case"]["physical_pass"])
                 self.assertEqual(len(m.campaign.ledger_rows(self.task)),2)
+                if verify=="saved-faces":
+                    rows=m.campaign.ledger_rows(self.task)
+                    calls=launch.call_count
+                    old_review=result["case"]["next_review"]
+                    self.assertNotIn("saved_fields",old_review)
+                    service.disconnect()
+                    # Re-enter the unchanged enrollment. A competing owner must
+                    # never be able to publish evidence or advance the queue.
+                    service=m.Service(file,key)
+                    self.addCleanup(service.disconnect)
+                    with m.standalone.exclusive():
+                        asyncio.run(m.create(service).call_tool("workflow_run",args))
+                        self.assertIn("allocation occupied",service.future.result(timeout=10)["reason"])
+                    self.assertFalse(list(self.folder.glob(".paper2simu-science/*/saved-faces-*.json")))
+                    asyncio.run(m.create(service).call_tool("workflow_run",args))
+                    result=service.future.result(timeout=30)
+                    self.assertEqual(result["state"],"BLOCKED_REDIAGNOSE")
+                    self.assertNotEqual(result["case"]["next_review"]["record"],old_review["record"])
+                    fields=result["case"]["next_review"]["saved_fields"]
+                    receipt,=self.folder.glob(".paper2simu-science/*/saved-faces-*.json")
+                    self.assertEqual(receipt.name,fields["record"])
+                    self.assertEqual(local.fr._hash(receipt),fields["sha256"])
+                    sealed=wf.read(receipt)
+                    self.assertEqual(sealed["owner"],key)
+                    self.assertFalse(sealed["execution_authorized"])
+                    self.assertEqual(sealed["jobs"],fields["jobs"])
+                    for job,row in zip(fields["jobs"],rows,strict=True):
+                        self.assertEqual(job["terminal_sha256"],row["terminal_sha256"])
+                        self.assertEqual(job["saved"],row["saved"])
+                        self.assertEqual(job["reader_sha256"],wf.digest(row["readback"]))
+                        self.assertEqual(job["reader"]["additional_iterations"],0)
+                    service.disconnect()
+                    for expired in (False,True):
+                        resumed=m.Service(file,key)
+                        self.addCleanup(resumed.disconnect)
+                        clock=patch("time.time_ns",return_value=rows[0]["deadline_ns"]+1)
+                        with clock if expired else nullcontext():
+                            asyncio.run(m.create(resumed).call_tool("workflow_run",args))
+                            replay=resumed.future.result(timeout=30)
+                            resumed.disconnect()
+                        self.assertEqual(replay["state"],"EXPIRED_UNMET" if expired else "BLOCKED_REDIAGNOSE")
+                        self.assertEqual(replay["case"]["next_review"]["saved_fields"],fields)
+                        self.assertEqual(replay["case"]["first_submit_ns"],rows[0]["first_submit_ns"])
+                        self.assertEqual(replay["case"]["deadline_ns"],rows[0]["deadline_ns"])
+                        self.assertEqual(replay["case"]["owner"],key)
+                        self.assertEqual(replay["case_complete"],expired)
+                        self.assertFalse(replay["scientific_pass"])
+                        self.assertEqual(launch.call_count,calls)
+                        self.assertEqual(m.campaign.ledger_rows(self.task),rows)
+                        self.assertEqual(local.fr._hash(receipt),fields["sha256"])
+                    closed=m.Service(file,key)
+                    self.addCleanup(closed.disconnect)
+                    with patch("server.saved_face_review.collect",side_effect=AssertionError):
+                        asyncio.run(m.create(closed).call_tool("workflow_run",args))
+                        self.assertTrue(closed.future.result(timeout=30)["case_complete"])
+                    self.assertEqual(launch.call_count,calls)
                 return
             if isinstance(verify,str):
                 rows=m.campaign.ledger_rows(self.task)

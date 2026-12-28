@@ -251,6 +251,12 @@ def dispatch(packet,doc,*,proposal=None,save_proposal=None):
                      "independent numerical mechanism, predict the response and specify a falsifier. "
                      "Distinguish implementation, solver, spatial, boundary and extraction errors. "
                      "Never infer a physical fit or permission from missing numerical evidence.")
+        if "saved_fields" in packet:
+            prompt+=(" Reassess the original gaps against saved_fields by Job, zone, normal, branch and unit. "
+                     "Separate observed values from missing acceptance criteria. Compare the actual meshes "
+                     "and discrete fluxes with field integrals. Area fractions alone cannot verify a split. "
+                     "Do not infer internal momentum closure, geometry outside these faces, a retrospective "
+                     "budget, eligibility or a change to previous vetoes.")
         prompt+=(" Return one JSON object with exactly these required fields and no others: "
                  +", ".join(fields)+". Each value must be a nonblank string of at most 1800 characters "
                  "including whitespace. Respond within the original remaining time.")
@@ -332,6 +338,20 @@ def attach(folder,doc,report,out,execute):
         packet["prior_cases"]=managed_job.binding.get().series_evidence
     if series or cfg.get("visual_review") is True:
         packet["discovery"]=out.get("research_summary")
+    if execute and packet["remaining_s"]>0 and out.get("history") and managed_job.binding.get():
+        from .saved_face_review import collect
+        saved=collect(folder,doc,report,out["history"])
+        if saved:
+            packet["saved_fields"]=saved
+            latest=saved["jobs"][-1]
+            observed=sorted(set(saved["required"]).difference(latest["unobserved"]))
+            if observed and latest["asset"]==out["history"][-1]["asset"]:
+                packet["checks"].insert(0,dict(axis="saved_faces",
+                    action="Review measured "+", ".join(observed)+" against frozen definitions. "
+                           "Keep missing criteria and unresolved surfaces open.",
+                    falsifier="A mismatched surface, unit or orientation invalidates the comparison."))
+                if any(str(packet["reason"]).endswith("missing local condition or branch: "+k) for k in observed):
+                    out["reason"]=packet["reason"]=packet["checks"][0]["action"]
     key=wf.digest({k:v for k,v in packet.items() if k!="remaining_s"})
     request=folder/("next-review-"+key+".json")
     if not request.exists():
@@ -339,7 +359,7 @@ def attach(folder,doc,report,out,execute):
     elif wf.digest({k:v for k,v in wf.read(request).items() if k!="remaining_s"})!=key:
         raise ValueError("changed next review")
     answer=folder/("next-review-answer-"+key+".json")
-    if out.get("research_summary") and "numerical_followup" not in packet and not ((series or (doc.get("controls") and
+    if out.get("research_summary") and "saved_fields" not in packet and "numerical_followup" not in packet and not ((series or (doc.get("controls") and
             cfg.get("pivot_strategy")=="physics-discovery-v1")) and out["state"]=="NO_BOUND_TRIAL"):
         summary=out["research_summary"]
         packet["research"]=dict(state="NO_SUPPORTED_CHANGE" if summary.get("reviewed") is False else "REVIEWED",**summary)
