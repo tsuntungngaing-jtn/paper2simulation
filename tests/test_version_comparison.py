@@ -289,6 +289,15 @@ class Compare(unittest.TestCase):
     def test_numerical_external_expiry(self):
         self.managed_comparison("no-axis",counter="missing")
 
+    def test_numerical_external_iteration_limit(self):
+        self.managed_comparison("stream-limit")
+
+    def test_numerical_external_limit_then_solver(self):
+        self.managed_comparison("stream-limit",resume=True)
+
+    def test_numerical_external_limit_expired_before_upgrade(self):
+        self.managed_comparison("stream-limit",expired_first=True)
+
     def test_numerical_external_experiment(self):
         from scripts import managed_queue
         from server import campaign, recovery
@@ -496,7 +505,7 @@ class Compare(unittest.TestCase):
         self.assertEqual([base],m.campaign.ledger_rows(self.task))
         self.assertEqual(original,{n:local.fr._hash(folder/n) for n in original})
 
-    def managed_comparison(self,verify,*,resume=False,counter=None):
+    def managed_comparison(self,verify,*,resume=False,counter=None,expired_first=False):
         import asyncio
         from server import managed_workflow as m, study_stop
         from test_improve_case import Loop
@@ -529,6 +538,15 @@ class Compare(unittest.TestCase):
                 for i,c in enumerate(pool)}
             if verify=="veto":
                 p["veto"]=True
+            if verify=="stream-limit":
+                p["balances"]["power"].pop("budget")
+                cfg["max_revisions"]="until_deadline"
+                if resume:
+                    cfg["corrections"].reverse()
+                    p["experiments"][pool[1]["sha256"]].update(veto=False,axis="solver",
+                        hypothesis="iteration error",alternative="flux integration error",
+                        source="independent solver sensitivity",prediction="power imbalance falls",
+                        falsifier="power imbalance persists")
             if verify=="diagnostic":
                 cfg.update(research_agent=True,max_revisions="until_deadline")
                 p["conditions"]["cold"].pop("budget")
@@ -566,6 +584,23 @@ session.transcript.register_callback.side_effect=register""",
         if verify:
             script=script.replace('{"bulk":[100 if Path("current.cas.h5").read_bytes()==b"new" else 150]}',
                 '{"bulk":[100.02 if Path("current.cas.h5").read_bytes()==b"new" else 100],"setpoint":[90],"wall":[90],"left":[10 if Path("current.cas.h5").read_bytes()==b"new" else 12],"right":[-10]}')
+        if verify=="stream-limit":
+            self.plan.write_text(json.dumps(dict(wf.read(self.plan),iterations=1000,checkpoint_interval=250)))
+            script=script.replace('session.rp_vars.side_effect=[0,3] if sys.argv[2]=="solve" else [3,3]',
+                '''limited=Path("current.cas.h5").read_bytes()==b"new"
+if limited:
+    session.rp_vars.side_effect=[None,None] if sys.argv[2]=="solve" else [1000,1000]
+else:
+    session.rp_vars.side_effect=[0,3] if sys.argv[2]=="solve" else [3,3]''')
+            script=script.replace('    session.settings.solution.run_calculation.iterate.side_effect=lambda **kwargs: cb("! 3 solution is converged")',
+                r"""    def chunk(iter_count):
+        end=session.settings.solution.run_calculation.iterate.call_count*iter_count
+        cb("".join(f"{i} .01 .02 .03 0:00:01 {end-i}\n" for i in range(end-iter_count+1,end+1 if limited else 4)))
+        if not limited:
+            cb("! 3 solution is converged")
+    session.settings.solution.run_calculation.iterate.side_effect=chunk""")
+            script=script.replace("Path('result.dat.h5')","Path(file_name.replace('.cas.h5','.dat.h5'))")
+            script=script.replace("call_count==(1 if","call_count==((4 if limited else 1) if")
         if counter:
             plan=dict(wf.read(self.plan),iterations=320)
             if self.folder.parent!=self.home:
@@ -621,7 +656,14 @@ if sys.argv[2]=="counter-reopen":
             # Reproduce the previous host's persisted HOLD on an otherwise valid terminal.
             old=patch.object(m.clinic_reconcile,"inspect_pair_member",
                              return_value=dict(classification="HOLD_RECONCILE",reason="unknown reopen count"))
-            with (old if counter=="continue" else nullcontext(),
+            if verify=="stream-limit":
+                inspect=m.clinic_reconcile.inspect_pair_member
+                def previous(row,folder):
+                    if row.get("revision_of"):
+                        return dict(classification="HOLD_RECONCILE",reason="unverified iteration stream")
+                    return inspect(row,folder)
+                old=patch.object(m.clinic_reconcile,"inspect_pair_member",previous)
+            with (old if counter=="continue" or verify=="stream-limit" else nullcontext(),
                   patch("server.fluent_reopen.command",side_effect=AssertionError) as premature):
                 self.assertIn("QUEUED_ONLY",str(asyncio.run(api.call_tool("workflow_run",args))))
                 result=service.future.result(timeout=80)
@@ -630,6 +672,57 @@ if sys.argv[2]=="counter-reopen":
                 service.disconnect()
                 launch.return_value=[sys.executable,"-I","-B","-c",revision_script,str(fx.fixtures.ROOT),"solve",revision_script]
                 return self.counter_reconnect(counter,script,file,key,args,launch,result)
+            if verify=="stream-limit":
+                from scripts import managed_queue
+                from server import fluent_trace
+                from contextlib import closing
+                def journal():
+                    uri=(self.folder/".fyp.sqlite3").as_uri()+"?mode=ro"
+                    with closing(sqlite3.connect(uri,uri=True)) as db:
+                        return list(db.execute("SELECT * FROM journal ORDER BY rowid"))
+                rows=m.campaign.ledger_rows(self.task)
+                self.assertEqual(len(rows),2,str(result)[:800])
+                base,child=rows
+                self.assertEqual(fluent_trace.verified(child),(1000,False))
+                self.assertEqual(child["readback"]["iteration_evidence"],"MEASURED_ZERO")
+                self.assertEqual(child["readback"]["iterations_before"],1000)
+                self.assertEqual(child["deadline_ns"],base["deadline_ns"])
+                self.assertEqual(result["state"],"HOLD_RECONCILE",str(result)[:800])
+                self.assertEqual(result["reason"],"unverified iteration stream")
+                service.disconnect()
+                previous=journal()
+                self.assertEqual(json.loads(previous[-1][2])["missing"],result["reason"])
+                with tempfile.TemporaryDirectory() as d, patched_checkout(Path(d),self.archive):
+                    steps=[] if expired_first else [(None,"BLOCKED_REDIAGNOSE")]
+                    for now,expected in steps+[(base["deadline_ns"]+1,"EXPIRED_UNMET")]:
+                        resumed=m.Service(file,key)
+                        self.addCleanup(resumed.disconnect)
+                        with patch("time.time_ns",return_value=now) if now else nullcontext():
+                            asyncio.run(m.create(resumed).call_tool("workflow_run",args))
+                            replay=resumed.future.result(timeout=30)
+                            resumed.disconnect()
+                            self.assertEqual(replay["state"],expected,str(replay)[:800])
+                            first,last,*remaining=replay["case"]["rounds"]
+                            self.assertEqual([first["decision"],last["decision"]],["VERIFY","INVALID"])
+                            self.assertEqual(last["reason"],"LIMIT_UNCONFIRMED")
+                            self.assertEqual(first["selected_after"],last["selected_after"])
+                            self.assertEqual([t["asset"] for t in remaining],[pool[1]["sha256"]] if resume else [])
+                            self.assertFalse(replay["scientific_pass"])
+                            self.assertEqual(replay["case_complete"],expected=="EXPIRED_UNMET")
+                            if expected=="EXPIRED_UNMET":
+                                managed_queue.comparison_closed(file,key,args["operation_id"],replay)
+                self.assertEqual(journal()[:len(previous)],previous)
+                self.assertEqual(launch.call_count,3 if resume else 2)
+                rows=m.campaign.ledger_rows(self.task)
+                self.assertEqual(rows[:2],[base,child])
+                for row in rows:
+                    self.assertEqual(local.fr._hash(Path(row["folder"])/"terminal-c2.json"),row["terminal_sha256"])
+                    self.assertEqual(row["deadline_ns"],base["deadline_ns"])
+                    self.assertEqual(row["workflow_owner"],key)
+                if resume:
+                    self.assertEqual(rows[-1]["input_sha256"],pool[1]["sha256"])
+                    self.assertEqual(rows[-1]["revision_of"],base["input_sha256"])
+                return
             if verify=="diagnostic":
                 if resume:
                     self.assertEqual(result["control"]["step"],"RECOVER_RESEARCH_TOOL")

@@ -135,11 +135,29 @@ def _inspect(row,folder,*,original_pair):
              and raw["additional_iterations"]==0 and rb["iteration_evidence"]=="MEASURED_ZERO"),"unknown reopen count")
         need(read("returned.json")==r["returned"] and read("ready.json")==r["ready"],"changed telemetry")
         from .round_events import converged
+        limited=False
         if r["returned"].get("iteration_source")=="session-v1":
             from .fluent_trace import verified
             need(original_pair, "requires stream-specific audit")
-            count, done = verified(dict(r, folder=str(folder))) or (None, False)
-            need(done and row["stream_binding"] == r["stream_binding"], "unverified iteration stream")
+            proof=verified(dict(r,folder=str(folder)),complete_limit=True)
+            need(proof and row["stream_binding"]==r["stream_binding"],"unverified iteration stream")
+            count,done=proof
+            limited=not done
+            if limited:
+                need(not missing and r.get("revision_of") and r.get("workflow_owner")
+                     and row.get("terminal_sha256") and r=={k:v for k,v in row.items() if k!="terminal_sha256"}
+                     and r["first_submit_ns"]<=r["revision_submit_ns"]<=r["returned"]["at_ns"]
+                     <=r["empty_observed_ns"]<=r["finished_ns"],"unbound iteration limit")
+                from .response_evidence import scalar
+                from .local_cases import identity
+                plan=read("plan.json")
+                need(identity(plan)==identity(r) and plan["solver"]==r["solver"],"wrong limit plan")
+                reports=plan["reports"]
+                need(isinstance(reports,list) and reports and len(set(reports))==len(reports)
+                     and ("score_context" not in r or r["score_context"]["reports"]==reports),
+                     "changed limit report mapping")
+                for key in reports:
+                    scalar(raw["raw"],key)
             after = count
         else:
             need(converged(dict(r,folder=str(folder))),"no converged native evidence")
@@ -153,6 +171,9 @@ def _inspect(row,folder,*,original_pair):
             out.update(classification="FLUENT_COUNTER_UNKNOWN",saved_step=after,reason="unknown reopen count")
             return out
         need(raw["iterations_before"]==after,"native count")
+        if limited:
+            out.update(classification="FLUENT_LIMIT_UNCONFIRMED",actual_iterations=count)
+            return out
         out.update(classification="MATCHED_RECEIPTS" if row.get("terminal_sha256") and row["state"]=="CLOSED"
                    else "RECOVERABLE_EVIDENCE_REVIEW",actual_iterations=count)
     except (ValueError,KeyError,OSError,TypeError,AttributeError) as exc:

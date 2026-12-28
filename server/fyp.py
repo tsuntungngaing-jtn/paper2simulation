@@ -57,12 +57,15 @@ def decide(base, rows, result, now, *, doc=None):
                               remaining_ns=max(0,end-t["finished_ns"]) if t.get("finished_ns") else None)
                          for t in trials]
     if state in ("PASS","CONDITIONAL_PASS") and last["state"]=="CLOSED":
+        native=describe(last)
+        if native.get("iteration_source")=="session-v1" and native.get("termination")!="CONVERGED":
+            return pending("BLOCKED_REDIAGNOSE","no verified Fluent convergence")
         if verification or (doc is not None and "numerical_verification" in doc):
             from .numerical_verification import archive_matches
             if not archive_matches(doc,base,rows,verification):
                 return pending("BLOCKED_REDIAGNOSE","unverified numerical evidence for selected native result")
         if (last["exit_code"]==0 and last.get("finished_ns",end+1)<=end
-                and describe(last)["reopen"]=="VERIFIED"
+                and native["reopen"]=="VERIFIED"
                 and (not rows or (len(trials)==len(rows)+1 and
                      trials[-1]["asset"]==last["input_sha256"]))):
             return dict(out, complete=True, physical_pass=True, action=state)
@@ -248,6 +251,19 @@ def dispatch(run, mode, path, execute, observations, *, owner=None):
                     status=observe(owner,[base,*rows])
                     if status and not (status=="EXPIRED_UNMET" and result["state"]==status):
                         verdict=dict(verdict=status)
+                    # The previous release could hold before the last revision
+                    # reached the scientific journal. Rebuild only on a first
+                    # reconnect after expiry, never by restarting correction.
+                    if (rows and verdict.get("verdict")=="EXPIRED"
+                            and len(done.get(path.name,{}).get("rounds") or [])!=len(rows)+1
+                            and rows[-1].get("returned",{}).get("iteration_source")=="session-v1"
+                            and describe(rows[-1])["termination"]=="LIMIT_UNCONFIRMED"):
+                        from .next_review import sealed_history
+                        _,sealed,trials,_,_=sealed_history(path)
+                        if sealed!=[base,*rows] or trials[-1].get("reason")!="LIMIT_UNCONFIRMED":
+                            raise ValueError("changed iteration limit history")
+                        verdict["improvement"]=dict(state="EXPIRED",history=trials,
+                                                    verification=trials[-1].get("verification"))
                 if not base:
                     return dict(save(dict(action="HOLD_PREPARATION",complete=False,
                                           missing=result.get("reason") or result["state"])),native=result)

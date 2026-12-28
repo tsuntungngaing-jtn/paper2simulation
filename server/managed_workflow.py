@@ -131,6 +131,10 @@ def audit(row, root, *, terminal_only=False):
         evidence=inspect(row,result["saved_step"])
         require(terminal_only or evidence["state"]=="MEASURED_ZERO", evidence["reason"])
         return evidence
+    elif result["classification"]=="FLUENT_LIMIT_UNCONFIRMED":
+        # Only the terminal and independent readback are established. The
+        # scientific assessment still rejects this revision for scoring.
+        require(row.get("revision_of") and row.get("workflow_owner"),"UNBOUND_LIMIT")
     else:
         require(result["classification"] == "MATCHED_RECEIPTS",
                 result.get("reason", "UNVERIFIED_FLUENT"))

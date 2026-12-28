@@ -62,6 +62,11 @@ def assess(doc, row, point):
                 "message": row.get("error"), "exit_code": row.get("exit_code"),
                 "active_at_close": row.get("active_at_close"),
             }
+        if (events["termination"]=="LIMIT_UNCONFIRMED" and events.get("iteration_source")=="session-v1"
+                and row.get("workflow_owner") and row.get("revision_of") and row.get("terminal_sha256")):
+            from .clinic_reconcile import inspect_pair_member
+            if inspect_pair_member(row,Path(row["folder"]))["classification"]=="FLUENT_LIMIT_UNCONFIRMED":
+                return trial, "LIMIT_UNCONFIRMED"
         return trial, "NATIVE_REVIEW"
     if findings:
         return trial, "CORRECT_MODEL"

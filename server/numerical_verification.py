@@ -588,7 +588,7 @@ def record(doc,report,row,trial,out):
     trial["verification"]=out["verification"]=evidence
     out.setdefault("verification_progress",[]).append(dict(asset=trial["asset"],status=evidence["status"],
         gaps=evidence["gaps"],sample=evidence.get("sample")))
-    if evidence["status"]!=SUPPORTED:
+    if evidence["status"]!=SUPPORTED and trial.get("decision")!="INVALID":
         trial["decision"]="REVERT" if evidence["status"]==CONFLICT else "VERIFY"
 
 
@@ -637,6 +637,20 @@ def diagnostic_candidate(plan,stamp,item,verification,*,history=()):
     return True
 
 
+def _limited(trial, parent):
+    """A sealed attempt without a score or a sample, in this same Fluent series."""
+    events=trial.get("events",{})
+    job=events.get("job_key")
+    origin=parent.get("events",{}).get("job_key")
+    evidence=trial.get("verification") or {}
+    return (trial.get("reason")=="LIMIT_UNCONFIRMED" and trial.get("decision")=="INVALID"
+            and "residuals" not in trial and not evidence.get("sample")
+            and evidence.get("termination")==events.get("termination")=="LIMIT_UNCONFIRMED"
+            and events.get("iteration_source")=="session-v1" and events.get("reopen_iterations")=="MEASURED_ZERO"
+            and events.get("save")==events.get("reopen")=="VERIFIED"
+            and job and origin and job[:5]==origin[:5] and job[-1]==trial["asset"])
+
+
 def sibling_gap(plan,stamp,item,history):
     """Recover only a pending numerical question, never a certificate or a fit."""
     proposal=experiment(plan,stamp)
@@ -663,6 +677,8 @@ def sibling_gap(plan,stamp,item,history):
     for index,trial in enumerate(history):
         evidence=trial.get("verification") or {}
         asset=trial["asset"]
+        if index and asset!=stamp and asset not in series and _limited(trial,history[0]):
+            continue
         current=evidence.get("binding",{})
         if (asset==stamp or trial.get("reason") or trial.get("decision") in ("INVALID","HOLD","SUPERSEDED")
                 or evidence.get("asset")!=asset or evidence.get("reopen")!="VERIFIED"
@@ -683,6 +699,33 @@ def permitted(plan,stamp,item,verification,*,history=()):
     proposal=experiment(plan,stamp)
     if not isinstance(plan,dict) or plan.get("veto") is not False or proposal.get("veto") is True:
         return False
+    # A verified cap consumes its asset and time, but supplies no observation.
+    # Keep the complete attempt list for vetoes and review. Only an independent
+    # numerical question can use the preceding valid evidence for eligibility.
+    if history and history[-1].get("reason")=="LIMIT_UNCONFIRMED":
+        if (history[-1].get("verification")!=verification or item.get("domain")!="numerics"
+                or item.get("parent_sha256")!=history[0]["asset"] or item.get("sha256")!=stamp
+                or any(t["asset"]==stamp for t in history) or not _reviewed(proposal)
+                or proposal.get("axis") not in NUMERICAL|{"geometry","scheme"}
+                or not text_fields(proposal,"addresses")):
+            return False
+        address=proposal["addresses"].split("/",2)
+        series=()
+        if len(address)==3 and address[0]=="accuracy":
+            series=plan.get("accuracy",{}).get(address[1],{}).get(address[2],{}).get("series",())
+        if not isinstance(series,(list,tuple)):
+            return False
+        while len(history)>1 and _limited(history[-1],history[0]):
+            if history[-1]["asset"] in series:
+                return False
+            history=history[:-1]
+        verification=history[-1].get("verification") or {}
+        from .science_workflow import digest
+        if (history[-1].get("reason") or history[-1].get("decision") in ("INVALID","HOLD","SUPERSEDED")
+                or verification.get("reopen")!="VERIFIED" or verification.get("termination")!="CONVERGED"
+                or verification.get("binding",{}).get("verification")!=digest(plan)
+                or verification.get("sample",{}).get("asset")!=history[-1]["asset"]):
+            return False
     if verification["status"]==SUPPORTED and not proposal:
         return True
     if not _reviewed(proposal):
