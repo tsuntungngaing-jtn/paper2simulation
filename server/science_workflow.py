@@ -191,10 +191,7 @@ def run(path, execute=False, built=False, *, supplement=None):
                 from .score_binding import preflight, verify_compiled
                 verify_compiled(doc, plan, root)
                 preflight(metrics, plan)
-            asset = (
-                plan_path.parent
-                / plan["recipe" if plan["solver"] == "comsol" else "case"]
-            )
+            asset = local_cases.selected_asset(plan_path.parent,plan)
             ready = asset.is_file() and asset.stat().st_size > 0
             (native,) = local_cases.run(plan_path, status=True)
             fresh_channel=(planning and doc.get("template_type")=="channel" and asset.name=="prepared.cas.h5"
@@ -287,6 +284,12 @@ def run(path, execute=False, built=False, *, supplement=None):
         binding["verification_sha256"]=digest(doc["numerical_verification"])
         binding["verification_inventory"]=requirements(doc)
     build = {k: v for k, v in binding.items() if k != "metrics"}
+    if hasattr(owner,"rng_first"):
+        if built or asset_hash!=owner.asset_hash or asset!=owner.rng_asset:
+            raise ValueError("changed coupled first trial")
+        # build.json remains the frozen parent. submitted.json binds the actual input and its provenance.
+        build["asset_sha256"]=owner.rng_first["original"]
+        binding["rng_first"]=owner.rng_first
     # A new autonomous request still needs an evidence review if the reports
     # were omitted. Do not retrofit already compiled legacy recovery grants.
     if "verification_sha256" not in binding and (

@@ -11,14 +11,17 @@ if __name__=="__main__":
                         help="Bind existing host authority for a missing RNG revision, never a baseline")
     parser.add_argument("--rng-stop-drill",action="store_true",
                         help="Only with existing authority for the disposable stop fixture")
+    parser.add_argument("--rng-first-coupled",nargs=5,
+                        metavar=("CANDIDATE_SHA256","REVIEW_FILE","REVIEW_SHA256","AUTHORIZATION_REF","DECISION_REF"),
+                        help="Bind a reviewed coupled RNG recipe to its unsubmitted conditional first trial")
     args=parser.parse_args()
-    if args.rng_recovery and (args.personal_archive or os.environ.get("P2S_INCIDENT_ACTION")):
+    if (args.rng_recovery or args.rng_first_coupled) and (args.personal_archive or os.environ.get("P2S_INCIDENT_ACTION")):
         parser.error("RNG recovery cannot be used for archival")
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
     from server.managed_workflow import Service,create
     service=Service(os.environ["P2S_ENROLLMENT"],os.environ["P2S_ENROLLMENT_SHA256"],
                     enable_stop=os.environ.get("P2S_SCOPED_STOP")=="1",
-                    rng_recovery=args.rng_recovery,rng_stop_drill=args.rng_stop_drill)
+                    rng_recovery=args.rng_recovery,rng_stop_drill=args.rng_stop_drill,rng_first=args.rng_first_coupled)
     try:
         create(service,incident=os.environ.get("P2S_INCIDENT_ACTION"),
                personal=args.personal_archive).run(transport="stdio")

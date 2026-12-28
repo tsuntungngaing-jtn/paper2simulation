@@ -18,9 +18,9 @@ from .windows_job import lock_input
 def runtime_identity(route="managed"):
     """Report code actually loaded here. Do not infer a Git revision from a working directory."""
     import hashlib, marshal, sys
-    from . import __version__, rng_closure, rng_native, rng_inspect, numerical_verification, rng_recovery
+    from . import __version__, rng_closure, rng_native, rng_inspect, numerical_verification, rng_recovery, rng_first
     functions=[rng_native.render,rng_inspect.inspect,rng_closure.check_release,
-               wf.run,numerical_verification.assess,Service.call,rng_recovery.resume]
+               wf.run,numerical_verification.assess,Service.call,rng_recovery.resume,rng_first.bind]
     return dict(route=route,package=__version__,python=sys.version.split()[0],pid=os.getpid(),
         template_sha256=sha(rng_native.TEMPLATE),
         code_sha256={f.__module__+"."+f.__qualname__:hashlib.sha256(marshal.dumps(f.__code__)).hexdigest()
@@ -152,6 +152,10 @@ class Enrollment:
 
     def check(self, row, base):
         self.check_binding(row,base)
+        if row is base and row["state"]=="FAILED" and hasattr(self,"rng_first"):
+            from .fyp_legacy import terminal
+            terminal(row,self.root/".paper2simu-local",None,time.time_ns(),verify_failed=True)
+            return
         if (row is base and row["state"]=="FAILED" and row["solver"]=="comsol"
                 and "fyp_sha256" in self.cfg and self.cfg["action"]=="RUN_AND_REVIEW"):
             from .rng_recovery import eligible
@@ -161,6 +165,10 @@ class Enrollment:
         audit(row,self.root)
 
     def check_binding(self, row, base):
+        if hasattr(self,"rng_first"):
+            from .rng_first import verify_snapshot
+            require(row is base, "coupled first trial cannot authorize revisions")
+            verify_snapshot(self,row)
         require(lc.identity(row) == self.identity and row["solver"] == self.plan["solver"]
                 and row["first_submit_ns"] == base["first_submit_ns"]
                 and row["deadline_ns"] == base["deadline_ns"]
@@ -185,6 +193,10 @@ class Enrollment:
 
     def claim(self, row, plan, parent, *, base=None, history=()):
         # Called again inside the original revision transaction before any worker launch.
+        if hasattr(self,"rng_first"):
+            from .rng_first import verify_snapshot
+            require(base is None,"first RNG trial only")
+            verify_snapshot(self,row)
         require(parent == self.root and lc.identity(plan) == self.identity
                 and self.cfg["sid"] == account() and plan["solver"] == self.plan["solver"],
                 "WRONG_EXECUTOR_OR_CASE")
@@ -383,6 +395,15 @@ def run(owner):
                     baseline_verdict=report["verdict"],deadline_ns=report.get("deadline_ns"))
         if report.get("verification"):
             result["verification"]=report["verification"]
+        if hasattr(owner,"rng_first"):
+            # A first-trial decision cannot grant an automatic retry or a correction.
+            if current:
+                require(len(current)==1, "unexpected later RNG trial")
+                if current[0]["state"]=="CLOSED":
+                    owner.check(current[0],current[0])
+                result.update(deadline_ns=current[0].get("deadline_ns"),
+                              parent_terminal_sha256=current[0].get("terminal_sha256"))
+            return dict(result,rng_first=owner.rng_first,reason=report.get("native_error") or report["next"])
         if (rows and rows[0]["state"]=="FAILED" and report["verdict"]=="FAILED"
                 and "fyp_sha256" in owner.cfg and rows[0]["solver"]=="comsol"):
             from .rng_recovery import resume
@@ -477,8 +498,10 @@ def run(owner):
 
 
 class Service:
-    def __init__(self,file,key,*,enable_stop=False,rng_recovery=None,rng_stop_drill=False):
+    def __init__(self,file,key,*,enable_stop=False,rng_recovery=None,rng_stop_drill=False,rng_first=None):
         require(not rng_stop_drill or rng_recovery,"RNG stop fixture requires a bound recovery")
+        require(not rng_first or not rng_recovery,"first trial and recovery are mutually exclusive")
+        self.rng_first=tuple(rng_first) if rng_first else None
         self.rng_recovery=tuple(rng_recovery) if rng_recovery is not None else None
         self.rng_stop_drill=rng_stop_drill
         self.file=Path(file)
@@ -535,7 +558,10 @@ class Service:
 
     def observe(self,operation):
         try:
-            with enrolled(self.file,self.key,operation) as owner:
+            with enrolled(self.file,self.key,operation) as owner, ExitStack() as locks:
+                from . import rng_first
+                if rng_first.present(owner):
+                    rng_first.bind(owner,self.rng_first,locks,observe=True)
                 return progress.status(owner)
         except Exception as exc:
             return dict(state="HOLD_RECONCILE",reason=str(exc),case_complete=False,
@@ -599,7 +625,7 @@ class Service:
     def work(self,operation):
         owner=None
         try:
-            with enrolled(self.file,self.key,operation) as owner, standalone.exclusive():
+            with enrolled(self.file,self.key,operation) as owner, standalone.exclusive(), ExitStack() as locks:
                 owner.closed=self.closed
                 owner.cancel=self.cancel
                 if self.rng_recovery is not None:
@@ -614,6 +640,9 @@ class Service:
                     return dict(state="STOPPED_BEFORE_RUN")
                 if self.closed.is_set():
                     return dict(state="HOST_CLOSED")
+                from . import rng_first
+                if self.rng_first or rng_first.present(owner):
+                    rng_first.bind(owner,self.rng_first,locks)
                 result=self.drive(owner) if hasattr(self,"operation") else self.dispatch(owner)
                 if self.cancel.is_set():
                     return self.stopped(owner)
