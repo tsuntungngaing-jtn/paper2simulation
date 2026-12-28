@@ -67,7 +67,7 @@ def read_from(plan,row,observed):
     return read
 
 
-def condition(out,spec,read,build,name,composite=False):
+def condition(out,spec,read,build,name):
     role=spec["role"]
     out.update(role=role,unit=spec["unit"])
     require(role in ("response","input","realization"),"unknown condition role")
@@ -84,7 +84,7 @@ def condition(out,spec,read,build,name,composite=False):
             values={k:read(spec[k],unit) for k,unit in inputs.items()}
             forward=read(spec["signed_shear"],"Pa")>0
             expected=si.equilibrium_wall(**values,attached=spec.get("attached") is True and forward,
-                                         composite=composite)
+                                         composite=spec.get("wall_method")=="rng-composite")
         else:
             units={"unit_k_w":"K/W","system_k_w":"K/W"}
             require(text_fields(spec,"power_basis"),"resolve the measured power scope")
@@ -363,6 +363,8 @@ def assess(doc,row,events,scores,history=()):
         def check(name,spec,fn,*args):
             item=checks[name]=dict(status=UNKNOWN,basis=spec)
             try:
+                if fn is condition and spec.get("kind")=="equilibrium_wall":
+                    spec=dict(spec,wall_method=wall_method if row["solver"]=="comsol" else None)
                 fn(item,spec,*args)
                 if item["status"] in (SUPPORTED,CONFLICT):
                     rule=spec["budget"]
@@ -415,7 +417,7 @@ def assess(doc,row,events,scores,history=()):
         if not conditions or not any(c.get("role")=="input" for c in conditions.values()):
             gaps.append("verify a prescribed setting, reviewed recipe and actual field")
         for name,spec in conditions.items():
-            check("condition/"+name,spec,condition,read,build,name,wall_method=="rng-composite")
+            check("condition/"+name,spec,condition,read,build,name)
         for key in inventory["required_observations"]:
             if key not in conditions:
                 gaps.append("missing local condition or branch: "+key)
