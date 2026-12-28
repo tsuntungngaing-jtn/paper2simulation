@@ -72,6 +72,13 @@ def comparison_closed(profile,digest,operation,result):
     require(sha(profile)==digest,"changed host registration")
     cfg=wf.read(profile)
     root=Path(cfg["root"])
+    if "comparison_location" in cfg:
+        from server import version_comparison as vc
+        loc=cfg["comparison_location"]
+        home=Path(loc["selection"]).parent.parent
+        record=wf.read(direct(home/"registry"/vc._pair(cfg)/(root.name+".json")))
+        require(record["location"]==loc and record["workflow_owner"]==digest
+                and vc.record_root(home,record)==root,"changed external comparison")
     file=direct(root/"fyp.json")
     require(sha(file)==cfg["comparison_fyp_sha256"],"changed comparison register")
     frozen=wf.read(file)

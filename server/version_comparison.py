@@ -1,6 +1,7 @@
 """Explicit paired version experiments, anchored to an existing ordinary local ledger."""
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import zipfile
@@ -19,7 +20,56 @@ def _ledger(root):
     return root / ".paper2simu-local" / "cases.sqlite3"
 
 
-def _original(root, plan, *, sibling=None, proofs=None):
+def _identity(path):
+    # Pin the actual directory/file, not just a drive letter and a reusable path.
+    stat = path.stat()
+    if (not path.is_absolute() or path.resolve(strict=True)!=path
+            or not stat.st_ino or (path.is_file() and stat.st_nlink!=1)):
+        raise ValueError("indirect comparison storage")
+    return [stat.st_dev,stat.st_ino]
+
+
+def _location(root, selection):
+    home=selection.parent.parent
+    if (root.parent.name!=HOME or home.name!=HOME or HOME in home.parent.parts
+            or selection!=home/"authorizations"/(root.name+".json")
+            or root.parent==home or not root.is_dir()):
+        raise ValueError("invalid comparison project or experiment root")
+    _identity(selection)
+    grant=science.read(selection)
+    if Path(grant.get("experiment_root",""))!=root or grant["experiment_id"]!=root.name:
+        raise ValueError("experiment root differs from original selection")
+    parent=_ledger(home.parent)
+    for directory in (home/"registry",home.parent/".paper2simu-local"/"pair-locks",
+                      root/".paper2simu-local",root/".paper2simu-science"):
+        if directory.resolve()!=directory:
+            raise ValueError("redirected comparison directory")
+    for file in (_ledger(root),root/".fyp.sqlite3"):
+        if file.exists():
+            _identity(file)
+    return dict(selection=str(selection),selection_sha256=local.fr._hash(selection),
+                parent_ledger=str(parent),parent_id=_identity(parent),root_id=_identity(root))
+
+
+def record_root(home, record):
+    """All paired siblings, including ones on a different volume, share the original registry."""
+    exp=record["experiment_id"]
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,95}",exp):
+        raise ValueError("invalid sibling path")
+    if "location" not in record and "experiment_root" not in record:
+        root=home/exp
+        if root.resolve()!=root:
+            raise ValueError("invalid sibling path")
+        return root
+    root=Path(record["experiment_root"])
+    grant=home/"authorizations"/(exp+".json")
+    if (root.name!=exp or _location(root,grant)!=record["location"]
+            or science.digest(science.read(grant))!=record["snapshot"]["selection_sha256"]):
+        raise ValueError("registered comparison location changed")
+    return root
+
+
+def _original(root, plan, *, sibling=None, proofs=None, located=False):
     file = _ledger(root)
     if not file.is_file() or file.resolve() != file:
         raise ValueError("original ledger unavailable")
@@ -31,6 +81,17 @@ def _original(root, plan, *, sibling=None, proofs=None):
         if (not base.get("job_root_pid") or base.get("submissions") != 1 or
                 base.get("deadline_ns") != base["first_submit_ns"] + local.FOUR_HOURS_NS):
             raise ValueError("inconsistent original Job or deadline")
+        if located:
+            _identity(file)
+            folder=Path(base["folder"])
+            if folder.parent!=file.parent:
+                raise ValueError("copied comparison ledger")
+            _identity(folder)
+            if sibling or base.get("terminal_sha256"):
+                terminal=_inside(folder,"terminal-c2.json")
+                if (local.fr._hash(terminal)!=base.get("terminal_sha256")
+                        or science.read(terminal)!={k:v for k,v in base.items() if k!="terminal_sha256"}):
+                    raise ValueError("changed original terminal")
         rows = [base]
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='case_revisions'").fetchone():
             rows += [json.loads(r[0]) for r in db.execute(
@@ -115,7 +176,21 @@ def _version(archive, expected, *, repair=None):
 
 
 def _records(home, plan):
-    return [science.read(p) for p in (home / "registry" / _pair(plan)).glob("*.json")]
+    directory=home/"registry"/_pair(plan)
+    if directory.resolve()!=directory:
+        raise ValueError("redirected pair registry")
+    try:
+        files=os.listdir(directory)
+    except FileNotFoundError:
+        return []
+    records=[]
+    for name in files:
+        if name.lower().endswith(".json"):
+            record=science.read(_inside(directory,name))
+            if record["experiment_id"]+".json"!=name:
+                raise ValueError("changed comparison registry name")
+            records.append(record)
+    return records
 
 
 @contextmanager
@@ -123,7 +198,10 @@ def _mutex(home, plan):
     # Short operations on other physical points use different lock files.
     locks = home.parent / ".paper2simu-local" / "pair-locks"
     locks.mkdir(exist_ok=True)
-    with closing(sqlite3.connect(locks / (_pair(plan) + ".sqlite"), timeout=0 if home.exists() else 10)) as lock:
+    path=locks / (_pair(plan) + ".sqlite")
+    if path.resolve()!=path:
+        raise ValueError("redirected pair lock")
+    with closing(sqlite3.connect(path, timeout=0 if home.exists() else 10)) as lock:
         lock.execute("BEGIN IMMEDIATE")
         yield
 
@@ -133,12 +211,13 @@ def _others(home, plan, current, proofs=None):
     for record in _records(home, plan):
         if record["experiment_id"] == current:
             continue
-        other = home / record["experiment_id"]
-        if other.parent!=home or other.resolve()!=other:
-            raise ValueError("invalid sibling path")
-        base, assets = _original(other, plan, sibling=record, proofs=proofs)
+        other = record_root(home,record)
+        external="location" in record
+        base, assets = _original(other, plan, sibling=record, proofs=None if external else proofs,
+                                 located=external)
         used.update(assets)
-        if base["input_sha256"] != record["built_sha256"]:
+        if (base["input_sha256"] != record["built_sha256"] or
+                external and (not record.get("workflow_owner") or base.get("workflow_owner")!=record["workflow_owner"])):
             raise ValueError("registered experiment ledger changed")
     return used
 
@@ -162,6 +241,33 @@ def _consumer(home, plan, proofs, parent):
     return pin
 
 
+def verify_location(owner, *, registered=False):
+    """Recheck the original project on status, release and re-entry under the host profile."""
+    loc=owner.cfg["comparison_location"]
+    root=owner.root
+    selection=Path(loc["selection"])
+    home=selection.parent.parent
+    if (not owner.cfg.get("comparison_fyp_sha256") or owner.plan["experiment_id"]!=root.name
+            or Path(science.read(owner.task)["round_evidence"]["selection"])!=selection
+            or _location(root,selection)!=loc):
+        raise ValueError("changed comparison storage or selection")
+    parent,_=_original(home.parent,owner.plan,located=True)
+    grant=science.read(selection)
+    if grant["parent"]!=_parent_key(parent):
+        raise ValueError("different original Job")
+    record=home/"registry"/_pair(owner.plan)/(root.name+".json")
+    if record.exists() or registered or _ledger(root).exists():
+        rec=science.read(_inside(record.parent,record.name))
+        if not registered and not _ledger(root).is_file():
+            raise ValueError("registered experiment missing ledger; do not resubmit")
+        if (rec.get("location")!=loc or rec.get("experiment_root")!=str(root) or rec["experiment_id"]!=root.name
+                or rec["parent"]!=grant["parent"] or rec["identity"]!=list(owner.identity)
+                or rec["snapshot"]["selection_sha256"]!=science.digest(grant)
+                or rec["built_sha256"]!=owner.asset_hash or rec.get("workflow_owner")!=owner.key):
+            raise ValueError("unbound external comparison registry")
+    return home
+
+
 def check_launch(root, plan):
     """No direct ordinary launch in a reserved experiment directory."""
     if HOME not in [part.casefold() for part in root.parts] and "experiment_id" not in plan:
@@ -172,6 +278,11 @@ def check_launch(root, plan):
     task, digest, selection, selection_hash = current[2:]
     if science.digest(science.read(task)) != digest or science.digest(science.read(selection)) != selection_hash:
         raise ValueError("comparison authority or task changed before submission")
+    if selection.parent.parent!=root.parent:
+        from .managed_job import binding
+        owner=binding.get()
+        if owner is None or owner.task!=task or verify_location(owner,registered=True)!=selection.parent.parent:
+            raise ValueError("external experiment requires its enrolled comparison owner")
 
 
 @contextmanager
@@ -183,11 +294,17 @@ def revision_owner(root, plan, execute):
     if not child and ("experiment_id" in plan or HOME in [p.casefold() for p in root.parts]):
         raise ValueError("experiment outside original comparison directory")
     home = root.parent if child else root / HOME
+    from .managed_job import binding
+    owner=binding.get()
+    if child and owner and "comparison_location" in owner.cfg:
+        if owner.root!=root:
+            raise ValueError("different comparison directory")
+        home=verify_location(owner,registered=True)
     with _mutex(home, plan):
         if child:
             experiment = plan.get("experiment_id")
             rec = science.read(home/"registry"/_pair(plan)/(root.name + ".json"))
-            if (root.name != experiment or rec["experiment_id"] != experiment
+            if (root.name != experiment or rec["experiment_id"] != experiment or record_root(home,rec)!=root
                     or rec["identity"] != list(local.identity(plan))):
                 raise ValueError("unregistered experiment revision")
             base, used = _original(home.parent, plan)
@@ -195,8 +312,6 @@ def revision_owner(root, plan, execute):
                 raise ValueError("different original Job")
             if science.digest(science.read(home/"authorizations"/(experiment+".json"))) != rec["snapshot"]["selection_sha256"]:
                 raise ValueError("original version selection changed")
-            from .managed_job import binding
-            owner=binding.get()
             prior=getattr(owner,"comparison_repair",None)
             current={} if prior else None
             code=_version(Path(rec["archive"]),rec["version_sha256"],repair=current)
@@ -248,10 +363,17 @@ def compare(path, doc, plan, execute):
     asset = _inside(root, plan["recipe" if plan["solver"]=="comsol" else "case"])
     if asset.stat().st_nlink != 1:
         raise ValueError("expected independent native input")
+    selected=Path(rnd["selection"])
+    location=None
+    if selected.is_absolute() and selected.parent.parent!=home:
+        location=_location(root,selected)
+        home=selected.parent.parent
     auth_file = _inside(home, "authorizations/" + exp + ".json")
-    if (root/rnd["selection"]).resolve() != auth_file:
+    if (root/selected).resolve()!=auth_file:
         raise ValueError("use the original project's experiment selection")
     grant = science.read(auth_file)
+    if not location and "experiment_root" in grant:
+        raise ValueError("external selection requires its original project")
     snapshot = source(root, doc, plan)
     key = list(local.identity(plan))
     if (grant.get("independent_version_experiment") is not True
@@ -274,12 +396,16 @@ def compare(path, doc, plan, execute):
     archive = (root/rnd["package"]).resolve(strict=True)
     from .managed_job import binding as workflow_owner
     owner=workflow_owner.get()
+    if location and (execute or owner is not None):
+        if (owner is None or owner.task!=path or owner.cfg.get("comparison_location")!=location
+                or verify_location(owner)!=home):
+            raise ValueError("use the enrolled comparison for external storage")
     repair={} if (not execute and owner is not None and owner.task==path
                   and owner.cfg.get("comparison_fyp_sha256")) else None
     code_hash = _version(archive, grant["version_sha256"],repair=repair)
     lock = home.parent / ".paper2simu-local" / "pair-locks" / (_pair(plan) + ".sqlite")
     with (_mutex(home, plan) if execute or lock.exists() else nullcontext()):
-        parent, used = _original(home.parent, plan)
+        parent, used = _original(home.parent, plan, located=bool(location))
         if (grant.get("parent") != _parent_key(parent) or snapshot["asset_sha256"] in used
                 or plan.get("case_sha256") != snapshot["asset_sha256"]):
             raise ValueError("original Job mismatch or reused native asset")
@@ -290,6 +416,9 @@ def compare(path, doc, plan, execute):
                        inputs_sha256=science.digest([doc["inputs"],doc["physics"],doc.get("model")]))
         records = _records(home,plan)
         existing = next((r for r in records if r["experiment_id"] == exp),None)
+        if location:
+            binding.update(experiment_root=str(root),location=location,
+                           workflow_owner=owner.key if owner else (existing or {}).get("workflow_owner"))
         if repair and not existing:
             raise ValueError("repair requires an existing registered comparison")
         for field in ("legacy_nonoverlap","legacy_consumer"):
@@ -304,6 +433,8 @@ def compare(path, doc, plan, execute):
         result = dict(mode="compare",experiment_id=exp, pair_key=key[:2],operation_id=key[2],
                       version_sha256=binding["version_sha256"],new_submissions=0,
                       execution_performed=False,first_submit_ns=None,deadline_ns=None)
+        if location:
+            result.update(experiment_root=str(root),comparison_location=location)
         if existing:
             if not _ledger(root).is_file():
                 raise ValueError("registered experiment missing ledger; do not resubmit")

@@ -184,6 +184,9 @@ class Enrollment:
 
     def claim(self, row, plan, parent, *, base=None, history=()):
         # Called again inside the original revision transaction before any worker launch.
+        if "comparison_location" in self.cfg:
+            from .version_comparison import verify_location
+            verify_location(self,registered=True)
         require(parent == self.root and lc.identity(plan) == self.identity
                 and self.cfg["sid"] == account() and plan["solver"] == self.plan["solver"],
                 "WRONG_EXECUTOR_OR_CASE")
@@ -265,6 +268,11 @@ def enrolled(file, key, operation):
                 "IDENTITY")
         asset=root/plan["recipe" if plan["solver"]=="comsol" else "case"]
         owner.asset_hash=files[asset]
+        if "comparison_location" in cfg:
+            from .version_comparison import verify_location
+            location=cfg["comparison_location"]
+            pin(Path(location["selection"]),location["selection_sha256"])
+            verify_location(owner)
         for field in ("paper_file","template","calibration_plan"):
             if doc.get(field):
                 require(root/doc[field] in files, "UNBOUND_SOURCE")
@@ -757,7 +765,10 @@ def prepare(task, output, *, peer=None, original=None, drill=False, personal=Fal
     if "experiment_id" in plan:
         from .version_comparison import compare
         require(not original and not register(root).exists(), "MIXED_COMPARISON_SCOPE")
-        compare(task,doc,plan,False)
+        prepared=compare(task,doc,plan,False)
+        if "comparison_location" in prepared:
+            require(prepared["state"]=="COMPARISON_READY","use the original external comparison profile")
+            cfg["comparison_location"]=prepared["comparison_location"]
         paths.append(root/"fyp.json")
         cfg["comparison_fyp_sha256"]=sha(root/"fyp.json")
     elif register(root).exists():

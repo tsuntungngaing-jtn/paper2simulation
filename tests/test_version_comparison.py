@@ -74,7 +74,9 @@ class Compare(unittest.TestCase):
         if self.fluent:
             r.f.write(dict(r.f.plan,case_id="P008"))
         r.baseline(not self.fluent)
-        r.adjust(-5)
+        external=self._testMethodName.startswith("test_numerical_external_")
+        if not external:
+            r.adjust(-5)
         self.root = r.f.root
         self.home = self.root / vc.HOME
         (self.home/"authorizations").mkdir(parents=True)
@@ -89,11 +91,18 @@ class Compare(unittest.TestCase):
                 z.write(source/name,"paper2simu/"+name)
         if os.environ.get("P2S_TEST_ZIP"):
             self.archive.write_bytes(Path(os.environ["P2S_TEST_ZIP"]).read_bytes())
-        self.prepare("r7-p008")
+        if external:
+            data=tempfile.TemporaryDirectory(dir=os.environ.get("P2S_TEST_SECOND_VOLUME"))
+            self.addCleanup(data.cleanup)
+            self.prepare("r7-p008",data_root=Path(data.name).resolve(strict=True))
+            if os.environ.get("P2S_TEST_SECOND_VOLUME"):
+                self.assertNotEqual(self.root.stat().st_dev,self.folder.stat().st_dev)
+        else:
+            self.prepare("r7-p008")
 
-    def prepare(self,exp):
-        d = self.folder = self.home/exp
-        d.mkdir()
+    def prepare(self,exp,*,data_root=None):
+        d = self.folder = (self.home if data_root is None else data_root/vc.HOME)/exp
+        d.mkdir(parents=True)
         self.task = d/"science.json"
         self.plan = d/"plan.json"
         self.auth = self.home/"authorizations"/(exp+".json")
@@ -116,10 +125,14 @@ class Compare(unittest.TestCase):
         grant = dict(ref,authorized=True,independent_version_experiment=True,experiment_id=exp,
                      cases=[key],pair_key=["paper","p008"],metrics_sha256=wf.digest(metric),
                      parent=vc._parent_key(self.original))
+        selection="../authorizations/"+self.auth.name
+        if data_root is not None:
+            grant["experiment_root"]=str(d)
+            selection=str(self.auth)
         self.auth.write_text(json.dumps(grant))
         doc = dict(key,plan="plan.json",paper_file="paper.txt",metrics=metric,
                    round_evidence=dict(ref,case_source="p1",metrics_source="T1",
-                                       package=str(self.archive),selection="../authorizations/"+self.auth.name),
+                                       package=str(self.archive),selection=selection),
                    inputs=dict(x=dict(options=[dict(kind="reported",value=1,source="p1")])),
                    model=dict(required=["wall"],built=dict(wall="new")),physics=dict(wall="flux"))
         self.task.write_text(json.dumps(doc))
@@ -273,6 +286,60 @@ class Compare(unittest.TestCase):
     def test_numerical_counter_recovery_resumes_eligible_revision(self):
         self.managed_comparison(True,counter="continue")
 
+    def test_numerical_external_expiry(self):
+        self.managed_comparison("no-axis",counter="missing")
+
+    def test_numerical_external_experiment(self):
+        from scripts import managed_queue
+        from server import campaign, recovery
+        parent=Path(self.original["folder"])
+        self.assertEqual(parent.parent,self.root/".paper2simu-local")
+        self.assertNotEqual(self.folder.parent,self.home)
+        sealed=[self.r.db,parent/"terminal-c2.json",self.archive,*(parent/n for n in self.original["saved"])]
+        before={p:local.fr._hash(p) for p in sealed}
+        self.assertFalse(vc._ledger(self.folder).exists())
+        with self.assertRaisesRegex(ValueError,"enrolled comparison"):
+            case_flow.run("compare",self.task,True)
+        self.assertFalse(vc._ledger(self.folder).exists())
+        result=self.managed_comparison(True,counter="continue")
+        profile=self.root/"host.json"
+        cfg=wf.read(profile)
+        managed_queue.comparison_closed(profile,local.fr._hash(profile),cfg["operation_id"],result)
+        plan,=local.selected(self.plan)
+        record,=vc._records(self.home,plan)
+        self.assertEqual(record["experiment_root"],cfg["root"])
+        self.assertEqual(Path(cfg["root"]),self.folder)
+        self.assertEqual(record["location"],cfg["comparison_location"])
+        self.assertEqual(record["snapshot"]["selection_sha256"],wf.digest(wf.read(self.auth)))
+        self.assertEqual(record["parent"],vc._parent_key(self.original))
+        self.assertTrue((self.r.db.parent/"pair-locks"/(vc._pair(plan)+".sqlite")).is_file())
+        self.assertFalse((self.home/self.folder.name).exists())
+        self.assertFalse((self.folder.parent/"registry").exists())
+        self.assertTrue((self.folder/".fyp.sqlite3").is_file())
+        base,child=campaign.ledger_rows(self.task)
+        self.assertGreater(base["first_submit_ns"],self.original["finished_ns"])
+        self.assertEqual(base["deadline_ns"]-base["first_submit_ns"],local.FOUR_HOURS_NS)
+        self.assertTrue((Path(base["folder"])/"counter-reopen"/"terminal.json").is_file())
+        used=vc._others(self.home,plan,None)
+        for row in (base,child):
+            folder=Path(row["folder"])
+            self.assertEqual(folder.parent,self.folder/".paper2simu-local")
+            self.assertIn(row["input_sha256"],used)
+            self.assertEqual(row["guard"]["receipt"]["reason"],"DISARMED")
+            self.assertEqual(row["active_at_close"],0)
+            self.assertEqual(row["saved"],{n:local.fr._hash(folder/n) for n in row["saved"]})
+            (checkpoint,receipt),=recovery.sealed(folder)
+            self.assertEqual(checkpoint.parent,folder/"checkpoints")
+            self.assertEqual(receipt["step"],160)
+            self.assertEqual(receipt["binding"]["deadline_ns"],base["deadline_ns"])
+        self.assertEqual(before,{p:local.fr._hash(p) for p in sealed})
+        with patch.object(vc,"_location",side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                managed_queue.comparison_closed(profile,local.fr._hash(profile),cfg["operation_id"],result)
+        self.prepare("second-label")
+        with self.assertRaisesRegex(ValueError,"duplicate"):
+            case_flow.run("compare",self.task,False)
+
     def counter_reconnect(self,scenario,script,file,key,args,launch,first):
         import asyncio, threading
         from server import fluent_reopen, managed_workflow as m
@@ -342,6 +409,9 @@ class Compare(unittest.TestCase):
             def expire():
                 with patch("time.time_ns",return_value=base["deadline_ns"]+1):
                     expired=connect()
+                    if self.folder.parent!=self.home:
+                        from scripts import managed_queue
+                        managed_queue.comparison_closed(file,key,args["operation_id"],expired)
                 self.assertEqual(expired["state"],"EXPIRED_UNMET",str(expired)[:900])
                 self.assertTrue(expired["case_complete"])
                 self.assertFalse(expired["scientific_pass"])
@@ -395,7 +465,7 @@ class Compare(unittest.TestCase):
                 self.assertEqual(prior,base)
                 self.assertEqual(child["deadline_ns"],base["deadline_ns"])
                 self.assertEqual(child["readback"]["iteration_evidence"],"MEASURED_ZERO")
-                return
+                return result
             self.assertFalse(case["complete"] or result["scientific_pass"])
             if scenario=="measured":
                 self.assertEqual(case["verification"]["paper_scores"]["bulk"]["status"],"PASS")
@@ -410,8 +480,8 @@ class Compare(unittest.TestCase):
             self.assertFalse(replay.get("scientific_pass") or replay.get("case_complete"))
             if scenario=="missing":
                 moved=folder/"missing-counter-evidence"
-                self.assertTrue(supplement.resolve().is_relative_to(self.root))
-                self.assertTrue(moved.resolve().is_relative_to(self.root))
+                self.assertTrue(supplement.resolve().is_relative_to(self.folder))
+                self.assertTrue(moved.resolve().is_relative_to(self.folder))
                 supplement.rename(moved)
                 try:
                     unavailable=connect()
@@ -497,8 +567,25 @@ session.transcript.register_callback.side_effect=register""",
             script=script.replace('{"bulk":[100 if Path("current.cas.h5").read_bytes()==b"new" else 150]}',
                 '{"bulk":[100.02 if Path("current.cas.h5").read_bytes()==b"new" else 100],"setpoint":[90],"wall":[90],"left":[10 if Path("current.cas.h5").read_bytes()==b"new" else 12],"right":[-10]}')
         if counter:
+            plan=dict(wf.read(self.plan),iterations=320)
+            if self.folder.parent!=self.home:
+                # Simulate two iterate calls so the production checkpoint writer
+                # must save a case/data pair on the experiment volume.
+                plan["checkpoint_interval"]=160
+                script=script.replace('    session.settings.solution.run_calculation.iterate.side_effect=lambda **kwargs: cb("! 3 solution is converged")',
+                    r"""    def chunk(iter_count):
+        end=session.settings.solution.run_calculation.iterate.call_count*iter_count
+        cb("".join(f"{i} .01 .02 .03 0:00:01 {end-i}\n" for i in range(end-iter_count+1,min(end,316)+1)))
+        if end>=316:
+            cb("! 316 solution is converged")
+    session.settings.solution.run_calculation.iterate.side_effect=chunk""")
+                script=script.replace("Path('result.dat.h5')","Path(file_name.replace('.cas.h5','.dat.h5'))")
+                script=script.replace("call_count==(1 if","call_count==(2 if")
             revision_script=script
-            self.plan.write_text(json.dumps(dict(wf.read(self.plan),iterations=320)))
+            if "checkpoint_interval" in plan:
+                revision_script=script.replace('[0,3] if sys.argv[2]=="solve" else [3,3]',
+                                               '[0,316] if sys.argv[2]=="solve" else [316,316]')
+            self.plan.write_text(json.dumps(plan))
             # The independent reader has only the archived pair.
             script=script.replace('Path("current.cas.h5").read_bytes()==b"new"','False')
             script=script.replace('session.rp_vars.side_effect=[0,3] if sys.argv[2]=="solve" else [3,3]',
