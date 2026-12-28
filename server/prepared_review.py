@@ -65,6 +65,8 @@ def choose(folder, doc, contract, base, history, choices, prior, paper):
     context=""
     if history[0].get("reason")=="LIMIT_UNCONFIRMED":
         context="The parent reached its iteration limit. No valid parent contrast exists. "
+        context+=("Use each converged observation on its own asset. Require an independent numerical "
+                  "rationale. A tighter stopping criterion alone cannot explain improved convergence. ")
         if all(t.get("reason")=="LIMIT_UNCONFIRMED" for t in history):
             context+="Test convergence only, using independent evidence for the proposed numerical change. "
     design=saved["proposal"] if saved else ask("propose",

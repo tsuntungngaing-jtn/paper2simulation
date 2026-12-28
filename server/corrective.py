@@ -285,7 +285,7 @@ def run(path, report, folder, doc, out, finish, execute):
                             "unbound recorded scheme review")
                 else:
                     review=receipt(folder,contract,seen[:-1],stamp)
-                    if initial_limit and all(t.get("reason")=="LIMIT_UNCONFIRMED" for t in out["history"]):
+                    if initial_limit:
                         require(review,"missing prepared limit review")
             except (KeyError,ValueError,TypeError,OSError) as exc:
                 return finish("REVISION_MISMATCH",reason=str(exc))

@@ -313,6 +313,9 @@ class Compare(unittest.TestCase):
     def test_numerical_external_initial_limit(self):
         self.initial_limit("ACCEPT")
 
+    def test_numerical_external_initial_limit_mixed(self):
+        self.initial_limit("ACCEPT",mixed=True)
+
     def test_numerical_external_initial_limit_veto(self):
         self.initial_limit("VETO")
 
@@ -322,7 +325,7 @@ class Compare(unittest.TestCase):
     def test_numerical_external_initial_limit_expired(self):
         self.initial_limit("EXPIRED")
 
-    def initial_limit(self,decision):
+    def initial_limit(self,decision,*,mixed=False):
         calls=[]
         def consult(packet,until,**kw):
             design=dict(hypothesis="iteration instability",alternative="underresolved gradient",
@@ -332,23 +335,36 @@ class Compare(unittest.TestCase):
                 answer=dict(design,asset="NONE",reason="no measured parent contrast")
                 return {k:answer[k] for k in kw["schema"]["required"]}
             calls.append(packet["role"])
-            parent,=packet["attempts"]
+            parent,*later=packet["attempts"]
             self.assertEqual((parent["decision"],parent["termination"],parent["actual_iterations"]),
                              ("INVALID","LIMIT_UNCONFIRMED",1000))
             self.assertIsNone(parent["measurement"])
             self.assertIsNone(parent["selected"])
-            asset,=packet["options"]
+            if mixed:
+                axis=("solver","wall_mesh","local_mesh")[len(later)]
+                asset,=[h for h,v in packet["options"].items() if v["experiment"]["axis"]==axis]
+                if len(later)==2:
+                    self.assertEqual(later[0]["decision"],"INVALID")
+                    self.assertIsNone(later[0]["measurement"])
+                    self.assertEqual(later[1]["decision"],"VERIFY")
+                    self.assertEqual(later[1]["actual_iterations"],201)
+                    self.assertEqual(later[1]["measurement"]["bulk"],116.2)
+                    self.assertNotIn("parent_check",packet["options"][asset])
+                    self.assertNotIn("accuracy/bulk/slot",packet["checks"])
+            else:
+                asset,=packet["options"]
             if packet["role"]=="review":
                 if decision=="LATE":
                     raise TimeoutError("synthetic review timeout")
                 return dict(asset=asset,decision=decision,reason="synthetic independent decision")
             return dict(design,asset=asset)
         with patch("server.research_agent.consult",consult):
-            self.managed_comparison("initial-limit",resume=decision=="ACCEPT",expired_first=decision=="EXPIRED")
+            self.managed_comparison("mixed-limit" if mixed else "initial-limit",
+                                    resume=decision=="ACCEPT",expired_first=decision=="EXPIRED")
         if decision=="LATE":
             self.assertTrue(calls and calls==["propose","review"]*calls.count("review"))
         else:
-            self.assertEqual(calls,[] if decision=="EXPIRED" else ["propose","review"])
+            self.assertEqual(calls,[] if decision=="EXPIRED" else ["propose","review"]*(3 if mixed else 1))
 
     def test_numerical_external_experiment(self):
         from scripts import managed_queue
@@ -578,9 +594,10 @@ class Compare(unittest.TestCase):
         doc["ordinary_recovery"]=True
         doc["revision"]["stop_receipt"]="stop-drill/stop.json"
         pool=doc["improvement"]["prepared"]=[]
-        for index,point in enumerate((0.2,0.8)):
+        mixed=verify=="mixed-limit"
+        for index,point in enumerate((0.2,0.8,0.6) if mixed else (0.2,0.8)):
             candidate=self.folder/f"candidate{index}.cas.h5"
-            candidate.write_bytes(b"new" if index==0 else b"other")
+            candidate.write_bytes((b"new",b"other",b"slot")[index])
             pool.append(dict(point={"r":point},case=candidate.name,sha256=local.fr._hash(candidate),
                              source="fixture",origin="NEW_FROM_PAPER",parent_sha256=local.fr._hash(self.asset)))
         if verify:
@@ -596,7 +613,7 @@ class Compare(unittest.TestCase):
                 for i,c in enumerate(pool)}
             if verify=="veto":
                 p["veto"]=True
-            if verify=="initial-limit":
+            if verify=="initial-limit" or mixed:
                 cfg.update(research_agent=True,max_revisions="until_deadline")
                 stamp=pool[0]["sha256"]
                 parent=pool[0]["parent_sha256"]
@@ -605,6 +622,17 @@ class Compare(unittest.TestCase):
                     hypothesis="iteration instability",alternative="spatial error",source="solver sensitivity",
                     prediction="native convergence",falsifier="limit reached again")
                 p["accuracy"]["bulk"]["iteration"]=dict(axis="solver",series=[parent,stamp],definition="mean")
+                if mixed:
+                    from test_numerical_verification import criterion
+                    p["equations"].append("momentum")
+                    p["accuracy"]["bulk"]={}
+                    for item,label,axis in zip(pool,("damping","wall","slot"),("solver","wall_mesh","local_mesh"),strict=True):
+                        h=item["sha256"]
+                        address="accuracy/bulk/"+label
+                        p["experiments"][h].update(axis=axis,qoi="bulk",addresses=address,veto=False,
+                            source="synthetic temperature relaxation" if label=="damping" else "synthetic "+label+" grid")
+                        p["accuracy"]["bulk"][label]=criterion(address,"K",.05,method="sensitivity",
+                            definition="mean",window="steady",axis=axis,series=[parent,h])
             if verify=="stream-limit":
                 p["balances"]["power"].pop("budget")
                 cfg["max_revisions"]="until_deadline"
@@ -666,7 +694,7 @@ session.transcript.register_callback.side_effect=register""",
     for name in ("result.cas.h5","result.dat.h5"):
         Path(name).write_bytes((source/name).read_bytes())
     return""")
-        if verify in ("stream-limit","initial-limit"):
+        if verify in ("stream-limit","initial-limit","mixed-limit"):
             self.plan.write_text(json.dumps(dict(wf.read(self.plan),iterations=1000,checkpoint_interval=250)))
             script=script.replace('session.rp_vars.side_effect=[0,3] if sys.argv[2]=="solve" else [3,3]',
                 '''limited=Path("current.cas.h5").read_bytes()==b"new"
@@ -686,6 +714,14 @@ else:
             if verify=="initial-limit":
                 script=script.replace('limited=Path("current.cas.h5").read_bytes()==b"new"',
                                       'limited=Path("current.cas.h5").read_bytes()!=b"new"')
+            if mixed:
+                script=script.replace('limited=Path("current.cas.h5").read_bytes()==b"new"',
+                                      'limited=Path("current.cas.h5").read_bytes() not in (b"other",b"slot")')
+                script=script.replace('[0,3] if sys.argv[2]=="solve" else [3,3]',
+                                      '[0,201] if sys.argv[2]=="solve" else [201,201]')
+                script=script.replace('limited else 4','limited else 202').replace('! 3 solution','! 201 solution')
+                script=script.replace('100.02 if Path("current.cas.h5").read_bytes()==b"new" else 100','116.2')
+                script=script.replace('10 if Path("current.cas.h5").read_bytes()==b"new" else 12','10')
         if counter:
             plan=dict(wf.read(self.plan),iterations=320)
             if self.folder.parent!=self.home:
@@ -752,19 +788,32 @@ if sys.argv[2]=="counter-reopen":
             if prior_hold:
                 old=patch.object(m.clinic_reconcile,"inspect_pair_member",
                     return_value=dict(classification="HOLD_RECONCILE",reason="unbound iteration limit"))
-            with (old if counter=="continue" or verify=="stream-limit" or prior_hold else nullcontext(),
+            if mixed:
+                # Emulate only the previous release's missing sibling eligibility.
+                from server import numerical_verification as nv
+                permitted=nv.permitted
+                def before_upgrade(*args,**kwargs):
+                    return len(kwargs.get("history",()))<3 and permitted(*args,**kwargs)
+                old=patch.object(nv,"permitted",before_upgrade)
+            with (old if counter=="continue" or verify=="stream-limit" or prior_hold or mixed else nullcontext(),
                   patch("server.saved_face_review.collect",return_value=None) if verify=="saved-faces" else nullcontext(),
                   patch("server.fluent_reopen.command",side_effect=AssertionError) as premature):
                 self.assertIn("QUEUED_ONLY",str(asyncio.run(api.call_tool("workflow_run",args))))
                 result=service.future.result(timeout=80)
                 premature.assert_not_called()
-            if verify=="initial-limit":
+            if verify=="initial-limit" or mixed:
                 from server import fluent_trace
                 service.disconnect()
-                if prior_hold:
-                    self.assertEqual(result["state"],"HOLD_RECONCILE")
-                    self.assertEqual(result["reason"],"unbound iteration limit")
-                    original,=m.campaign.ledger_rows(self.task)
+                if prior_hold or mixed:
+                    original=m.campaign.ledger_rows(self.task)
+                    if mixed:
+                        self.assertEqual(result["state"],"BLOCKED_REDIAGNOSE",str(result)[:1200])
+                        self.assertEqual(len(original),3)
+                        self.assertFalse(result["case"]["next_review"]["untried"][pool[2]["sha256"]]["eligible_for_review"])
+                    else:
+                        self.assertEqual(result["state"],"HOLD_RECONCILE")
+                        self.assertEqual(result["reason"],"unbound iteration limit")
+                        self.assertEqual(len(original),1)
                     if resume:
                         with tempfile.TemporaryDirectory() as d, patched_checkout(Path(d),self.archive):
                             upgraded=m.Service(file,key)
@@ -776,11 +825,17 @@ if sys.argv[2]=="counter-reopen":
                                              local.fr._hash(self.archive))
                 rows=m.campaign.ledger_rows(self.task)
                 base=rows[0]
-                if prior_hold:
-                    self.assertEqual(base,original)
+                if prior_hold or mixed:
+                    self.assertEqual(rows[:len(original)],original)
                 self.assertEqual(fluent_trace.verified(base,complete_limit=True),(1000,False))
                 self.assertEqual(base["readback"]["iteration_evidence"],"MEASURED_ZERO")
-                self.assertEqual(len(rows),1+int(resume),str(result)[:1400])
+                self.assertEqual(len(rows),4 if mixed else 1+int(resume),str(result)[:1400])
+                if mixed:
+                    self.assertEqual([r["input_sha256"] for r in rows[1:]],[c["sha256"] for c in pool])
+                    for row,step in zip(rows,(1000,1000,201,201),strict=True):
+                        rb=row["readback"]
+                        self.assertEqual((rb["iterations_before"],rb["iterations_after"]),(step,step))
+                        self.assertEqual(rb["iteration_evidence"],"MEASURED_ZERO")
                 if not expired_first:
                     self.assertEqual(result["state"],"BLOCKED_REDIAGNOSE",str(result)[:1000])
                 if resume:
@@ -804,8 +859,22 @@ if sys.argv[2]=="counter-reopen":
                                          ("INVALID","LIMIT_UNCONFIRMED",None))
                         self.assertFalse(first["verification"].get("sample"))
                         self.assertFalse(any(s["status"] in ("PASS","FAIL") for s in first["scores"].values()))
-                        self.assertEqual([t["decision"] for t in later],["VERIFY"] if resume else [])
-                        if later:
+                        if mixed:
+                            self.assertEqual([t["decision"] for t in later],["INVALID","VERIFY","VERIFY"])
+                            self.assertFalse(later[0]["verification"].get("sample"))
+                            for trial,label in zip(later[1:],("wall","slot"),strict=True):
+                                self.assertEqual(trial["scores"]["bulk"]["status"],"FAIL")
+                                checks=trial["verification"]["checks"]
+                                self.assertEqual(checks["balance/momentum"]["status"],"NEEDS_EVIDENCE")
+                                test=checks["accuracy/bulk/"+label]
+                                self.assertEqual(test["assets"],[trial["asset"]])
+                                self.assertEqual(test["missing"],"need comparable observations")
+                                self.assertNotIn("differences",test)
+                                review=trial["trial_plan"]["research"]["review"]
+                                self.assertEqual((review["asset"],review["decision"]),(trial["asset"],"ACCEPT"))
+                        else:
+                            self.assertEqual([t["decision"] for t in later],["VERIFY"] if resume else [])
+                        if later and not mixed:
                             self.assertEqual(later[0]["trial_plan"]["research"]["review"]["decision"],"ACCEPT")
                             self.assertFalse(later[0]["verification"]["checks"]["accuracy/bulk/iteration"].get("differences"))
                         self.assertFalse(result["scientific_pass"])

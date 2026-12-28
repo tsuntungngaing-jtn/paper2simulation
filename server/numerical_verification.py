@@ -625,6 +625,9 @@ def diagnostic_candidate(plan,stamp,item,verification,*,history=()):
     binding=verification.get("binding",{})
     if binding.get("verification")!=digest(plan):
         return False
+    if _limited(history[0],history[0]):
+        # A later observation can inform a read-only question, never a parent delta.
+        return _limit_history(plan,history,proposal["qoi"])
     for trial in (history[0],history[-1]):
         evidence=trial.get("verification") or {}
         sample=evidence.get("sample",{})
@@ -692,8 +695,48 @@ def sibling_gap(plan,stamp,item,history):
     return check.get("status")==UNKNOWN and check.get("axis")==axis
 
 
+def _limit_history(plan,history,qoi):
+    """Check each attempt on its own asset. A limit has no scientific sample."""
+    from .science_workflow import digest
+    from .local_cases import identity
+    first=history[0]
+    if not _limited(first,first):
+        return False
+    origin=first["events"]["job_key"]
+    if len(origin)!=8 or origin[4]!="fluent":
+        return False
+    expected=list(identity(dict(paper=origin[1],case_id=origin[2],operation_id=origin[3])))
+    pin=digest(plan)
+    for trial in history:
+        evidence=trial.get("verification") or {}
+        asset=trial["asset"]
+        if (evidence.get("asset")!=asset or evidence.get("status")!=UNKNOWN
+                or evidence.get("reopen")!="VERIFIED"):
+            return False
+        if _limited(trial,first):
+            if any(s.get("status") in ("PASS","FAIL") for s in trial.get("scores",{}).values()):
+                return False
+            continue
+        events=trial.get("events",{})
+        job=events.get("job_key")
+        binding=evidence.get("binding") or {}
+        sample=evidence.get("sample") or {}
+        if (trial.get("reason") or trial.get("decision")!="VERIFY"
+                or events.get("termination")!="CONVERGED" or evidence.get("termination")!="CONVERGED"
+                or events.get("reopen_iterations")!="MEASURED_ZERO"
+                or events.get("save")!="VERIFIED" or events.get("reopen")!="VERIFIED"
+                or not job or len(job)!=8 or job[:5]!=origin[:5] or job[-1]!=asset
+                or binding.get("job")!=job or binding.get("solver")!=job[4]
+                or not binding.get("terminal") or binding.get("verification")!=pin
+                or binding.get("identity")!=expected
+                or sample.get("binding")!=binding or sample.get("asset")!=asset
+                or qoi not in sample.get("values",{})):
+            return False
+    return True
+
+
 def _initial_limit_option(plan,stamp,item,proposal,history):
-    """Permission to ask about convergence only. No usable parent response exists."""
+    """Review an independent numerical question without inventing a parent response."""
     axis=proposal["axis"]
     qoi=proposal.get("qoi")
     parts=proposal["addresses"].split("/",2)
@@ -707,12 +750,9 @@ def _initial_limit_option(plan,stamp,item,proposal,history):
     if (spec.get("axis")!=axis or not isinstance(series,list) or not series
             or series[0]!=parent or stamp not in series):
         return False
-    for trial in history:
-        evidence=trial.get("verification") or {}
-        if (not _limited(trial,history[0]) or evidence.get("asset")!=trial.get("asset")
-                or evidence.get("status")!=UNKNOWN or evidence.get("reopen")!="VERIFIED"
-                or any(s.get("status") in ("PASS","FAIL") for s in trial.get("scores",{}).values())):
-            return False
+    if not _limit_history(plan,history,qoi) or any(
+            t["asset"] in series or proposal["addresses"] in t["verification"]["checks"] for t in history[1:]):
+        return False
     builds=plan.get("builds",{})
     a,b=builds.get(parent,{}),builds.get(stamp,{})
     mesh_change=axis in ("space","local_mesh","wall_mesh")
@@ -737,14 +777,17 @@ def permitted(plan,stamp,item,verification,*,history=(),prepared_metrics=()):
     # A verified cap consumes its asset and time, but supplies no observation.
     # Keep the complete attempt list for vetoes and review. Only an independent
     # numerical question can use the preceding valid evidence for eligibility.
-    if history and history[-1].get("reason")=="LIMIT_UNCONFIRMED":
+    independent=(history and prepared_metrics and history[0].get("reason")=="LIMIT_UNCONFIRMED"
+                 and verification.get("status")==UNKNOWN
+                 and proposal.get("addresses") not in verification.get("checks",{}))
+    if independent or (history and history[-1].get("reason")=="LIMIT_UNCONFIRMED"):
         if (history[-1].get("verification")!=verification or item.get("domain")!="numerics"
                 or item.get("parent_sha256")!=history[0]["asset"] or item.get("sha256")!=stamp
                 or any(t["asset"]==stamp for t in history) or not _reviewed(proposal)
                 or proposal.get("axis") not in NUMERICAL|{"geometry","scheme"}
                 or not text_fields(proposal,"addresses")):
             return False
-        if prepared_metrics and all(t.get("reason")=="LIMIT_UNCONFIRMED" for t in history):
+        if independent:
             return (proposal.get("qoi") in prepared_metrics
                     and _initial_limit_option(plan,stamp,item,proposal,history))
         address=proposal["addresses"].split("/",2)

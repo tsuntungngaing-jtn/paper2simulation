@@ -232,15 +232,19 @@ def dispatch(packet,doc,*,proposal=None,save_proposal=None):
             "Keep frozen definitions and bounds. No permission to submit. "
             +("Propose one falsifiable next check using the observed rejection and saved evidence. Identify missing data."
               if role=="propose" else "Independently challenge the proposed check. Identify confounding and unsupported changes."))
+        no_parent=bool(packet.get("trials") and packet["trials"][0].get("termination")=="LIMIT_UNCONFIRMED")
         if "untried" in packet:
-            prompt+=(" Compare each reopened response with its common parent. Distinguish active CAS settings "
+            prompt+=(" The parent is unscored. Never substitute another response or infer a parent delta."
+                     if no_parent else " Compare each reopened response with its common parent.")
+            prompt+=(" Distinguish active CAS settings "
                      "from field observations. Identify a discriminating new mechanism or an eligible unused "
                      "asset by exact hash. Retain vetoes. State what independent evidence would be needed "
                      "to revisit them. Never treat a new hypothesis as an authorized input.")
         if diagnostic:
+            comparison="available observations" if no_parent else "parent-relative changes"
             prompt+=(" Select one diagnostic_only hash in asset for evidence collection, or NONE if "
                      "unsupported. Review the same hash independently. Compare competing mechanisms "
-                     "against parent-relative changes, actual iterations and cost evidence. Specify "
+                     f"against {comparison}, actual iterations and cost evidence. Specify "
                      "a buildable single change, affected observable, predicted direction, falsifier, "
                      "and the missing source or saved-field measurement to acquire first. An unchanged "
                      "iteration count does not demonstrate tighter solver accuracy. Distinguish "
