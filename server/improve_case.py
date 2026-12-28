@@ -62,6 +62,11 @@ def assess(doc, row, point):
                 "message": row.get("error"), "exit_code": row.get("exit_code"),
                 "active_at_close": row.get("active_at_close"),
             }
+        if (events["termination"]=="LIMIT_UNCONFIRMED" and events.get("iteration_source")=="session-v1"
+                and row.get("workflow_owner") and row.get("terminal_sha256")):
+            from .clinic_reconcile import inspect_pair_member
+            if inspect_pair_member(row,Path(row["folder"]))["classification"]=="FLUENT_LIMIT_UNCONFIRMED":
+                return trial, "LIMIT_UNCONFIRMED"
         return trial, "NATIVE_REVIEW"
     if findings:
         return trial, "CORRECT_MODEL"
@@ -197,7 +202,8 @@ def run(path, execute=False, *, supplement=None):
                       last_partial=report.get("last_partial"))
     auto = rng_review or (report.get("binding",{}).get("repair_source") and cfg
             and not cfg.get("prepared") and not doc.get("calibration_plan"))
-    if (cfg.get("corrections") or auto) and report["verdict"] in ("FAILED","REVIEW"):
+    schemes=trial_policy.enabled(doc) and cfg.get("response_schemes") and "numerical_verification" in doc
+    if (cfg.get("corrections") or auto or schemes) and report["verdict"] in ("FAILED","REVIEW"):
         from . import corrective
         try:
             return corrective.run(path,report,folder,source_doc,out,finish,execute)

@@ -69,40 +69,73 @@ def launch(duct=False):
 
 def iteration_count(session, observations=None, checkpoint_read=False):
     """Optional observation. Never convert missing vendor telemetry to a measured zero."""
-    try:
-        count = session.rp_vars("iteration")
-    except Exception as exc:
-        count, reason = None, type(exc).__name__
-    else:
-        reason = "MEASURED" if type(count) is int and count >= 0 else "UNAVAILABLE_OR_INVALID"
-    value = count if reason == "MEASURED" else None
-    if observations is not None:
-        observations.append(dict(source="rp_vars(iteration)", value=value, status=reason))
-    if value is None and hasattr(session,"monitors") and (checkpoint_read or (Path.cwd()/"saved.json").is_file()):
-        # PyFluent receives residual history asynchronously after read_case_data.
-        # Require the complete x-axis up to the saved native solution point.
-        import re
+    def counter(source, read_value):
         try:
-            point=session.scheme_eval.string_eval("(rpgetvar 'autosave/solution-points)")
-            expected=int(re.match(r"\s*\(\((\d+)\s",point)[1])
-            end=time.monotonic()+6
-            while time.monotonic()<end:
-                try:
-                    steps,curves=session.monitors.get_monitor_set_data("residual")
-                except KeyError:
-                    reason="MONITOR_PENDING"
-                    time.sleep(.1)
-                    continue
-                if ({"continuity","energy"}<=set(curves) and len(steps)==expected>0
-                    and list(steps)==list(range(1,expected+1))):
-                    value,reason=expected,"MEASURED"
-                    break
-                time.sleep(.1)
+            count = read_value()
         except Exception as exc:
-            reason=type(exc).__name__
+            count, reason = None, type(exc).__name__
+        else:
+            reason = "MEASURED" if type(count) is int and count >= 0 else "UNAVAILABLE_OR_INVALID"
+        value = count if reason == "MEASURED" else None
         if observations is not None:
-            observations.append(dict(source="residual-history",value=value,status=reason))
+            observations.append(dict(source=source, value=value, status=reason))
+        return value
+
+    value = counter("rp_vars(iteration)", lambda: session.rp_vars("iteration"))
+    if value is not None or not (checkpoint_read or (Path.cwd()/"saved.json").is_file()):
+        return value
+
+    # PyFluent's run-control guide uses this synchronous, live Scheme query.
+    # It works independently of the asynchronous DATA_LOADED monitor refresh.
+    value = counter("scheme(get-current-iteration)", lambda: session.scheme.eval("(get-current-iteration)"))
+    if value is not None:
+        return value
+    try:
+        value, reason = _residual_count(session)
+    except Exception as exc:
+        value, reason = None, type(exc).__name__
+    if observations is not None:
+        observations.append(dict(source="residual-history",value=value,status=reason))
     return value
+
+
+def _residual_count(session):
+    """Corroborate the measured x-axis against the saved point, never the reverse."""
+    from numbers import Real
+    import re
+    scheme = getattr(session,"scheme_eval",None) or session.scheme
+    point = scheme.string_eval("(rpgetvar 'autosave/solution-points)")
+    match = re.match(r"\s*\(\((\d+)\s",point) if isinstance(point,str) else None
+    if not match or int(match[1])<=0:
+        return None, "INVALID_SAVED_POINT"
+    expected = int(match[1])
+    end = time.monotonic()+6
+    while True:
+        try:
+            steps, curves = session.monitors.get_monitor_set_data("residual")
+        except KeyError:
+            reason = "MONITOR_PENDING"
+        else:
+            if not len(steps):
+                reason = "MONITOR_EMPTY"
+            elif not {"continuity","energy"}<=set(curves):
+                reason = "MISSING_CURVES"
+            elif len(steps)>expected:
+                return None, "SAVED_POINT_MISMATCH"
+            elif len(steps)<expected:
+                reason = "PARTIAL_HISTORY"
+            else:
+                for index, step in enumerate(steps,1):
+                    if (isinstance(step,bool) or not isinstance(step,Real)
+                            or not math.isfinite(step) or int(step)!=step):
+                        return None, "NONINTEGER_STEP"
+                    if step!=index:
+                        return None, "NONCONTIGUOUS_STEPS"
+                return int(steps[-1]), "MEASURED"
+        remaining = end-time.monotonic()
+        if remaining<=0:
+            return None, reason
+        time.sleep(min(.1,remaining))
 
 
 def worker(mode):

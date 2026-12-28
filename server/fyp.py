@@ -40,6 +40,8 @@ def decide(base, rows, result, now, *, doc=None):
             recorded = wf.read(journal)
             if recorded["state"] == state:
                 follow = recorded
+                if not out["next_review"]:
+                    out["next_review"]=recorded.get("next_review")
     trials = follow.get("history", [])
     if follow.get("research_summary"):
         out["research_summary"]=follow["research_summary"]
@@ -55,12 +57,15 @@ def decide(base, rows, result, now, *, doc=None):
                               remaining_ns=max(0,end-t["finished_ns"]) if t.get("finished_ns") else None)
                          for t in trials]
     if state in ("PASS","CONDITIONAL_PASS") and last["state"]=="CLOSED":
+        native=describe(last)
+        if native.get("iteration_source")=="session-v1" and native.get("termination")!="CONVERGED":
+            return pending("BLOCKED_REDIAGNOSE","no verified Fluent convergence")
         if verification or (doc is not None and "numerical_verification" in doc):
             from .numerical_verification import archive_matches
             if not archive_matches(doc,base,rows,verification):
                 return pending("BLOCKED_REDIAGNOSE","unverified numerical evidence for selected native result")
         if (last["exit_code"]==0 and last.get("finished_ns",end+1)<=end
-                and describe(last)["reopen"]=="VERIFIED"
+                and native["reopen"]=="VERIFIED"
                 and (not rows or (len(trials)==len(rows)+1 and
                      trials[-1]["asset"]==last["input_sha256"]))):
             return dict(out, complete=True, physical_pass=True, action=state)
@@ -73,6 +78,23 @@ def decide(base, rows, result, now, *, doc=None):
         return pending("RECOVER_NUMERICS","same model convergence and verified restart")
     return pending("BLOCKED_REDIAGNOSE",follow.get("reason") or follow.get("actions") or
                    "Recheck saved fields, sections, units and averaging. Need a source-backed untried axis, predicted response and falsifier.")
+
+
+def retain_expired_evidence(event, previous, rows):
+    """Expiry may re-enter without rescoring. Retain only the same managed run's observations."""
+    if (not previous or not event.get("owner") or event.get("action")!="EXPIRED_UNMET"
+            or any(not event.get(k) or previous.get(k)!=event[k]
+                   for k in ("owner","operation","first_submit_ns","deadline_ns"))):
+        return
+    trials=previous.get("rounds") or []
+    if trials and [t.get("asset") for t in trials]!=[r["input_sha256"] for r in rows]:
+        return
+    event["previous_reason"]=previous.get("reason")
+    for key in ("rounds","verification","research_summary","next_review"):
+        if previous.get(key) and not event.get(key):
+            event[key]=previous[key]
+    if event.get("verification"):
+        event.pop("numerical_status",None)
 
 
 def dispatch(run, mode, path, execute, observations, *, owner=None):
@@ -113,20 +135,57 @@ def dispatch(run, mode, path, execute, observations, *, owner=None):
             if pin!=old:
                 raise ValueError("frozen register changed")
             done[name]=json.loads(event)
+            if owner is not None and name==path.name and "counter_reopen" in done[name]:
+                proof=done[name]["counter_reopen"]
+                if done[name]["owner"]!=owner.key or getattr(owner,"recorded_counter",proof)!=proof:
+                    raise ValueError("changed comparison counter receipt")
+                owner.recorded_counter=proof
         current=next((k for k in cases if not done.get(k,{}).get("complete")),None)
-        if current!=path.name:
-            raise ValueError(f"no resubmission or skip, current={current}")
-        def save(event):
-            if owner is not None:
-                event["owner"]=owner.key
-            done[path.name]=event
-            db.execute("INSERT INTO journal VALUES(?,?,?)",(pin,path.name,json.dumps(event)))
-            db.commit()
+        def result_for(event):
             closed=all(done.get(k,{}).get("complete") for k in cases)
             return dict(case=event,workflow_complete=closed,
                         **({"state":event["action"]} if owner is not None else {}),
                         scientific_pass=closed and all(done[k]["physical_pass"] for k in cases),
                         remaining=[k for k in cases if not done.get(k,{}).get("complete")])
+        if current!=path.name:
+            # A crash can separate the committed comparison from its workflow
+            # projection. Re-project that exact terminal only, without a new row.
+            event=done.get(path.name,{})
+            if (owner is not None and current is None and event.get("owner")==owner.key
+                    and event.get("complete") is True and event.get("ledger")):
+                from . import campaign, fyp_managed
+                sealed=campaign.ledger_rows(path)
+                if (sealed and event["ledger"]==wf.digest(sealed)
+                        and event.get("operation")==sealed[-1]["operation_id"]
+                        and event.get("terminal")==sealed[-1]["state"]
+                        and event.get("first_submit_ns")==sealed[0]["first_submit_ns"]
+                        and event.get("deadline_ns")==sealed[0]["deadline_ns"]):
+                    expired=event["action"]=="EXPIRED_UNMET"
+                    native=fyp_managed.observe(owner,sealed)
+                    if not expired and (sealed[0].get("readback") or {}).get("iteration_evidence")=="UNKNOWN":
+                        if (event.get("counter_reopen") or {}).get("state")!="MEASURED_ZERO":
+                            raise ValueError("unverified counter on comparison replay")
+                    if ((expired and not event["physical_pass"] and time.time_ns()>=event["deadline_ns"]
+                            and native in (None,"EXPIRED_UNMET")) or
+                            (native is None and event["action"] in ("PASS","CONDITIONAL_PASS")
+                             and event["physical_pass"] is True)):
+                        return result_for(event)
+            raise ValueError(f"no resubmission or skip, current={current}")
+        def save(event):
+            if owner is not None:
+                event["owner"]=owner.key
+                if event["complete"]:
+                    event["ledger"]=wf.digest([base,*rows])
+                if getattr(owner,"comparison_repair",None):
+                    event["comparison_repair"]=owner.comparison_repair
+                if getattr(owner,"recorded_counter",None):
+                    event["counter_reopen"]=owner.recorded_counter
+                if event["action"]=="EXPIRED_UNMET":
+                    retain_expired_evidence(event,done.get(path.name),[base,*rows])
+            done[path.name]=event
+            db.execute("INSERT INTO journal VALUES(?,?,?)",(pin,path.name,json.dumps(event)))
+            db.commit()
+            return result_for(event)
         case=cases[path.name]
         ref=case.get("reference")
         if not ref and case.get("reference_file"):
@@ -168,6 +227,9 @@ def dispatch(run, mode, path, execute, observations, *, owner=None):
                     replay=comparison(mode,path,False,None)
                     if replay["state"]!="REPLAY":
                         raise ValueError("missing comparison registration")
+                    previous=done.get(path.name,{})
+                    if owner is not None and previous.get("owner")==owner.key:
+                        owner.prior_next_review=previous.get("next_review")
                     check=decide(base,rows,{},time.time_ns())
                     if check["action"] in ("OBSERVE_ORIGINAL","RECONCILE"):
                         return save(check)
@@ -189,6 +251,20 @@ def dispatch(run, mode, path, execute, observations, *, owner=None):
                     status=observe(owner,[base,*rows])
                     if status and not (status=="EXPIRED_UNMET" and result["state"]==status):
                         verdict=dict(verdict=status)
+                    # The previous release could hold before the last Job
+                    # reached the scientific journal. Rebuild only on a first
+                    # reconnect after expiry, never by restarting correction.
+                    last=rows[-1] if rows else base
+                    if (verdict.get("verdict")=="EXPIRED"
+                            and len(done.get(path.name,{}).get("rounds") or [])!=len(rows)+1
+                            and last.get("returned",{}).get("iteration_source")=="session-v1"
+                            and describe(last)["termination"]=="LIMIT_UNCONFIRMED"):
+                        from .next_review import sealed_history
+                        _,sealed,trials,_,_=sealed_history(path)
+                        if sealed!=[base,*rows] or trials[-1].get("reason")!="LIMIT_UNCONFIRMED":
+                            raise ValueError("changed iteration limit history")
+                        verdict["improvement"]=dict(state="EXPIRED",history=trials,
+                                                    verification=trials[-1].get("verification"))
                 if not base:
                     return dict(save(dict(action="HOLD_PREPARATION",complete=False,
                                           missing=result.get("reason") or result["state"])),native=result)

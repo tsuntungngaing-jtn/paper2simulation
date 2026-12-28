@@ -43,8 +43,36 @@ def decision(out,spec,error):
     out["status"]=SUPPORTED if ok else CONFLICT
 
 
+def flux_signals(plan):
+    """Resolve declared inward reports by face, without touching a submitted plan."""
+    signals=dict(plan.get("signals",{}))
+    for balance_spec in plan.get("balances",{}).values():
+        names=balance_spec.get("native_inward")
+        if not isinstance(names,list):
+            continue
+        for face,key in balance_spec["outward"].items():
+            matches=[name for name in names if signals.get(name,{}).get("selection")==face]
+            if key in signals or len(matches)!=1:
+                continue
+            name=matches[0]
+            native=signals[name]
+            if native.get("normal")=="inward" and "native_report" not in native:
+                signals[key]=dict(native,normal="outward",native_report=name,
+                    expression="-("+native["expression"]+")",sign_source="native_inward / "+native["source"])
+    return dict(plan,signals=signals)
+
+
 def read_from(plan,row,observed):
+    settings={}
+    if row["solver"]=="fluent" and row.get("input_sha256"):
+        from .fluent_settings import bind
+        settings=bind(plan,row,observed)
     def read(key,unit):
+        if row["solver"]=="fluent" and key.startswith("setting_"):
+            if settings.get(key) is None:
+                raise ValueError(key+": "+observed.get(key,{}).get("missing","no bound CAS setting"))
+            require(observed[key]["unit"]==unit,"wrong CAS setting unit")
+            return settings[key]
         spec=plan["signals"][key]
         require(text_fields(spec,"source","selection","window","unit","expression") and spec["unit"]==unit,
                 "missing selection, time window or unit mismatch: "+key)
@@ -59,15 +87,30 @@ def read_from(plan,row,observed):
             observed[key]=dict(spec,computed=si.number(pair["computed"]),reopened=value)
             require(consistent(observed[key]["computed"],value),"inconsistent independently reopened signal")
         elif row["solver"]=="fluent":
-            value=si.number(scalar(rb["raw"],key))
-            observed[key]=dict(spec,reopened=value)
+            if "native_report" in spec:
+                # Fluent flux reports can be positive INTO the control volume.
+                # Bind the original selection explicitly. Never infer sign from
+                # an inlet/outlet name, the measured value, or a target.
+                native=spec["native_report"]
+                original=plan["signals"][native]
+                require("native_report" not in original and text_fields(spec,"frame","sign_source")
+                        and spec.get("normal")=="outward" and original.get("normal") in ("inward","outward")
+                        and unit in set(UNITS.values())
+                        and all(spec[k]==original[k] for k in ("frame","selection","window","unit")),
+                        "inconsistent signed native flux binding")
+                raw=read(native,unit)
+                value=-raw if original["normal"]=="inward" else raw
+                observed[key]=dict(spec,native_value=raw,reopened=value)
+            else:
+                value=si.number(scalar(rb["raw"],key))
+                observed[key]=dict(spec,reopened=value)
         else:
             raise ValueError("no independent report adapter")
         return value
     return read
 
 
-def condition(out,spec,read,build,name):
+def condition(out,spec,read,build,name,solver=None):
     role=spec["role"]
     out.update(role=role,unit=spec["unit"])
     require(role in ("response","input","realization"),"unknown condition role")
@@ -115,6 +158,8 @@ def condition(out,spec,read,build,name):
         if "mass" in spec:
             out["measured_mass_in_kg_s"]=read(spec["mass"],"kg/s")*(-1 if spec["normal"]=="outward" else 1)
     else:
+        if role=="input" or solver=="fluent":
+            require(not str(spec.get("observed","")).startswith("setting_"),"setting reused as measured response")
         actual=read(spec["observed"],out["unit"])
     out["actual"]=actual
     if role=="response":
@@ -308,6 +353,8 @@ def requirements(doc):
 
 def assess(doc,row,events,scores,history=()):
     """Recompute each decision from this sealed trial and its same-case predecessors."""
+    from .fluent_reopen import effective
+    row=effective(row)
     plan=doc.get("numerical_verification") or {}
     result=dict(status=UNKNOWN,asset=row.get("input_sha256"),observations={},checks={},gaps=[],
                 termination=events.get("termination"),reopen=events.get("reopen"),
@@ -353,12 +400,38 @@ def assess(doc,row,events,scores,history=()):
         if result["native"]["warnings"]:
             gaps.append("review native warnings")
         result["context"]={k:plan.get(k) for k in ("regime","review","dataset","solution","version")}
+        if row["solver"]=="fluent":
+            plan=flux_signals(plan)
+            if row.get("study_decision") and asset not in plan.get("builds",{}):
+                from .fluent_settings import study_build
+                try:
+                    plan=study_build(plan,row)
+                except (ImportError,OSError,RuntimeError) as exc:
+                    raise ValueError("unavailable compiled study settings") from exc
+            if "scheme_trial" in row:
+                from .fluent_scheme import reopened
+                try:
+                    plan,result["scheme_receipt"]=reopened(plan,row)
+                except (ImportError,OSError,RuntimeError) as exc:
+                    raise ValueError("unavailable scheme evidence") from exc
         read=read_from(plan,row,result["observations"])
         build=plan.get("builds",{}).get(asset,{})
         result["build"]=build
         inventory=result["inventory"]=requirements(doc)
         equations=result["equations"]=inventory["equations"]
         checks=result["checks"]
+        for field,spec in doc.get("improvement",{}).get("response_schemes",{}).items():
+            qoi=spec["qoi"]
+            # Only a matched response is an observation, never a grid certificate.
+            change=row.get("scheme_trial",{}).get("change",{})
+            item=checks["scheme/"+field]=dict(axis="scheme",qoi=qoi,status=UNKNOWN,
+                next_check="Compare to the common parent at unchanged mesh and physical inputs")
+            if change.get("field")==field and history and history[0]["asset"]==row["revision_of"]:
+                a=history[0]["scores"][qoi]
+                b=scores[qoi]
+                if all(v.get("status") in ("PASS","FAIL") for v in (a,b)):
+                    item.update(status="OBSERVED",parent=row["revision_of"],unit=doc["metrics"][qoi]["unit"],
+                                delta=si.number(b["actual"])-si.number(a["actual"]))
 
         def check(name,spec,fn,*args):
             item=checks[name]=dict(status=UNKNOWN,basis=spec)
@@ -374,7 +447,22 @@ def assess(doc,row,events,scores,history=()):
             except ERRORS as exc:
                 item.update(status=UNKNOWN,missing=str(exc))
             if item["status"] not in (SUPPORTED,"OBSERVED"):
-                gaps.append(name+": "+str(item.get("missing") or item.get("basis",{}).get("next_check")))
+                reason=str(item.get("missing") or spec.get("next_check"))
+                # A CAS pressure datum, an outlet field and the drop between two
+                # taps are three different quantities even when all are in Pa.
+                if fn is condition and spec.get("role")=="input" and row["solver"]=="fluent":
+                    setting=result["observations"].get(spec.get("effective"),{})
+                    if setting.get("field")=="momentum.gauge_pressure":
+                        field=result["observations"].get(spec.get("observed"),{})
+                        if "effective" in item:
+                            item["setting_minus_recipe_pa"]=item["stage_errors"][1]
+                            if field.get("selection")==setting["selection"]:
+                                item["field_minus_setting_pa"]=item["actual"]-item["effective"]
+                        reason+=". Check the reopened outlet face, gauge datum and averaging against the CAS."
+                        if plan.get("flow",{}).get("pressure_drop"):
+                            reason+=(" Bound pressure-drop uncertainty separately using both frozen tap reports "
+                                     "and their common reference.")
+                gaps.append(name+": "+reason)
 
         wall_method=(plan.get("wall_model") or {}).get("method")
         if wall_method in ("rng-equilibrium","rng-composite") and row["solver"]=="comsol":
@@ -417,9 +505,10 @@ def assess(doc,row,events,scores,history=()):
         if not conditions or not any(c.get("role")=="input" for c in conditions.values()):
             gaps.append("verify a prescribed setting, reviewed recipe and actual field")
         for name,spec in conditions.items():
-            check("condition/"+name,spec,condition,read,build,name)
+            check("condition/"+name,spec,condition,read,build,name,row["solver"])
         for key in inventory["required_observations"]:
             if key not in conditions:
+                checks["condition/"+key]=dict(status=UNKNOWN,missing="missing local condition or branch")
                 gaps.append("missing local condition or branch: "+key)
         if "mass" in equations:
             flow=plan.get("flow",{})
@@ -439,6 +528,7 @@ def assess(doc,row,events,scores,history=()):
             gaps.append("identify governing balances and control volumes")
         for equation in equations:
             if not any(b.get("equation")==equation for b in balances.values()):
+                checks.setdefault("balance/"+equation,dict(status=UNKNOWN,missing="missing balance"))
                 gaps.append("missing "+equation+" balance")
         for name,spec in balances.items():
             def control(out,spec,read):
@@ -478,6 +568,9 @@ def assess(doc,row,events,scores,history=()):
         samples.append(sample)
         for qoi,metric in doc["metrics"].items():
             tests=plan.get("accuracy",{}).get(qoi,{})
+            # An asset outside a named series neither fails it nor inherits its
+            # certificate. The current QoI still needs its own applicable evidence.
+            tests={k:t for k,t in tests.items() if "series" not in t or asset in t["series"]}
             if events["termination"]!="CONVERGED" and not any(
                     t.get("method") in ("analytic","manufactured","reference") or
                     t.get("axis")=="solver" for t in tests.values()):
@@ -553,6 +646,8 @@ def record(doc,report,row,trial,out):
         evidence.update(status=UNKNOWN,next_action="restore frozen numerical plan")
         evidence["gaps"].append(evidence["next_action"])
     proposal=experiment(plan,trial["asset"])
+    if row.get("scheme_trial"):
+        proposal=row["scheme_trial"]["experiment"]
     if proposal:
         evidence["experiment"]=proposal
     prior=(out.get("best") or {}).get("verification",{}).get("checks",{})
@@ -566,7 +661,7 @@ def record(doc,report,row,trial,out):
     trial["verification"]=out["verification"]=evidence
     out.setdefault("verification_progress",[]).append(dict(asset=trial["asset"],status=evidence["status"],
         gaps=evidence["gaps"],sample=evidence.get("sample")))
-    if evidence["status"]!=SUPPORTED:
+    if evidence["status"]!=SUPPORTED and trial.get("decision")!="INVALID":
         trial["decision"]="REVERT" if evidence["status"]==CONFLICT else "VERIFY"
 
 
@@ -578,29 +673,227 @@ def experiment(plan,stamp):
     return {}
 
 
-def permitted(plan,stamp,item,verification):
+def _reviewed(proposal):
+    return (proposal.get("veto") is False
+            and text_fields(proposal,"hypothesis","alternative","prediction","falsifier","review","source")
+            and not proposal["prediction"].strip().startswith("Resolve observed discrepancy:")
+            and proposal["falsifier"].strip()!="Unresolved discrepancy or invalid reopened result"
+            and proposal["hypothesis"].strip()!=proposal["alternative"].strip())
+
+
+def diagnostic_candidate(plan,stamp,item,verification,*,history=()):
+    """A frozen physical hypothesis can inform evidence collection. Never a release or a fit."""
+    proposal=experiment(plan,stamp)
+    domain=item.get("domain")
+    axes={"geometry":"geometry","material":"material","flow":"boundary","thermal":"boundary"}
+    if (not history or not verification or history[-1].get("verification")!=verification
+            or verification.get("status")!=UNKNOWN or plan.get("veto") is not False
+            or domain not in axes or proposal.get("domain")!=domain or proposal.get("axis")!=axes[domain]
+            or not _reviewed(proposal) or not text_fields(proposal,"qoi","addresses")
+            or item.get("origin")!="NEW_FROM_PAPER" or not text_fields(item,"source","parent_sha256","sha256")
+            or item["sha256"]!=stamp or item["parent_sha256"]!=history[0].get("asset")
+            or any(t.get("asset")==stamp for t in history)):
+        return False
+    from .science_workflow import digest
+    binding=verification.get("binding",{})
+    if binding.get("verification")!=digest(plan):
+        return False
+    if _limited(history[0],history[0]):
+        # A later observation can inform a read-only question, never a parent delta.
+        return _limit_history(plan,history,proposal["qoi"])
+    for trial in (history[0],history[-1]):
+        evidence=trial.get("verification") or {}
+        sample=evidence.get("sample",{})
+        if (trial.get("reason") or trial.get("decision") in ("INVALID","HOLD","SUPERSEDED")
+                or evidence.get("reopen")!="VERIFIED" or evidence.get("asset")!=trial.get("asset")
+                or sample.get("asset")!=trial.get("asset") or proposal["qoi"] not in sample.get("values",{})
+                or any(not binding.get(k) or evidence.get("binding",{}).get(k)!=binding[k]
+                       for k in ("identity","solver","verification"))):
+            return False
+    return True
+
+
+def _limited(trial, parent):
+    """A sealed attempt without a score or a sample, in this same Fluent series."""
+    events=trial.get("events",{})
+    job=events.get("job_key")
+    origin=parent.get("events",{}).get("job_key")
+    evidence=trial.get("verification") or {}
+    return (trial.get("reason")=="LIMIT_UNCONFIRMED" and trial.get("decision")=="INVALID"
+            and "residuals" not in trial and not evidence.get("sample")
+            and evidence.get("termination")==events.get("termination")=="LIMIT_UNCONFIRMED"
+            and events.get("iteration_source")=="session-v1" and events.get("reopen_iterations")=="MEASURED_ZERO"
+            and events.get("save")==events.get("reopen")=="VERIFIED"
+            and job and origin and job[:5]==origin[:5] and job[-1]==trial["asset"])
+
+
+def sibling_gap(plan,stamp,item,history):
+    """Recover only a pending numerical question, never a certificate or a fit."""
+    proposal=experiment(plan,stamp)
+    axis=proposal.get("axis")
+    address=proposal.get("addresses")
+    if (len(history)<2 or item.get("domain")!="numerics" or axis not in NUMERICAL
+            or proposal.get("domain","numerics")!="numerics" or item.get("sha256")!=stamp
+            or not isinstance(address,str)):
+        return False
+    parts=address.split("/",2)
+    if len(parts)!=3 or parts[0]!="accuracy" or parts[1]!=proposal.get("qoi"):
+        return False
+    spec=plan.get("accuracy",{}).get(parts[1],{}).get(parts[2],{})
+    parent=item.get("parent_sha256")
+    series=spec.get("series",[])
+    if (not parent or history[0]["asset"]!=parent or spec.get("axis")!=axis
+            or not isinstance(series,list) or not series or series[0]!=parent or stamp not in series):
+        return False
+    from .science_workflow import digest
+    first=history[0].get("verification") or {}
+    binding=first.get("binding",{})
+    if binding.get("verification")!=digest(plan):
+        return False
+    for index,trial in enumerate(history):
+        evidence=trial.get("verification") or {}
+        asset=trial["asset"]
+        if index and asset!=stamp and asset not in series and _limited(trial,history[0]):
+            continue
+        current=evidence.get("binding",{})
+        if (asset==stamp or trial.get("reason") or trial.get("decision") in ("INVALID","HOLD","SUPERSEDED")
+                or evidence.get("asset")!=asset or evidence.get("reopen")!="VERIFIED"
+                or evidence.get("status")!=UNKNOWN or evidence.get("sample",{}).get("asset")!=asset
+                or any(not current.get(k) or current[k]!=binding.get(k)
+                       for k in ("identity","solver","verification"))):
+            return False
+        if index and (asset in series or address in evidence["checks"]):
+            return False
+    check=first["checks"].get(address,{})
+    return check.get("status")==UNKNOWN and check.get("axis")==axis
+
+
+def _limit_history(plan,history,qoi):
+    """Check each attempt on its own asset. A limit has no scientific sample."""
+    from .science_workflow import digest
+    from .local_cases import identity
+    first=history[0]
+    if not _limited(first,first):
+        return False
+    origin=first["events"]["job_key"]
+    if len(origin)!=8 or origin[4]!="fluent":
+        return False
+    expected=list(identity(dict(paper=origin[1],case_id=origin[2],operation_id=origin[3])))
+    pin=digest(plan)
+    for trial in history:
+        evidence=trial.get("verification") or {}
+        asset=trial["asset"]
+        if (evidence.get("asset")!=asset or evidence.get("status")!=UNKNOWN
+                or evidence.get("reopen")!="VERIFIED"):
+            return False
+        if _limited(trial,first):
+            if any(s.get("status") in ("PASS","FAIL") for s in trial.get("scores",{}).values()):
+                return False
+            continue
+        events=trial.get("events",{})
+        job=events.get("job_key")
+        binding=evidence.get("binding") or {}
+        sample=evidence.get("sample") or {}
+        if (trial.get("reason") or trial.get("decision")!="VERIFY"
+                or events.get("termination")!="CONVERGED" or evidence.get("termination")!="CONVERGED"
+                or events.get("reopen_iterations")!="MEASURED_ZERO"
+                or events.get("save")!="VERIFIED" or events.get("reopen")!="VERIFIED"
+                or not job or len(job)!=8 or job[:5]!=origin[:5] or job[-1]!=asset
+                or binding.get("job")!=job or binding.get("solver")!=job[4]
+                or not binding.get("terminal") or binding.get("verification")!=pin
+                or binding.get("identity")!=expected
+                or sample.get("binding")!=binding or sample.get("asset")!=asset
+                or qoi not in sample.get("values",{})):
+            return False
+    return True
+
+
+def _initial_limit_option(plan,stamp,item,proposal,history):
+    """Review an independent numerical question without inventing a parent response."""
+    axis=proposal["axis"]
+    qoi=proposal.get("qoi")
+    parts=proposal["addresses"].split("/",2)
+    if (axis not in NUMERICAL-{"sampling","quadrature"} or proposal.get("domain","numerics")!="numerics"
+            or item.get("origin")!="NEW_FROM_PAPER" or not text_fields(item,"source")
+            or len(parts)!=3 or parts[:2]!=["accuracy",qoi] or not qoi):
+        return False
+    parent=history[0]["asset"]
+    spec=plan.get("accuracy",{}).get(qoi,{}).get(parts[2],{})
+    series=spec.get("series")
+    if (spec.get("axis")!=axis or not isinstance(series,list) or not series
+            or series[0]!=parent or stamp not in series):
+        return False
+    if not _limit_history(plan,history,qoi) or any(
+            t["asset"] in series or proposal["addresses"] in t["verification"]["checks"] for t in history[1:]):
+        return False
+    builds=plan.get("builds",{})
+    a,b=builds.get(parent,{}),builds.get(stamp,{})
+    mesh_change=axis in ("space","local_mesh","wall_mesh")
+    if (not a.get("fixed") or a["fixed"]!=b.get("fixed") or not a.get("mesh") or not b.get("mesh")
+            or (a["mesh"]!=b["mesh"])!=mesh_change):
+        return False
+    for name,condition in plan.get("conditions",{}).items():
+        if condition.get("role")=="input":
+            left=a.get("settings",{}).get(name)
+            if not left or left!=b.get("settings",{}).get(name):
+                return False
+    return True
+
+
+def permitted(plan,stamp,item,verification,*,history=(),prepared_metrics=()):
     """An untrusted trial cannot license a fit. Use separately reviewed, frozen experiments."""
     if not verification:
-        return True
+        return not (history and plan)
     proposal=experiment(plan,stamp)
     if not isinstance(plan,dict) or plan.get("veto") is not False or proposal.get("veto") is True:
         return False
+    # A verified cap consumes its asset and time, but supplies no observation.
+    # Keep the complete attempt list for vetoes and review. Only an independent
+    # numerical question can use the preceding valid evidence for eligibility.
+    independent=(history and prepared_metrics and history[0].get("reason")=="LIMIT_UNCONFIRMED"
+                 and verification.get("status")==UNKNOWN
+                 and proposal.get("addresses") not in verification.get("checks",{}))
+    if independent or (history and history[-1].get("reason")=="LIMIT_UNCONFIRMED"):
+        if (history[-1].get("verification")!=verification or item.get("domain")!="numerics"
+                or item.get("parent_sha256")!=history[0]["asset"] or item.get("sha256")!=stamp
+                or any(t["asset"]==stamp for t in history) or not _reviewed(proposal)
+                or proposal.get("axis") not in NUMERICAL|{"geometry","scheme"}
+                or not text_fields(proposal,"addresses")):
+            return False
+        if independent:
+            return (proposal.get("qoi") in prepared_metrics
+                    and _initial_limit_option(plan,stamp,item,proposal,history))
+        address=proposal["addresses"].split("/",2)
+        series=()
+        if len(address)==3 and address[0]=="accuracy":
+            series=plan.get("accuracy",{}).get(address[1],{}).get(address[2],{}).get("series",())
+        if not isinstance(series,(list,tuple)):
+            return False
+        while len(history)>1 and _limited(history[-1],history[0]):
+            if history[-1]["asset"] in series:
+                return False
+            history=history[:-1]
+        verification=history[-1].get("verification") or {}
+        from .science_workflow import digest
+        if (history[-1].get("reason") or history[-1].get("decision") in ("INVALID","HOLD","SUPERSEDED")
+                or verification.get("reopen")!="VERIFIED" or verification.get("termination")!="CONVERGED"
+                or verification.get("binding",{}).get("verification")!=digest(plan)
+                or verification.get("sample",{}).get("asset")!=history[-1]["asset"]):
+            return False
     if verification["status"]==SUPPORTED and not proposal:
         return True
-    if not text_fields(proposal,"hypothesis","alternative","prediction","falsifier","review","source"):
-        return False
-    if (proposal["prediction"].strip().startswith("Resolve observed discrepancy:")
-            or proposal["falsifier"].strip()=="Unresolved discrepancy or invalid reopened result"
-            or proposal["hypothesis"].strip()==proposal["alternative"].strip()):
-        return False
-    if proposal.get("veto") is not False:
+    if not _reviewed(proposal):
         return False
     if item["domain"]=="numerics" and proposal.get("axis")=="geometry" and not text_fields(proposal,"fixed_contour"):
         return False
+    if item["domain"]=="numerics" and proposal.get("axis")=="scheme":
+        check=verification["checks"].get(proposal.get("addresses"),{})
+        return check.get("axis")=="scheme" and check.get("qoi")==proposal.get("qoi") and check.get("status")==UNKNOWN
     if verification["status"]==SUPPORTED:
         return proposal.get("axis") in AXES
     if proposal.get("addresses") not in verification["checks"]:
-        return False
+        return bool(history and history[-1].get("verification")==verification
+                    and sibling_gap(plan,stamp,item,history))
     if verification["checks"][proposal["addresses"]]["status"] not in (UNKNOWN,CONFLICT):
         return False
     if item["domain"]=="numerics" and proposal.get("axis") in NUMERICAL:

@@ -119,7 +119,13 @@ def reconcile_boot(owner, rows):
     owner.recovery=record
 
 
-def audit(row, root):
+def counter_candidate(owner,row):
+    return (row.get("solver")=="fluent" and (row.get("readback") or {}).get("iteration_evidence")=="UNKNOWN"
+            and owner.cfg.get("comparison_fyp_sha256") and not owner.cfg["r4"]
+            and owner.plan["version"] in ("24.2","25.2") and not row.get("revision_of"))
+
+
+def audit(row, root, *, terminal_only=False):
     folder = Path(row["folder"]).resolve(strict=True)
     require(folder.parent == root / ".paper2simu-local" and row.get("terminal_sha256")
             and row["state"] == "CLOSED" and row["exit_code"] == row["active_at_close"] == 0,
@@ -135,8 +141,14 @@ def audit(row, root):
                 and managed_job.verify_reader(row) == row["independent_sha256"]
                 and wf.read(folder/"reader-member.json") == wf.read(folder/"reader-ready.json")
                 == dict(pid=row["independent_pid"]), "UNVERIFIED_JAVA_REOPEN")
+    elif result["classification"]=="FLUENT_COUNTER_UNKNOWN":
+        from .fluent_reopen import inspect
+        evidence=inspect(row,result["saved_step"])
+        require(terminal_only or evidence["state"]=="MEASURED_ZERO", evidence["reason"])
+        return evidence
     else:
-        require(result["classification"] == "MATCHED_RECEIPTS",
+        # A sealed limit establishes accounting and reopen only, never convergence.
+        require(result["classification"] in ("MATCHED_RECEIPTS","FLUENT_LIMIT_UNCONFIRMED"),
                 result.get("reason", "UNVERIFIED_FLUENT"))
 
 
@@ -150,7 +162,7 @@ class Enrollment:
         self.boot = None
         self.recovery = None
 
-    def check(self, row, base):
+    def check(self, row, base, *, terminal_only=False):
         self.check_binding(row,base)
         if row is base and row["state"]=="FAILED" and hasattr(self,"rng_first"):
             from .fyp_legacy import terminal
@@ -162,7 +174,16 @@ class Enrollment:
             require(Path(row["folder"]).parent==self.root/".paper2simu-local" and eligible(row),
                     "HOLD_RECOVER_NUMERICS: no verified RNG source failure")
             return
-        audit(row,self.root)
+        if row is not base or not counter_candidate(self,row):
+            audit(row,self.root)
+            return
+        evidence=audit(row,self.root,terminal_only=terminal_only)
+        if evidence:
+            require(getattr(self,"recorded_counter",evidence)==evidence,
+                    "CHANGED_COUNTER_EVIDENCE")
+            if evidence["state"]!="NEEDED":
+                self.recorded_counter=evidence
+        return evidence
 
     def check_binding(self, row, base):
         if hasattr(self,"rng_first"):
@@ -197,6 +218,9 @@ class Enrollment:
             from .rng_first import verify_snapshot
             require(base is None,"first RNG trial only")
             verify_snapshot(self,row)
+        if "comparison_location" in self.cfg:
+            from .version_comparison import verify_location
+            verify_location(self,registered=True)
         require(parent == self.root and lc.identity(plan) == self.identity
                 and self.cfg["sid"] == account() and plan["solver"] == self.plan["solver"],
                 "WRONG_EXECUTOR_OR_CASE")
@@ -210,6 +234,8 @@ class Enrollment:
             self.check(base,base)
             for child in history:
                 self.check(child,base)
+            if getattr(self,"comparison_repair",None):
+                row["comparison_repair"]=self.comparison_repair
         if base is not None:
             require(self.boot is not None,"BOOT_EVIDENCE_UNAVAILABLE")
             if self.recovery:
@@ -276,6 +302,11 @@ def enrolled(file, key, operation):
                 "IDENTITY")
         asset=root/plan["recipe" if plan["solver"]=="comsol" else "case"]
         owner.asset_hash=files[asset]
+        if "comparison_location" in cfg:
+            from .version_comparison import verify_location
+            location=cfg["comparison_location"]
+            pin(Path(location["selection"]),location["selection_sha256"])
+            verify_location(owner)
         for field in ("paper_file","template","calibration_plan"):
             if doc.get(field):
                 require(root/doc[field] in files, "UNBOUND_SOURCE")
@@ -327,11 +358,18 @@ def settle_deadline(row):
             time.sleep(left/1e9)
 
 
+def counter_diagnosis(row, evidence):
+    return dict(state="DIAGNOSE",deadline_ns=row["deadline_ns"],
+                correction=dict(state="DIAGNOSE",new_submissions=0,reason=evidence["reason"],
+                                counter_reopen=evidence))
+
+
 def run(owner):
     owner.in_preflight=True
     task=owner.task
     doc=wf.read(task)
     rows=campaign.ledger_rows(task)
+    counter=None
     if len(rows)==1 and progress.unreleased(owner,rows[0]):
         rows=[]
     if rows:
@@ -352,7 +390,12 @@ def run(owner):
                 if not (row is rows[0] and row["state"]=="FAILED" and row["solver"]=="comsol"
                         and "fyp_sha256" in owner.cfg):
                     return dict(state="HOLD_RECONCILE",reason=row.get("error") or row["state"])
-            owner.check(row,rows[0])
+            if len(rows)==1 and counter_candidate(owner,row):
+                evidence=owner.check(row,row,terminal_only=True)
+                if evidence["state"]!="MEASURED_ZERO":
+                    counter=evidence
+            else:
+                owner.check(row,rows[0])
         if time.time_ns()>=rows[0]["deadline_ns"]:
             return dict(state="EXPIRED",deadline_ns=rows[0]["deadline_ns"])
     else:
@@ -383,6 +426,19 @@ def run(owner):
         if rows and expired(rows[0]):
             return dict(state="EXPIRED",deadline_ns=rows[0]["deadline_ns"])
         managed_job.check_open()
+        if counter:
+            if counter["state"]=="NEEDED":
+                from .fluent_reopen import collect
+                try:
+                    collect(owner,rows[0],counter["saved_step"])
+                except TimeoutError:
+                    if not expired(rows[0]):
+                        raise
+                counter=owner.check(rows[0],rows[0],terminal_only=True)
+            if expired(rows[0]):
+                return dict(state="EXPIRED",deadline_ns=rows[0]["deadline_ns"])
+            if counter["state"]!="MEASURED_ZERO":
+                return counter_diagnosis(rows[0],counter)
         if "comparison_fyp_sha256" in owner.cfg and not rows:
             from .version_comparison import compare
             receipt=compare(task,doc,owner.plan,True)
@@ -415,11 +471,15 @@ def run(owner):
             return dict(result,reason=(current[-1].get("error") if current else None)
                         or report.get("native_error") or report["native_state"],missing=report["next"])
         base=current[0]
+        if not rows and counter_candidate(owner,base):
+            return counter_diagnosis(base,owner.check(base,base,terminal_only=True))
         owner.check(base,base)
         result.update(parent_terminal_sha256=base["terminal_sha256"],parent_job=base["job_root_pid"],
                       termination=report["native_events"]["termination"])
+        from .review_handoff import measured_cap, prepared_cap, review
         if (result["termination"] in ("UNKNOWN","LIMIT_UNCONFIRMED")
-                or (base["solver"]=="fluent" and result["termination"]!="CONVERGED")):
+                or (base["solver"]=="fluent" and result["termination"]!="CONVERGED")) and not (
+                    measured_cap(doc,report,base) or prepared_cap(doc,report,base)):
             from .next_review import attach
             result.update(state="DIAGNOSE_CONVERGENCE")
             attach(owner.folder,doc,report,result,True)
@@ -442,7 +502,6 @@ def run(owner):
             return dict(result,correction_entry=entry)
         if not trial_policy.enabled(doc):
             return dict(result,state="RESPONSE_POLICY_REQUIRED")
-        from .review_handoff import review
         if owner.recovery:
             result.update(clock="RECONCILED_AFTER_BOOT",end_tick=managed_job.ceiling(base))
         handoff=review(doc,report,dict(base,watch_end_tick=managed_job.ceiling(base)),True)
@@ -570,7 +629,11 @@ class Service:
     def dispatch(self,owner):
         if "comparison_fyp_sha256" in owner.cfg:
             from .fyp import dispatch
-            return dispatch(run,"compare",owner.task,True,None,owner=owner)
+            token=managed_job.binding.set(owner)
+            try:
+                return dispatch(run,"compare",owner.task,True,None,owner=owner)
+            finally:
+                managed_job.binding.reset(token)
         if "fyp_sha256" in owner.cfg:
             from .fyp import dispatch
             return dispatch(run,"new",owner.task,True,None,owner=owner)
@@ -589,13 +652,17 @@ class Service:
             progress.observe(owner,rows)
         # An identical read-only diagnosis has no new action. An elapsed clock
         # or changed ledger must always re-enter the original reconciliation.
+        comparison="comparison_fyp_sha256" in owner.cfg
         if prior and prior.get("ledger")==wf.digest(rows) and rows:
             control=prior["control"]
             if control["case_complete"]:
                 return progress.status(owner)
             if (control["step"] in ("HOLD_EVIDENCE","HOLD_BUDGET")
-                    and control["deadline_ns"] and time.time_ns()<control["deadline_ns"]):
+                    and control["deadline_ns"] and time.time_ns()<control["deadline_ns"]
+                    and (not comparison or prior.get("evidence_key")==progress.evidence_key(owner.task))):
                 return progress.status(owner)
+        # Capture before dispatch so a new input arriving during review is not lost.
+        signal=progress.evidence_key(owner.task) if comparison else None
         progress.checkpoint(owner,"DISPATCH",prior_submissions=sum(r.get("submissions",0) for r in rows))
         try:
             result=self.dispatch(owner)
@@ -611,14 +678,24 @@ class Service:
             result=dict(state="HOLD_RECONCILE",reason=str(exc),failure=progress.failure(exc,"verify_native"),
                         original_error=result.get("reason"),original_failure=result.get("failure"))
         control=progress.action(result,native)
+        correction=result.get("native",result).get("correction")
+        case=result.get("case") or {}
+        if not correction and control["step"]=="EXPIRED_UNMET" and case.get("action")=="EXPIRED_UNMET":
+            # A clock-only reconciliation has no new correction. Project the
+            # archived observations without restoring the previous live budget.
+            evidence={k:case[k] for k in ("rounds","verification","research_summary","next_review") if case.get(k)}
+            if evidence:
+                correction=dict(state=case["action"],deadline_ns=case["deadline_ns"],
+                                remaining_s=case["remaining_s"],new_submissions=0,**evidence)
         record=progress.checkpoint(owner,control["step"],state=result["state"],control=control,
-                                   verification=(result.get("case") or {}).get("verification") or result.get("native",result).get("verification"),
+                                   **({"evidence_key":signal} if comparison else {}),
+                                   verification=case.get("verification") or result.get("native",result).get("verification"),
                                    ledger=wf.digest(rows),observation=native,failure=result.get("failure"),
                                    remaining=result.get("remaining"),workflow_complete=result.get("workflow_complete"),
                                    conditional_cases=result.get("conditional_cases"),
                                    direct_reproduction_pass=result.get("direct_reproduction_pass"),
                                    scientific_pass=result.get("scientific_pass"),
-                                   correction=result.get("native",result).get("correction"))
+                                   correction=correction)
         return dict(result,control=control,observation=native,request=record,
                     case_complete=control["case_complete"],next_action=control["step"])
 
@@ -774,7 +851,10 @@ def prepare(task, output, *, peer=None, original=None, drill=False, personal=Fal
     if "experiment_id" in plan:
         from .version_comparison import compare
         require(not original and not register(root).exists(), "MIXED_COMPARISON_SCOPE")
-        compare(task,doc,plan,False)
+        prepared=compare(task,doc,plan,False)
+        if "comparison_location" in prepared:
+            require(prepared["state"]=="COMPARISON_READY","use the original external comparison profile")
+            cfg["comparison_location"]=prepared["comparison_location"]
         paths.append(root/"fyp.json")
         cfg["comparison_fyp_sha256"]=sha(root/"fyp.json")
     elif register(root).exists():

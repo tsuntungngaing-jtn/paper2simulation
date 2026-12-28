@@ -1,0 +1,176 @@
+"""Synthetic settings, eligibility and append-only review. No Fluent launch."""
+import time
+import pytest
+from server import fluent_settings as cas, numerical_verification as nv, setting_review as sr
+from server import science_workflow as wf, managed_workflow, research_agent
+from test_numerical_verification import fixture, review
+
+THREADS="""(39 (19 velocity-inlet feed 1)(
+ (velocity-spec . 2)
+ (frame-of-reference . 0)
+ (vmag (constant . 1.8) (profile "" ""))
+ (t (constant . 90) (profile "" ""))
+))
+(39 (23 pressure-outlet drain 1)(
+ (radial? . #f)
+ (avg-press-spec? . #f)
+ (targeted-mf-boundary? . #f)
+ (p (constant . 101) (profile "" ""))
+))
+(39 (42 wall hot 1)(
+ (thermal-bc . 1)
+ (q (constant . 24000) (profile "" ""))
+))
+"""
+ZONES=[(19,"feed"),(23,"drain"),(42,"hot")]
+TEMP="readback.json boundaries.velocity_inlet.feed.thermal.temperature"
+
+MASS="""(39 (19 mass-flow-inlet feed 1)(
+ (frame-of-reference . 0)
+ (open-channel? . #f)
+ (phase-spec . 0)
+ (system-coupling? . #f)
+ (flow-spec . 0)
+ (mass-flow (constant . 1.2e-3) (profile "" ""))
+ (mass-flux (constant . 77) (profile "" ""))
+ (t0 (constant . 309) (profile "" ""))
+))
+"""
+INLET="setup.json boundaries.mass_flow_inlet.feed."
+
+
+@pytest.mark.parametrize("field,unit,key,value",[
+    ("momentum.mass_flow_rate","kg/s","mass-flow",.0012),
+    ("thermal.total_temperature","K","t0",309)])
+def test_mass_inlet_mode(field,unit,key,value):
+    def read(block=MASS,units=unit,energy=True):
+        return cas.constant(block,ZONES,INLET+field,units,energy)["reopened"]
+    assert read()==value
+    if unit=="K":
+        with pytest.raises(ValueError):
+            read(energy=False)
+    with pytest.raises(ValueError):
+        read(units="kg")
+    for old,new in (("flow-spec . 0","flow-spec . 1"),("frame-of-reference . 0","frame-of-reference . 1"),
+                    ("open-channel? . #f","open-channel? . #t"),("phase-spec . 0","phase-spec . 1"),
+                    ("system-coupling? . #f","system-coupling? . #t")):
+        with pytest.raises(ValueError):
+            read(MASS.replace(old,new))
+    line=next(s for s in MASS.splitlines() if s.startswith(" ("+key+" "))
+    with pytest.raises(ValueError):
+        read(MASS.replace(line,line.replace('profile ""','profile "inlet"')))
+
+
+def test_mass_inlet_checkpoint(tmp_path):
+    h5py=pytest.importorskip("h5py")
+    path=tmp_path/"result.cas.h5"
+    with h5py.File(path,"w") as f:
+        f["settings/Version"]=[b"24.2"]
+        f["settings/Solver"]=[b"ANSYS_FLUENT"]
+        f["settings/Thread Variables"]=[MASS.encode()]
+        f["settings/Rampant Variables"]=[b"(temperature/solve? #t)"]
+        f["meshes/1/faces/zoneTopology/name"]=[b"feed"]
+        f["meshes/1/faces/zoneTopology/id"]=[19]
+    row=dict(folder=str(tmp_path),input_sha256="base",saved={path.name:cas.fr._hash(path)},readback=dict(pid=42))
+    settings=dict(rate=dict(locator=INLET+"momentum.mass_flow_rate",unit="kg/s"),
+                  total=dict(locator=INLET+"thermal.total_temperature",unit="K"))
+    plan=dict(builds=dict(base=dict(settings=settings)),conditions={k:dict(role="input",
+        effective="setting_"+k,unit=s["unit"]) for k,s in settings.items()})
+    observations={}
+    assert cas.bind(plan,row,observations)==dict(setting_rate=.0012,setting_total=309)
+    assert observations["setting_rate"]["solution_reader_pid"]==42
+    with h5py.File(path,"a") as f:
+        f["settings/Thread Variables"][0]=MASS.replace("309","310").encode()
+    assert cas.bind(plan,row,{})==dict(setting_rate=None,setting_total=None)
+
+
+@pytest.mark.parametrize("field,unit,value",[
+    ("velocity_inlet.feed.momentum.velocity","m/s",1.8),
+    ("velocity_inlet.feed.thermal.temperature","K",90),
+    ("pressure_outlet.drain.momentum.gauge_pressure","Pa",101),
+    ("wall.hot.thermal.heat_flux","W/m^2",24000)])
+def test_cas_constant(field,unit,value):
+    assert cas.constant(THREADS,ZONES,"boundaries."+field,unit,True)["reopened"]==value
+
+
+@pytest.mark.parametrize("fault",["profile","mode","id","duplicate","energy","unbound","ok"])
+def test_setting_is_not_field(fault,monkeypatch):
+    d,row,e=fixture("fluent")
+    plan=d["numerical_verification"]
+    plan["builds"]["grid"]["settings"]["cold"]["locator"]=TEMP
+    plan["conditions"]["cold"]["effective"]="setting_cold"
+    row.update(folder=".",saved={"result.cas.h5":"abc"})
+    row["readback"].update(pid=9)
+    row["readback"]["raw"]["setting_cold"]=90
+    threads=THREADS
+    if fault=="profile":
+        threads=threads.replace('profile ""','profile "external"')
+    if fault=="mode":
+        plan["builds"]["grid"]["settings"]["cold"]["locator"]=TEMP.replace("temperature","unknown")
+    if fault=="duplicate":
+        threads+=THREADS
+    def read(path,digest):
+        assert digest=="abc"
+        if fault=="unbound":
+            raise ValueError("wrong checkpoint")
+        return threads,([] if fault=="id" else ZONES),fault!="energy"
+    monkeypatch.setattr(cas,"read_case",read)
+    result=review(d,row,e)
+    assert result["status"]==(nv.SUPPORTED if fault=="ok" else nv.UNKNOWN)
+    if fault=="ok":
+        assert result["observations"]["setting_cold"]["case_sha256"]=="abc"
+        row["readback"]["raw"]["wall"]=93
+        assert review(d,row,e)["status"]==nv.CONFLICT
+
+
+def test_file_and_zone_binding(tmp_path):
+    h5py=pytest.importorskip("h5py")
+    path=tmp_path/"result.cas.h5"
+    with h5py.File(path,"w") as h:
+        h["settings/Version"]=[b"24.2"]
+        h["settings/Solver"]=[b"ANSYS_FLUENT"]
+        h["settings/Thread Variables"]=[THREADS.encode()]
+        h["settings/Rampant Variables"]=[b"(temperature/solve? #t)"]
+        h["meshes/1/faces/zoneTopology/id"]=[19,23,42]
+        h["meshes/1/faces/zoneTopology/name"]=[b"feed;drain;hot"]
+    assert cas.read_case(path,cas.fr._hash(path))==(THREADS,ZONES,True)
+    with pytest.raises(ValueError,match="changed native"):
+        cas.read_case(path,"different")
+
+
+def test_read_only_review(tmp_path,monkeypatch):
+    root=tmp_path/"work"
+    root.mkdir()
+    task=root/"task.json"
+    d,row,e=fixture("fluent")
+    cfg=d["improvement"]=dict(trial_policy="response-v1",research_agent=True,corrections=[])
+    d["revision"]=dict(authorized=True)
+    task.write_text(wf.encode(d))
+    row.update(job_root_pid=18,job_created=123,first_submit_ns=time.time_ns()-1,
+               deadline_ns=time.time_ns()+10**11,watch_end_tick=time.perf_counter_ns()+10**11,saved={})
+    row["readback"]["pid"]=19
+    evidence=review(d,row,e)
+    trial=dict(asset="grid",verification=evidence,events=e,decision="VERIFY",elapsed_s=42,
+               selected_after=None,scores=evidence["paper_scores"])
+    report=dict(deadline_ns=row["deadline_ns"],binding=dict(trial_policy_sha256=wf.digest(cfg),
+        verification_sha256=wf.digest(d["numerical_verification"])))
+    monkeypatch.setattr(sr.next_review,"sealed_history",lambda task:(d,[row],[trial],None,report))
+    monkeypatch.setattr(sr.campaign,"ledger_rows",lambda task:[row])
+    monkeypatch.setattr(managed_workflow,"boot_marker",lambda:dict(started_ns=1))
+    calls=[]
+    def consult(payload,until,**kw):
+        calls.append(payload["role"])
+        assert until==row["deadline_ns"]
+        return dict.fromkeys(kw["schema"]["required"],"mock")
+    monkeypatch.setattr(research_agent,"consult",consult)
+    out=tmp_path/"out"
+    path=sr.append(task,out)
+    assert not calls and wf.read(path)["execution_authorized"] is False
+    answer=sr.append(task,out,True)
+    assert sr.append(task,out,True)==answer and calls==["propose","review"]
+    assert list(root.iterdir())==[task]
+    with pytest.raises(ValueError):
+        sr.append(task,root)
+    row["deadline_ns"]=report["deadline_ns"]=time.time_ns()-1
+    with pytest.raises(TimeoutError):
+        sr.append(task,out,True)

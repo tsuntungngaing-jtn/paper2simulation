@@ -353,7 +353,9 @@ def run(path, execute=False, task=None, *, correction=None, contract=None):
             return receipt("INPUT_CHANGED")
         if correction is not None:
             from .corrective import verify_release
-            verify_release(parent,base,task,plan,stamp,correction,history)
+            scheme=verify_release(parent,base,task,plan,stamp,correction,history)
+            if scheme and contract!=correction[4]:
+                raise ValueError("different scheme contract")
         evidence = request(parent, task, plan, base, stamp)
         if not execute:
             return receipt("REVISION_READY")
@@ -392,6 +394,11 @@ def run(path, execute=False, task=None, *, correction=None, contract=None):
             row["correction_contract"] = contract
             row["parent_state"] = base["state"]
             row["parent_binding"] = correction[2]
+            if scheme:
+                row["scheme_trial"]=scheme
+            elif len(correction)==9 and (correction[-1].get("study_review") or
+                    "proposed_cap" in correction[-1].get("trial_plan",{})):
+                row["study_decision"]=digest(correction[-1])
         if base.get("watch_end_tick") is not None:
             row["watch_end_tick"]=managed_job.ceiling(base)
             if time.perf_counter_ns()>=row["watch_end_tick"]:raise TimeoutError("original clock expired")

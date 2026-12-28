@@ -140,8 +140,8 @@ def verify(owner,base,doc,binding):
     return item
 
 
-def assembly_trial(reviewed,plan,stamp,item,verification,*,history=()):
-    return (verification is None and stamp==reviewed["sha256"] and item==reviewed
+def assembly_trial(reviewed,plan,stamp,item,verification,*,history=(),prepared_metrics=()):
+    return (not prepared_metrics and verification is None and stamp==reviewed["sha256"] and item==reviewed
             and plan.get("veto") is False and not plan.get("experiments",{}).get(stamp,{}).get("veto")
             and (not history or (len(history)==1 and history[0]["decision"]=="INVALID"
                                  and history[0]["asset"]==reviewed["parent_sha256"])))

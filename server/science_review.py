@@ -222,6 +222,8 @@ def checked_scores(doc, row, events):
     """Use only declared diagnostics, before the paper objective or any fit."""
     from .result_triage import triage
 
+    from .fluent_reopen import effective
+    row=effective(row)
     findings = triage(doc, row)
     if row.get("time_contract") and (row.get("transient") or {}).get("contract")!=row["time_contract"]:
         findings.append(dict(domain="numerical",action="Verify full time window and reopened fields",read_only=True))

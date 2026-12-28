@@ -110,7 +110,12 @@ def audit(consumer, pin, *, expected=None):
     jobs = {}
     seen = {parent["input_sha256"]}
     for exp, rec in records.items():
-        row = jobs[exp] = read(home/exp, exp == old)
+        root=vc.record_root(home,rec)
+        require(exp!=old or root==home/old, "legacy ledger must remain in the original project")
+        row = jobs[exp] = read(root, exp == old)
+        if "location" in rec:
+            require(rec.get("workflow_owner") and row.get("workflow_owner")==rec["workflow_owner"],
+                    "changed external comparison owner")
         require(row["input_sha256"] == rec["built_sha256"] and row["input_sha256"] not in seen,
                 "changed or reused comparison input")
         seen.add(row["input_sha256"])

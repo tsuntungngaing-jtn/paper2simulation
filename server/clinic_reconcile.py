@@ -125,21 +125,64 @@ def _inspect(row,folder,*,original_pair):
         need(raw and all(rb[k]==v for k,v in raw.items()) and raw["raw"] and
              raw["pid"]==read("observed.json")["pid"] and raw["pid"] not in (r["ready"]["pid"],r["job_root_pid"]) and
              rb["created_at"]>=r["job_created"],"independent reopen")
-        need(raw["iterations_before"]==raw["iterations_after"] and type(raw["iterations_before"]) is int
-             and raw["additional_iterations"]==0 and rb["iteration_evidence"]=="MEASURED_ZERO","unknown reopen count")
+        missing=(original_pair and row.get("terminal_sha256") and row.get("workflow_owner")
+                 and not row.get("revision_of") and rb["iteration_evidence"]=="UNKNOWN"
+                 and all(raw[k] is None for k in ("iterations_before","iterations_after","additional_iterations"))
+                 and raw.get("counter_observations") and all(o["value"] is None and o["status"]!="MEASURED"
+                                                            for o in raw["counter_observations"]))
+        need(missing or (type(raw["iterations_before"]) is type(raw["iterations_after"]) is int
+             and raw["iterations_before"]==raw["iterations_after"] and type(raw["additional_iterations"]) is int
+             and raw["additional_iterations"]==0 and rb["iteration_evidence"]=="MEASURED_ZERO"),"unknown reopen count")
         need(read("returned.json")==r["returned"] and read("ready.json")==r["ready"],"changed telemetry")
         from .round_events import converged
+        limited=False
         if r["returned"].get("iteration_source")=="session-v1":
             from .fluent_trace import verified
             need(original_pair, "requires stream-specific audit")
-            count, done = verified(dict(r, folder=str(folder))) or (None, False)
-            need(done and row["stream_binding"] == r["stream_binding"], "unverified iteration stream")
+            proof=verified(dict(r,folder=str(folder)),complete_limit=True)
+            need(proof and row["stream_binding"]==r["stream_binding"],"unverified iteration stream")
+            count,done=proof
+            limited=not done
+            if limited:
+                if r.get("revision_of"):
+                    submitted=r["revision_submit_ns"]
+                else:
+                    # A managed first submission has its own frozen snapshot and
+                    # no revision lineage. A partial child is not a baseline.
+                    need(r.get("science_snapshot_sha256") and "revision_of" not in r
+                         and "revision_submit_ns" not in r and "parent_job" not in r
+                         and "parent_job" not in r.get("evidence",{}),"unbound initial limit")
+                    submitted=r["first_submit_ns"]
+                need(not missing and r.get("workflow_owner")
+                     and row.get("terminal_sha256") and r=={k:v for k,v in row.items() if k!="terminal_sha256"}
+                     and r["first_submit_ns"]<=submitted<=r["returned"]["at_ns"]
+                     <=r["empty_observed_ns"]<=r["finished_ns"],"unbound iteration limit")
+                from .response_evidence import scalar
+                from .local_cases import identity
+                plan=read("plan.json")
+                need(identity(plan)==identity(r) and plan["solver"]==r["solver"],"wrong limit plan")
+                reports=plan["reports"]
+                need(isinstance(reports,list) and reports and len(set(reports))==len(reports)
+                     and ("score_context" not in r or r["score_context"]["reports"]==reports),
+                     "changed limit report mapping")
+                for key in reports:
+                    scalar(raw["raw"],key)
             after = count
         else:
             need(converged(dict(r,folder=str(folder))),"no converged native evidence")
             count=r["returned"]["iteration_delta"]
             after=read("iteration-output.json")["after"]
-        need(type(count) is int and count>0 and raw["iterations_before"]==after,"native count")
+        need(type(count) is int and count>0 and type(after) is int and after>=count,"native count")
+        if missing:
+            # Only the original Job's termination and checkpoint are established here.
+            if r["returned"].get("iteration_source")=="session-v1":
+                need(len(read("iteration-output.json")["lines"])==count+1,"incomplete iteration stream")
+            out.update(classification="FLUENT_COUNTER_UNKNOWN",saved_step=after,reason="unknown reopen count")
+            return out
+        need(raw["iterations_before"]==after,"native count")
+        if limited:
+            out.update(classification="FLUENT_LIMIT_UNCONFIRMED",actual_iterations=count)
+            return out
         out.update(classification="MATCHED_RECEIPTS" if row.get("terminal_sha256") and row["state"]=="CLOSED"
                    else "RECOVERABLE_EVIDENCE_REVIEW",actual_iterations=count)
     except (ValueError,KeyError,OSError,TypeError,AttributeError) as exc:

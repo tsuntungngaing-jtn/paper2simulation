@@ -190,6 +190,31 @@ def respond(root,doc,folder,outcome_report,note,out,point,method,contract,until,
             data['iteration_review']['previous_scores']=rows[-2].get('scores')
 
     key = wf.digest([contract,note["asset"],note["submission_ns"],data])
+    cfg=doc.get("improvement",{})
+    study=("design" in note and cfg.get("trial_policy")=="response-v1"
+           and cfg.get("parameter_learning")=="study-v3" and cfg.get("research_agent",True) is True)
+    if study:
+        # Give the stricter review its own receipt identity. Historical submissions
+        # still reconstruct from the original payload, without a fresh consultation.
+        from .numerical_verification import supported
+        request=dict(data,study_protocol="Review the exact design against the observed response. "
+                     "Use a physical evidence query. Keep numerical failures out of calibration.")
+        request["observed_changes"]=[dict(point=t["point"],signed=t["residuals"])
+                                     for t in rows if "residuals" in t and supported(t)]
+        if not allow and note.get("numerical_redirect"):
+            request.update(design=note["design"],numerical_redirect=note["numerical_redirect"])
+        if out.get("decisions"):
+            if not allow:
+                previous=wf.read(Path(out["decisions"][-1]))
+            if previous.get("study_review"):
+                request["previous_hypothesis"]=dict(previous["study_review"],applied=previous["point"],
+                    actual=latest.get("residuals"),decision=latest.get("decision"),
+                    action="Check the previous prediction against actual observations, if available.")
+        new_key=wf.digest([contract,note["asset"],note["submission_ns"],request])
+        if replay and not (folder/("agent-"+new_key+".json")).exists():
+            study=False
+        else:
+            data,key=request,new_key
     cache = folder/("agent-"+key+".json")
     legacy=replay and not cache.exists() and (folder/("agent-"+old_key+".json")).is_file()
     if legacy:
@@ -268,11 +293,28 @@ def respond(root,doc,folder,outcome_report,note,out,point,method,contract,until,
         if not ((disposition=="USE_PROPOSAL" and reply["action"]=="default" and not reply["field"] and reply["value"]==0)
                 or (disposition=="ALTERNATIVE" and reply["action"]=="trial")):
             return None,"HOLD_AGENT_REVIEW"
-    if allow and "design" in note:
+    if study and (not point or note["unresolved"] or not out["best"]
+                  or not supported(out["best"]) or not supported(latest)
+                  or not (allow or note.get("numerical_redirect"))):
+        note["agent"]["review_block"]="no verified response supporting this design"
+        return None,"HOLD_AGENT_REVIEW"
+    if study or (allow and "design" in note):
         from .evidence_review import reconsider
         critique,reply = reconsider(folder,record,follow,data,until,replay,consult_case)
         note["agent"]["critique"] = critique
         note["agent"]["effective"] = reply
+        if study:
+            if reply["action"]=="hold":
+                note["agent"]["review_block"]=critique.get("error","no supported review of this point")
+                return None,"HOLD_AGENT_REVIEW"
+            answer=critique["answer"]
+            cited_source=critique["evidence"][answer["citation"]]
+            assessment={k:answer[k] for k in ("hypothesis","alternative","prediction","falsifier","next_check")}
+            assessment["evidence"]=cited_source
+            if reply["action"]=="design":
+                note["study_review"]=assessment
+                note["agent"]["applied"]=True
+                return point,method
     if reply["action"]=="trial":
         k,v = reply["field"],reply["value"]
         planned=note.get("design",{})
@@ -282,23 +324,36 @@ def respond(root,doc,folder,outcome_report,note,out,point,method,contract,until,
               and type(v) in (int,float) and math.isfinite(v)
               and fields[k]["bounds"][0]<=v<=fields[k]["bounds"][1])
         if ok and not legacy:
-            import re
-            cited={h['id'] for h in review['references'] if h.get('id') and h.get('locator')
-                   and re.search(r'(?<![A-Za-z0-9_])'+re.escape(h['id'])+r'(?![A-Za-z0-9_])',reply['reason'])}
-            overlap=cited & {h.get('id') for h in follow['hits']}
+            if study:
+                # The reviewer cites the excerpt key, not necessarily the card ID
+                # in free prose. Link that exact excerpt back to the round brief.
+                overlap={h["id"] for h in review["references"] if h.get("locator")
+                         and h.get("id")==cited_source["id"] and h["locator"]==cited_source["locator"]
+                         and h.get("source_sha256")==cited_source["source_sha256"]}
+            else:
+                import re
+                cited={h['id'] for h in review['references'] if h.get('id') and h.get('locator')
+                       and re.search(r'(?<![A-Za-z0-9_])'+re.escape(h['id'])+r'(?![A-Za-z0-9_])',reply['reason'])}
+                overlap=cited & {h.get('id') for h in follow['hits']}
             ok=review['mode']=='TEST_HYPOTHESIS' and bool(overlap)
             note['agent']['linked_evidence']=sorted(overlap)
             if not ok:note['agent']['review_block']='unverified evidence, missing input or unresolved diagnosis'
         if ok:
             candidate = dict(out["best"]["point"],**{k:v})
             ok = not any(t["point"]==candidate for t in out["history"])
+            if study:
+                ok=ok and all(candidate.get(k)==v for k,v in note.get("locked",{}).items())
         if ok:
             note["field"] = k
             if "design" in note:
                 note["changed_fields"] = [k]
             note["agent"]["applied"] = True
+            if study:
+                note["study_review"]=assessment
             return candidate,"AGENT_TRIAL"
         note["agent"]["excluded"] = "invalid, locked, out-of-range or previously evaluated"
+        if study:
+            return None,"HOLD_AGENT_REVIEW"
     if scoped and record.get("controller_decision")=="ALTERNATIVE":
         return None,"HOLD_AGENT_REVIEW"
     if not point and note["unresolved"]:

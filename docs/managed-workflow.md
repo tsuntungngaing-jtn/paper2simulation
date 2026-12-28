@@ -242,15 +242,34 @@ scientific score or new comparison. An enrolled FYP round still needs its own or
 
 ## Frozen version comparisons
 
-A host-authorized independent version experiment lives in its original project's
+A host-authorized independent version experiment defaults to the original project's
 `.paper2simu-comparisons/<experiment_id>` with a task-keyed local fyp.json.
 Its local selection is separate from a directory-keyed parent FYP enrollment.
 Keep the exact frozen case, operation, metric digest, order, model inputs and parent Job.
-A version package must match the active checkout. Never update a digest to make an
+A first launch requires the selected package to match the active checkout. Never update a digest to make an
 old grant look current. For an authorized new version, preserve the old package,
 selection and evidence, and bind the matching package to the independently selected
 unsubmitted experiment. Keep every prepared candidate bound to its parent SHA and source.
 Do not relabel a completed or ambiguous experiment.
+
+For a new, unenrolled experiment on another authorized local volume, put the task,
+build, prepared inputs and local `fyp.json` under
+`E:\data\.paper2simu-comparisons\<experiment_id>`. Set `experiment_root` to that
+absolute directory in the original project's `.paper2simu-comparisons/authorizations/<experiment_id>.json`.
+Use the absolute path to this selection in `round_evidence.selection` before freezing.
+The original project keeps the parent ledger, registry and pair lock. The host profile
+pins both locations. Reuse that profile on reconnect. A missing volume or inconsistent
+registration requires restoring access to the original evidence. Never copy a ledger,
+redirect a directory or create a replacement experiment to retry.
+
+For an already enrolled comparison with a closed baseline, the managed service
+can continue on a corrective release loaded by the original host. Use the same
+profile and enrollment digest with `workflow_run`. The original ZIP stays pinned.
+The active runtime must match its own release manifest. The new journal event
+and any new revision identify both builds under `comparison_repair`. Report
+these as mixed-version results. The original archive, owner, inputs, clock,
+prior decisions and scientific vetoes still apply. This does not authorize
+a fresh launch on a different build or an extension.
 
 Use `python scripts/case_flow.py compare TASK` to check the original grant.
 COMPARISON_READY has no clock. With execution authority, use one route:

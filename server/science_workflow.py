@@ -569,6 +569,7 @@ def run(path, execute=False, built=False, *, supplement=None):
             native.get("saved"),
             native.get("readback"),
             native.get("save_receipt_present"),
+            *([{"counter_reopen":owner.recorded_counter}] if getattr(owner,"recorded_counter",None) else []),
         ],
         "",
     )
@@ -736,7 +737,10 @@ def continue_authorized(path, report, execute):
     result = improve(path, True)
     fields=("state","new_submissions","best","reason","deadline_ns","agent_request","decisions","agent_calls","research_failure","research_summary","next_review","estimated_with_reserve_s","trial_basis",
             "control_review","read_only_recheck","actions","policy_calls")
-    if result.get("verification") or result.get("state")=="TIMEOUT":
+    if result.get("scheme_exclusions"):
+        fields+=("scheme_exclusions",)
+    if result.get("verification") or result.get("state")=="TIMEOUT" or (
+            doc.get("improvement",{}).get("parameter_learning")=="study-v3" and result.get("decisions")):
         fields+=("verification","verification_progress","history")
     if result.get("state")=="TIMEOUT":
         fields+=("proposal",)

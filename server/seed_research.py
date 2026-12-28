@@ -41,8 +41,14 @@ def eligible(doc, report, note, history):
     # Opaque native seeds have no known parameter vector. Never fit them as the
     # baseline or repeat their domain without a verified coordinate.
     opaque = {t["method"] for t in history[1:] if not t["point"]}
-    known = [t for t in history if t["point"] and "residuals" in t]
-    anchor = min(known, key=lambda t:float(t["objective"]))["point"]
+    from .assumption_search import retain
+    retained=None
+    for t in history:
+        if t["point"] and "residuals" in t and retain(retained,t):
+            retained=t
+    if not retained:
+        return {},initial,"Verify a measured, mapped response before fitting"
+    anchor = retained["point"]
     locked = note["locked"]
     fixes = [k for k,v in locked.items() if anchor[k]!=v]
     if len(fixes)>1:
@@ -88,8 +94,6 @@ def select(answer, payload, history, cfg):
         gap=float(cfg.get("resolution",{}).get(k,0))
         if not math.isfinite(gap) or gap<0:
             raise ValueError("invalid field resolution")
-        if cfg.get("evidence_pivot") is True and f["action"]=="ASSUMPTION":
-            gap=max(gap,.01*(hi-lo))
         if (point==payload["anchor"] or any(t["point"] and
                 all(t["point"][j]==x for j,x in point.items() if j!=k) and
                 (t["point"][k]==v or abs(t["point"][k]-v)<gap) for t in history)):
@@ -101,6 +105,7 @@ def select(answer, payload, history, cfg):
 
 def sensitivity(fields, anchor, history):
     """Conditional one-axis advice. Normalize with the frozen scoring tolerance."""
+    from .numerical_verification import supported
     result={}
     for k,f in fields.items():
         if f["action"]!="ASSUMPTION" or f["unit"]=="category":
@@ -108,7 +113,7 @@ def sensitivity(fields, anchor, history):
         rows=[]
         for t in history:
             point=t["point"]
-            if (t["decision"] not in ("KEEP","REVERT") or not point or "residuals" not in t
+            if (not supported(t) or t["decision"] not in ("KEEP","REVERT") or not point or "residuals" not in t
                     or set(point)!=set(anchor) or any(point[j]!=v for j,v in anchor.items() if j!=k)):
                 continue
             rows.append(dict(id=t["asset"],x={k:point[k]},y=t["residuals"]))
@@ -207,6 +212,16 @@ def propose(root, folder, doc, report, out, contract, base, replay, budget, plan
                 next_check="Verify locks, measurement scope, alternative mechanisms and available builders",
                 rejected=[], blocker=payload["blocked"] or "No remaining supported adjustable mechanism")
             return dict(point=None,method="NO_BOUND_TRIAL")
+    if pivot or physics:
+        payload["resolution"]=cfg.get("resolution",{})
+        if replay and not (folder/("seed-research-"+wf.digest([contract,payload])+".json")).is_file():
+            # Only reconstruct the selection recorded by the previous controller.
+            resolution=dict(payload.pop("resolution"))
+            for k,f in payload["eligible"].items():
+                if f["action"]=="ASSUMPTION":
+                    lo,hi=f["bounds"]
+                    resolution[k]=max(float(resolution.get(k,0)),.01*(hi-lo))
+            cfg=dict(cfg,resolution=resolution)
     key=wf.digest([contract,payload])
     cache=folder/("seed-research-"+key+".json")
     if cache.exists():

@@ -12,7 +12,7 @@ import time
 if __name__ == "__main__":
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 
-from server import fyp_managed as queue, science_workflow as wf
+from server import campaign, fyp_managed as queue, local_cases, science_workflow as wf, workflow_progress as progress
 from server.fyp_legacy import direct, require, sha
 
 
@@ -24,6 +24,7 @@ def selection(profiles):
         profile = direct(Path(profile).absolute())
         require(sha(profile)==digest, "changed host registration")
         cfg = wf.read(profile)
+        require("comparison_fyp_sha256" not in cfg, "mixed queue types")
         root = Path(cfg["root"])
         register = direct(queue.register(root))
         require(cfg["fyp_sha256"]==sha(register) and file in (None,register)
@@ -35,6 +36,95 @@ def selection(profiles):
     require(entries.keys()==cases.keys() and all(entries[k][2]==v["operation_id"]
             for k,v in cases.items()), "supply exactly the frozen case registrations")
     return file, pin, cases, entries
+
+
+def comparison_selection(profiles):
+    """Independent grants have no common register. Keep the host's frozen order."""
+    entries = {}
+    roots, operations = set(), set()
+    first_paper=None
+    observed_only=set()
+    for path,digest in profiles:
+        profile=direct(Path(path).absolute())
+        require(sha(profile)==digest, "changed host registration")
+        cfg=wf.read(profile)
+        if not entries and "comparison_fyp_sha256" not in cfg:
+            return None
+        require("comparison_fyp_sha256" in cfg and "fyp_sha256" not in cfg, "mixed queue types")
+        root=Path(cfg["root"])
+        paper,name,op=local_cases.identity(cfg)
+        require(first_paper in (None,paper) and name not in entries
+                and root not in roots and op not in operations, "mixed or duplicate comparison")
+        first_paper=paper
+        require(sha(direct(root/"fyp.json"))==cfg["comparison_fyp_sha256"],"changed comparison register")
+        if entries and (root/".paper2simu-local"/"cases.sqlite3").exists() and campaign.ledger_rows(root/cfg["task"]):
+            # A later reservation means every predecessor must already be closed.
+            observed_only=set(entries)
+        entries[name]=(profile,digest,cfg["operation_id"])
+        roots.add(root)
+        operations.add(op)
+    return (entries,observed_only) if entries else None
+
+
+def comparison_closed(profile,digest,operation,result):
+    """Only advance on the same local FYP commit and native terminal audited by MCP."""
+    from server.fyp_legacy import terminal
+    require(sha(profile)==digest,"changed host registration")
+    cfg=wf.read(profile)
+    root=Path(cfg["root"])
+    if "comparison_location" in cfg:
+        from server import version_comparison as vc
+        loc=cfg["comparison_location"]
+        home=Path(loc["selection"]).parent.parent
+        record=wf.read(direct(home/"registry"/vc._pair(cfg)/(root.name+".json")))
+        require(record["location"]==loc and record["workflow_owner"]==digest
+                and vc.record_root(home,record)==root,"changed external comparison")
+    file=direct(root/"fyp.json")
+    require(sha(file)==cfg["comparison_fyp_sha256"],"changed comparison register")
+    frozen=wf.read(file)
+    pin=wf.digest([list(frozen["cases"]),frozen])
+    with closing(sqlite3.connect(direct(root/".fyp.sqlite3").as_uri()+"?mode=ro",uri=True)) as db:
+        latest={}
+        for stamp,name,raw in db.execute("SELECT pin,name,event FROM journal ORDER BY rowid"):
+            require(stamp==pin and name in frozen["cases"],"foreign local journal")
+            latest[name]=wf.decode(raw)
+    require(latest.keys()==frozen["cases"].keys() and all(e.get("complete") is True for e in latest.values())
+            and result.get("workflow_complete") is True,"incomplete comparison register")
+    event=latest[cfg["task"]]
+    rows=campaign.ledger_rows(root/cfg["task"])
+    request=result.get("request") or {}
+    if rows and (rows[0].get("readback") or {}).get("iteration_evidence")=="UNKNOWN":
+        proof=(request.get("observation") or {}).get("counter_reopen")
+        require(proof and ((proof["state"]=="NEEDED" and not event.get("counter_reopen"))
+                or event.get("counter_reopen")==proof)
+                and (event["action"]=="EXPIRED_UNMET" or proof["state"]=="MEASURED_ZERO"),
+                "unverified counter outcome")
+    require(rows and local_cases.identity(rows[0])==local_cases.identity(cfg)
+            and request.get("enrollment")==digest==event.get("owner")
+            and request.get("ledger")==wf.digest(rows)==event.get("ledger",request.get("ledger"))
+            and event["operation"]==rows[-1]["operation_id"]
+            and cfg["operation_id"]==operation and request["state"]==result["state"]==event["action"]
+            and event["action"] in ("PASS","CONDITIONAL_PASS","EXPIRED_UNMET")
+            and event["first_submit_ns"]==rows[0]["first_submit_ns"]
+            and event["deadline_ns"]==rows[0]["deadline_ns"]==event["first_submit_ns"]+local_cases.FOUR_HOURS_NS
+            and (time.time_ns()>=event["deadline_ns"] and not event["physical_pass"] if event["action"]=="EXPIRED_UNMET"
+                 else event["physical_pass"] is True and event["terminal"]=="CLOSED")
+            and event["terminal"]==rows[-1]["state"] and all(r["active_at_close"]==0
+                and r["workflow_owner"]==digest and r["state"] in ("CLOSED","FAILED","TIMEOUT") for r in rows),
+            "comparison request, native outcome or owner changed")
+    if rows[-1]["state"]!="CLOSED":
+        terminal(rows[-1],root/".paper2simu-local",None,time.time_ns(),managed_failure=True)
+
+
+async def comparison_result(entry, *, status_only=False):
+    result=await invoke(*entry,status_only=True) if status_only else await invoke(*entry)
+    if result.get("case_complete") or result.get("workflow_complete"):
+        try:
+            require(result.get("case_complete") is True,"incomplete comparison case")
+            comparison_closed(*entry,result)
+        except (KeyError,TypeError,ValueError,OSError,sqlite3.Error) as exc:
+            return dict(state="HOLD_RECONCILE",reason=str(exc),case_complete=False)
+    return result
 
 
 def head(file,pin,cases,entries,archived=None):
@@ -89,6 +179,8 @@ async def invoke(profile,digest,operation,*,history_output=None,status_only=Fals
         if status_only or status["state"] in ("RUNNING","PREPARING") or (
                 status["state"]=="HOLD_RECONCILE" and status.get("observation",{}).get("reconciliation")):
             return status
+        if status.get("case_complete") and "comparison_fyp_sha256" in wf.read(profile):
+            return status
         result = await call("workflow_run")
         while result["state"] in ("QUEUED_ONLY","IN_PROGRESS","RUNNING","PREPARING"):
             await asyncio.sleep(1)
@@ -97,6 +189,18 @@ async def invoke(profile,digest,operation,*,history_output=None,status_only=Fals
 
 
 async def observe_queue(profiles):
+    comparisons=comparison_selection(profiles)
+    if comparisons:
+        observations={}
+        entries,observed_only=comparisons
+        for name,entry in entries.items():
+            result=await comparison_result(entry,status_only=True)
+            if name in observed_only and not result.get("case_complete"):
+                result=dict(result,state="HOLD_RECONCILE",reason="later comparison already reserved")
+            observations[name]={k:result.get(k) for k in
+                ("state","reason","case_complete","workflow_complete","next_action","observation","scientific_pass")}
+        current=next((k for k,v in observations.items() if not v["case_complete"]),None)
+        return dict(head=current,cases=observations,execution_performed=False)
     file,pin,cases,entries=selection(profiles)
     archived=set()
     current=head(file,pin,cases,entries,archived)
@@ -114,23 +218,23 @@ async def observe_queue(profiles):
 
 
 async def supervise(profiles, *, once=False):
-    # A comparison has its own local task-keyed journal, never a parent
-    # directory enrollment. Its dispatcher alone decides the frozen head.
-    comparison = False
-    if len(profiles)==1:
-        path, digest=profiles[0]
-        profile=direct(Path(path).absolute())
-        require(sha(profile)==digest, "changed host registration")
-        cfg=wf.read(profile)
-        comparison="comparison_fyp_sha256" in cfg
+    comparison=comparison_selection(profiles)
+    notified=None
     if comparison:
-        name=cfg["task"]
-        entries={name:(profile,digest,cfg["operation_id"])}
+        entries,observed_only=comparison
+        pending=iter(entries)
+        name=next(pending)
     else:
         spec=selection(profiles)
         entries=spec[-1]
     while comparison or (name := head(*spec)) is not None:
-        result = await invoke(*entries[name])
+        began=time.time_ns()
+        if comparison:
+            result=await comparison_result(entries[name],status_only=name in observed_only)
+            if name in observed_only and not result.get("case_complete"):
+                result=dict(result,state="HOLD_RECONCILE",reason="later comparison already reserved")
+        else:
+            result=await invoke(*entries[name])
         control = result.get("control") or (result.get("request") or {}).get("control",{})
         if result["state"]=="HOLD_RECONCILE":
             control={}
@@ -138,21 +242,42 @@ async def supervise(profiles, *, once=False):
                              reason=result.get("reason") or control.get("reason"),
                              deadline_ns=control.get("deadline_ns"))),flush=True)
         if comparison and result.get("case_complete"):
-            return 0 if result.get("workflow_complete") else 3
+            name=next(pending,None)
+            if name is None:
+                return 0
+            continue
         if not comparison and head(*spec)!=name:
             continue
         if once:
             return 3
+        if comparison and control.get("step")=="REOPEN_COUNTER":
+            # Explicitly re-enter the same durable registration, never resubmit its baseline.
+            if notified==(name,"REOPEN_COUNTER") or not control.get("deadline_ns") or began>=control["deadline_ns"]:
+                return 3
+            notified=(name,"REOPEN_COUNTER")
+            continue
         if result["state"] in ("RUNNING","PREPARING"):
             await asyncio.sleep(5)
             continue
         deadline = control.get("deadline_ns")
-        if control.get("step") not in ("HOLD_EVIDENCE","HOLD_BUDGET") or not deadline:
+        watch=comparison and control.get("step") in ("HOLD_EVIDENCE","HOLD_BUDGET","REDIAGNOSE",
+                                                    "RECOVER_RESEARCH_TOOL")
+        if not deadline or (not watch and control.get("step") not in ("HOLD_EVIDENCE","HOLD_BUDGET")):
             return 3
-        if time.time_ns()>=deadline:
+        if began>=deadline or (time.time_ns()>=deadline and not comparison):
             return 3
+        if watch:
+            cfg=wf.read(entries[name][0])
+            task=Path(cfg["root"])/cfg["task"]
+            record=result.get("request") or {}
+            evidence=record["evidence_key"] if "evidence_key" in record else progress.evidence_key(task)
         # No mutex, licence or worker held. No repeated diagnoses or new clock.
         while time.time_ns()<deadline and (comparison or head(*spec)==name):
+            if watch:
+                observed=progress.evidence_key(task)
+                if observed!=evidence and notified!=(name,observed):
+                    notified=(name,observed)
+                    break
             await asyncio.sleep(min(60,max(0,(deadline-time.time_ns())/1e9)))
     return 0
 

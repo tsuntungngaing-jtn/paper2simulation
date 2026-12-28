@@ -58,6 +58,161 @@ def review(d,r,e):
     return nv.assess(d,r,e,science_review.evaluate(d["metrics"],r))
 
 
+@pytest.mark.parametrize("fault",["none","parent","used","veto","experiment","qoi","series","axis",
+    "foreign","unverified","conflict","missing","resolved","physical","changed","invalid"])
+def test_review_sibling_does_not_inherit_a_certificate(fault):
+    from server import science_workflow as wf
+    address="accuracy/bulk/wall"
+    item=dict(sha256="wall",domain="numerics",parent_sha256="grid")
+    proposal=dict(veto=False,qoi="bulk",axis="wall_mesh",addresses=address,hypothesis="wall gradient",
+        alternative="iteration drift",prediction="rise",falsifier="fall",source="slab",review="fixture")
+    spec=dict(axis="wall_mesh",series=["grid","wall"])
+    plan=dict(veto=False,experiments=dict(wall=proposal),accuracy=dict(bulk=dict(wall=spec)))
+    if fault=="parent": item["parent_sha256"]="other"
+    if fault=="veto": plan["veto"]=True
+    if fault=="experiment": proposal["veto"]=True
+    if fault=="qoi": proposal["qoi"]="pressure"
+    if fault=="series": spec["series"]=["grid","solver","wall"]
+    if fault=="axis": spec["axis"]="solver"
+    if fault=="physical": item["domain"]="material"
+    def row(asset):
+        v=dict(asset=asset,reopen="VERIFIED",status=nv.UNKNOWN,checks={},sample=dict(asset=asset),
+               binding=dict(verification=wf.digest(plan),identity=["paper","case","op"],solver="comsol"))
+        return dict(asset=asset,decision="VERIFY",verification=v)
+    history=[row("grid"),row("wall" if fault=="used" else "solver")]
+    first,last=[h["verification"] for h in history]
+    if fault!="missing":
+        first["checks"][address]=dict(status=nv.UNKNOWN,axis="wall_mesh")
+    if fault=="resolved": last["checks"][address]=dict(status=nv.SUPPORTED)
+    if fault=="foreign": last["binding"]["identity"][-1]="other"
+    if fault=="unverified": last["reopen"]="NOT_RUN"
+    if fault=="conflict": last["status"]=nv.CONFLICT
+    if fault=="changed": proposal["review"]="different review"
+    if fault=="invalid": history[-1]["decision"]="INVALID"
+    before=wf.digest(history)
+    assert not nv.permitted(plan,"wall",item,{},history=history)
+    assert nv.permitted({},"wall",item,None,history=history)
+    assert not nv.permitted(plan,"wall",item,last)
+    assert nv.permitted(plan,"wall",item,last,history=history)==(fault=="none")
+    assert wf.digest(history)==before and not nv.supported(history[-1])
+
+
+@pytest.mark.parametrize("scenario",[
+    "first","solver","time","space","wall_mesh","local_mesh",
+    "sampling","quadrature","geometry","material","physical","parent","used","foreign","unknown",
+    "score","sample","source","origin","review","veto","case-veto","qoi","series","axis",
+    "missing-build","fixed","settings","changed-grid","unchanged-grid"])
+def test_prepared_limit_is_reviewable_without_inventing_a_control(scenario):
+    axis=scenario if scenario in nv.AXES else "solver"
+    if scenario=="unchanged-grid": axis="space"
+    plan=slab("base","tried","next")
+    if axis=="time": plan["regime"]="transient conduction"
+    item=dict(sha256="next",parent_sha256="base",domain="numerics",origin="NEW_FROM_PAPER",
+              source="synthetic conduction study")
+    proposal=dict(axis=axis,qoi="bulk",addresses="accuracy/bulk/test",veto=False,domain="numerics",
+        hypothesis="unresolved iteration",alternative="poor conditioning",prediction="residual decay",
+        falsifier="residual stagnation",source=item["source"],review="independent fixture")
+    plan["experiments"]={"next":proposal}
+    spec=plan["accuracy"]["bulk"]["test"]=dict(axis=axis,series=["base","next"])
+    child=plan["builds"]["next"]
+    if axis in ("solver","time") or scenario=="unchanged-grid": child["mesh"]=plan["builds"]["base"]["mesh"]
+    if scenario=="changed-grid": child["mesh"]="different"
+    if scenario=="missing-build": plan["builds"].pop("next")
+    if scenario=="fixed": child["fixed"]="different material"
+    if scenario=="settings": child["settings"]["cold"]["value"]=92
+    if scenario=="physical": item["domain"]="material"
+    if scenario=="parent": item["parent_sha256"]="other"
+    if scenario=="source": item["source"]=""
+    if scenario=="origin": item["origin"]="HISTORICAL"
+    if scenario=="review": proposal.pop("review")
+    if scenario=="veto": proposal["veto"]=True
+    if scenario=="case-veto": plan["veto"]=True
+    if scenario=="qoi": proposal["qoi"]="other"
+    if scenario=="series": spec["series"]=["other","next"]
+    if scenario=="axis": spec["axis"]="space"
+    def capped(asset,pid):
+        events=dict(job_key=["host","paper","case","op","fluent",pid,123+pid,asset],
+            save="VERIFIED",reopen="VERIFIED",termination="LIMIT_UNCONFIRMED",actual_iterations=1000,
+            iteration_source="session-v1",reopen_iterations="MEASURED_ZERO")
+        verification=dict(asset=asset,status=nv.UNKNOWN,reopen="VERIFIED",checks={},termination=events["termination"])
+        return dict(asset=asset,events=events,decision="INVALID",reason=events["termination"],verification=verification)
+    history=[capped("base",1)]
+    if scenario!="first": history.append(capped("next" if scenario=="used" else "tried",2))
+    if scenario=="foreign": history[-1]["events"]["job_key"][3]="other"
+    if scenario=="unknown": history[0]["events"]["reopen_iterations"]="UNKNOWN"
+    if scenario=="score": history[0]["residuals"]={"bulk":0}
+    if scenario=="sample": history[0]["verification"]["sample"]=dict(asset="base")
+    before=wf.digest(history)
+    evidence=history[-1]["verification"]
+    assert not nv.permitted(plan,"next",item,evidence,history=history)
+    allowed=scenario in ("first","solver","time","space","wall_mesh","local_mesh")
+    assert not nv.permitted(plan,"next",item,evidence,history=history,prepared_metrics=("pressure",))
+    assert nv.permitted(plan,"next",item,evidence,history=history,prepared_metrics=("bulk",))==allowed
+    assert wf.digest(history)==before and not nv.supported(history[-1])
+
+
+@pytest.mark.parametrize("fault",["none","veto","hold","no-source","changed","mesh","input","fixed","series",
+    "operation","job","terminal","sample","reopen","conflict","used","same-check","later-limit","cost"])
+def test_mixed_limit_independent_review_only(fault):
+    from server import next_review
+    plan=slab("parent","wall","solver")
+    child=plan["builds"]["solver"]
+    child["mesh"]=plan["builds"]["parent"]["mesh"]
+    spec=dict(axis="solver",series=["parent","solver"])
+    plan["accuracy"]["bulk"]["iteration"]=spec
+    corrections=[]
+    plan["experiments"]={}
+    for asset,domain,address in (("solver","numerics","accuracy/bulk/iteration"),
+                                   ("solid","material","condition/solid"),("path","geometry","condition/path")):
+        corrections.append(dict(sha256=asset,domain=domain,parent_sha256="parent",origin="NEW_FROM_PAPER",source="fixture"))
+        plan["experiments"][asset]=dict(axis="solver" if asset=="solver" else domain,domain=domain,qoi="bulk",
+            addresses=address,veto=False,hypothesis="conditioning",alternative="spatial bias",
+            prediction="residuals decrease",falsifier="persistent oscillations",review="independent",source="fixture")
+    cfg=dict(corrections=corrections,trial_policy="response-v1",research_agent=True)
+    doc=dict(metrics={"bulk":{}},numerical_verification=plan,improvement=cfg)
+    if fault=="no-source": corrections[0]["source"]=""
+    if fault=="fixed": child["fixed"]="other"
+    if fault=="mesh": child["mesh"]="other"
+    if fault=="input": child["settings"]["cold"]["value"]=80
+    if fault=="series": spec["series"].insert(1,"wall")
+    def attempt(asset,pid,limited=True):
+        job=["host","PAPER","Case","op","fluent",pid,pid+10,asset]
+        term="LIMIT_UNCONFIRMED" if limited else "CONVERGED"
+        events=dict(job_key=job,save="VERIFIED",reopen="VERIFIED",reopen_iterations="MEASURED_ZERO",
+                    iteration_source="session-v1",termination=term,actual_iterations=1000 if limited else 201)
+        v=dict(status=nv.UNKNOWN,checks={},asset=asset,reopen="VERIFIED",termination=term)
+        row=dict(asset=asset,decision="INVALID" if limited else "VERIFY",events=events,verification=v)
+        if limited:
+            return dict(row,reason=term)
+        binding=dict(identity=["paper","case","op"],solver="fluent",verification=wf.digest(plan),job=job,terminal="sealed")
+        v.update(binding=binding,sample=dict(binding=deepcopy(binding),asset=asset,values={"bulk":116.2},comparable=False))
+        return row
+    history=[attempt("parent",1),attempt("damping",2),attempt("wall",3,False)]
+    v=history[-1]["verification"]
+    if fault=="operation": v["binding"]["identity"][-1]="foreign"
+    if fault=="job": history[-1]["events"]["job_key"][3]="foreign"
+    if fault=="terminal": v["binding"].pop("terminal")
+    if fault=="sample": v["sample"]["asset"]="parent"
+    if fault=="reopen": history[-1]["events"]["reopen_iterations"]="UNKNOWN"
+    if fault=="conflict": v["status"]=nv.CONFLICT
+    if fault=="changed": plan["review"]="changed"
+    if fault=="same-check": v["checks"]["accuracy/bulk/iteration"]=dict(status=nv.SUPPORTED)
+    if fault=="used": history.append(attempt("solver",4))
+    if fault=="later-limit": history.append(attempt("another",4))
+    vetoes={"case":{}} if fault=="hold" else {"solver":{}} if fault=="veto" else {}
+    before=wf.digest(history)
+    untried=next_review.untried(doc,history,vetoes)
+    assert {h for h,t in untried.items() if t["eligible_for_review"]}==(
+        {"solver"} if fault in ("none","later-limit","cost") else set())
+    for h in ("solid","path"):
+        assert not untried[h]["eligible_for_review"]
+        assert untried[h]["diagnostic_only"]==(fault in ("none","cost","veto","fixed","input","mesh","no-source","series","same-check"))
+    if fault=="cost":
+        cfg["trial_costs"]=dict(solver=dict(elapsed_s=42,source="mock",prediction="fall",falsifier="rise"))
+        assert not next_review.prepared_choices(cfg,{"solver":(0,corrections[0],{})},[],history,[],42*10**9,1,0)
+    assert wf.digest(history)==before and not history[0]["verification"].get("sample")
+
+
 @pytest.mark.parametrize("solver",["comsol","fluent"])
 def test_analytic_slab(solver):
     doc,row,events=fixture(solver)

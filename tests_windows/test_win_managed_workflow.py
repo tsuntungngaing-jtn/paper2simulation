@@ -4,7 +4,7 @@ from test_managed_workflow import (
 )
 
 
-@pytest.mark.parametrize("legacy",[False,True,"reboot","close","closed_after_release","explicit","archive"])
+@pytest.mark.parametrize("legacy",[False,True,"reboot","close","closed_after_release","explicit","archive","prepared"])
 def test_loop(tmp_path,monkeypatch,request,legacy):
     if legacy=="archive":
         import os
@@ -17,6 +17,35 @@ def test_loop(tmp_path,monkeypatch,request,legacy):
     request.addfinalizer(t.doCleanups)
     root=t.f.root
     t.doc["improvement"]["trial_policy"]="response-v1"
+    prepared=legacy=="prepared"
+    if prepared:
+        from server import research_agent
+        legacy=False
+        pool=[]
+        experiments={}
+        calls=[]
+        def consult(payload,until,**kw):
+            if "options" not in payload:
+                return dict.fromkeys(kw["schema"]["required"],"synthetic")
+            calls.append(payload["role"])
+            if payload["role"]=="review":
+                return dict(asset=payload["proposal"]["asset"],decision="ACCEPT",reason="fixture")
+            return dict(asset=list(payload["options"])[-1],hypothesis="unresolved gradient",
+                alternative="incomplete iteration",evidence="test slab",prediction="peak rises",
+                falsifier="peak falls",next_check="integrated flux")
+        monkeypatch.setattr(research_agent,"consult",consult)
+        for i,axis in enumerate(("space","solver")):
+            recipe=root/("trial%d.java"%i)
+            recipe.write_bytes(t.recipe.read_bytes().replace(b"0.4",str(.5+.1*i).encode()))
+            stamp=m.sha(recipe)
+            pool.append(dict(sha256=stamp,recipe=recipe.name,domain="numerics",origin="NEW_FROM_PAPER",
+                             parent_sha256=m.sha(t.recipe),source="fixture"))
+            experiments[stamp]=dict(axis=axis,addresses="condition/peak",hypothesis="wall gradient",
+                alternative="iterative error",prediction="peak rises",falsifier="peak falls",
+                source="synthetic slab",review="independent fixture",veto=False)
+        t.doc["improvement"].update(max_revisions="until_deadline",research_agent=True,corrections=pool)
+        t.doc["numerical_verification"]=dict(equations=["energy"],regime="steady conduction",
+            required_observations=["peak"],review="fixture",veto=False,experiments=experiments)
     t.doc["ordinary_recovery"]=not legacy
     t.doc["revision"]["stop_receipt"]="stop-drill/stop.json"
     t.task.write_text(json.dumps(t.doc))
@@ -177,6 +206,17 @@ time.sleep(60)
     assert "QUEUED_ONLY" in str(asyncio.run(api.call_tool("workflow_run",args)))
     assert service.call("a",key,True)["state"]!="QUEUED_ONLY"
     result=service.future.result()
+    if prepared:
+        rows=m.campaign.ledger_rows(t.task)
+        assert len(rows)==3,result
+        assert calls==["propose","review"]*2
+        assert [r["input_sha256"] for r in rows[1:]]==[p["sha256"] for p in reversed(pool)]
+        assert len({r["deadline_ns"] for r in rows})==1
+        assert all(r["independent_pid"] and not r["active_at_close"] for r in rows)
+        assert result["correction"]["state"]=="DIAGNOSE" and not result["correction"]["best"]
+        service.work("a")
+        assert len(m.campaign.ledger_rows(t.task))==3 and len(calls)==4
+        return
     assert result["state"]=="CONDITIONAL_PASS",result
     rows=m.campaign.ledger_rows(t.task)
     if legacy=="reboot":
