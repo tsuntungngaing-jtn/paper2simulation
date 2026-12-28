@@ -63,7 +63,7 @@ def comparison_selection(profiles):
         entries[name]=(profile,digest,cfg["operation_id"])
         roots.add(root)
         operations.add(op)
-    return entries,observed_only
+    return (entries,observed_only) if entries else None
 
 
 def comparison_closed(profile,digest,operation,result):
