@@ -1,23 +1,26 @@
 """Actual MCP/Windows Job/SQLite path. Synthetic vendor, reader and reviewers only."""
 import asyncio
+from hashlib import sha256
 import json
 from pathlib import Path
 import sys
 import tempfile
 
 import pytest
-from server import c3_research, java_study_stop, rng_native
+from server import c3_research, java_study_stop, managed_job, rng_native
 from test_case_revision import synthetic_stop
 from test_discovery import WALL
 from test_fyp_migration import put, queue
-from test_managed_workflow import CHILD, READER, m, fx
+from test_managed_workflow import CHILD, DRILL, READER, m, fx
 from test_rng_native import reviewed
 from test_rng_research import channel, reply
 
 
-@pytest.mark.parametrize("mode", ["legacy","current","veto","changed","no-drill","failure"])
+@pytest.mark.parametrize("mode", ["legacy","current","veto","changed","no-drill","failure",
+                                  "omitted","omitted-veto","omitted-no-drill","omitted-zero","denied"])
 def test_managed_rng_failed_baseline(tmp_path, monkeypatch, request, mode):
-    legacy, veto = mode=="legacy", mode=="veto"
+    legacy, veto = mode=="legacy", mode in ("veto","omitted-veto")
+    supplement = mode.startswith("omitted") or mode=="denied"
     parent = tmp_path / "round"
     parent.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(parent))
@@ -38,13 +41,22 @@ def test_managed_rng_failed_baseline(tmp_path, monkeypatch, request, mode):
                                   research_agent=True, max_revisions="until_deadline"),
                  metrics=dict(bulk=dict(reference=300, unit="K", definition="mean", source="fixture")))
     t.doc["revision"]["stop_receipt"] = "stop-drill/stop.json"
+    if mode=="denied":
+        t.doc["revision"]["authorized"] = False
+    elif supplement:
+        del t.doc["revision"]
+        del t.doc["ordinary_recovery"]
+        if mode=="omitted-zero":
+            t.doc["improvement"]["max_revisions"]=0
     t.recipe.write_text(rng_native.render(params))
     t.f.write(dict(case_id="channel", operation_id="recover", recipe=t.recipe.name, root=str(root), viscous="rng-ke"))
     t.proof["route"] = str(root)
     put(t.task, t.doc)
 
-    def drill(*args, **kwargs):
-        base, = m.lc.run(t.f.path, status=True)
+    def drill(task):
+        base, = m.campaign.ledger_rows(task)
+        managed_job.check_drill(task, base)
+        assert not veto and any("intervention" in c for c in calls)
         folder = root / "stop-drill"
         folder.mkdir()
         synthetic_stop(folder, base, t.proof)
@@ -60,7 +72,8 @@ def test_managed_rng_failed_baseline(tmp_path, monkeypatch, request, mode):
 
     monkeypatch.setattr(c3_research.r4.agent, "consult", consult)
     monkeypatch.setattr(m, "boot_marker", lambda: dict(record=7, started_ns=1))
-    monkeypatch.setattr(java_study_stop, "ensure", drill)
+    if mode!="omitted":
+        monkeypatch.setattr(java_study_stop, "ensure", drill)
     monkeypatch.setattr(m.standalone, "discover", lambda path: root)
     monkeypatch.setattr(m.standalone, "version", lambda path: (6, 3, 0, 0))
     script = CHILD[:CHILD.index("v=float(")] + '''
@@ -76,7 +89,8 @@ sys.exit(1)
         script=script.replace('if "NativeComsol.configureStationary" not in source:', 'if True:')
     cmd = [sys.executable, "-I", "-B", "-c", script, str(fx.fx.ROOT),
            fx.fx.JAVA.replace("mean_temperature_K", "bulk"), READER.replace("mean_temperature_K", "bulk")]
-    monkeypatch.setattr(m.lc, "command", lambda mode: cmd)
+    monkeypatch.setattr(m.lc, "command", lambda action: cmd if action=="independent" else
+                        [sys._base_executable, "-I", "-c", DRILL])
     case = dict(directory=root.name, case_id="channel", operation_id="recover", task=t.task.name,
                 task_sha256=m.sha(t.task), admission="first-managed-v1", never_submitted=True,
                 reference=dict(case_id="channel", source="fixture", metrics_sha256=m.wf.digest(t.doc["metrics"])))
@@ -84,11 +98,12 @@ sys.exit(1)
     put(selection, dict(root=str(parent), authorized=True, authorization_ref="synthetic", host=m.socket.gethostname(),
                         governance="personal-v1", round_id="fresh", paper="paper", paper_sha256=m.sha(root/"paper.txt"),
                         selected=[case]))
-    (filename, pin), = queue.prepare(selection, m.sha(selection), profiles=tmp_path / "profiles", drill=mode!="no-drill")
+    (filename, pin), = queue.prepare(selection, m.sha(selection), profiles=tmp_path / "profiles",
+                                     drill=not supplement and mode!="no-drill")
     profile = Path(filename)
 
-    def connect():
-        service = m.Service(profile, pin)
+    def connect(**options):
+        service = m.Service(profile, pin, **options)
         request.addfinalizer(service.close)
         api = m.create(service)
 
@@ -99,6 +114,12 @@ sys.exit(1)
 
     service, call = connect()
     assert asyncio.run(call("workflow_status"))["state"] == "NO_MANAGED_REQUEST"
+    if mode=="omitted":
+        fresh, run=connect(rng_recovery=("0"*64,"1"*64,"synthetic"),rng_stop_drill=True)
+        assert asyncio.run(run("workflow_run"))["state"]=="QUEUED_ONLY"
+        assert fresh.future.result(timeout=60)["state"]=="HOLD_RECONCILE"
+        fresh.disconnect()
+        assert not m.campaign.ledger_rows(t.task)
     observe = queue.observe
 
     def old_observe(owner, rows):
@@ -126,13 +147,44 @@ sys.exit(1)
     if mode=="changed":
         (java/"native.log").write_text("unrelated license error")
     service.disconnect()
-    service, call = connect()
+    options = {}
+    if supplement:
+        original, run = connect()
+        assert asyncio.run(run("workflow_run"))["state"] == "QUEUED_ONLY"
+        missing = original.future.result(timeout=60)
+        original.disconnect()
+        assert missing["native"]["reason"] == missing["control"]["reason"] == "NO_REVISION_GRANT"
+        assert missing["request"]["correction"] is None and m.campaign.ledger_rows(t.task)==[base]
+        assert not calls and not (root/"stop-drill").exists()
+        assert m.wf.read(profile)["allow_stop_drill"] is False
+        terminal = base["terminal_sha256"]
+        candidate = sha256(rng_native.render(dict(params,stationary="coupled")).encode()).hexdigest()
+        options = dict(rng_recovery=(terminal,candidate,"synthetic"), rng_stop_drill=mode!="omitted-no-drill")
+        if mode=="omitted":
+            for bad in [(terminal,candidate,"other"), (terminal,"0"*64,"synthetic"), ("0"*64,candidate,"synthetic")]:
+                blocked, run = connect(rng_recovery=bad, rng_stop_drill=True)
+                assert asyncio.run(run("workflow_run"))["state"] == "QUEUED_ONLY"
+                refused = blocked.future.result(timeout=60)
+                blocked.disconnect()
+                assert refused["state"] in ("HOLD_RECONCILE","RECOVER_NUMERICS"), refused
+                assert m.campaign.ledger_rows(t.task) == [base] and not calls and not (root/"stop-drill").exists()
+    service, call = connect(**options)
     observed = asyncio.run(call("workflow_status"))
     assert not observed["case_complete"] and not result.get("scientific_pass"), result
     assert asyncio.run(call("workflow_run"))["state"] == "QUEUED_ONLY"
     again = service.future.result(timeout=60)
     rows = m.campaign.ledger_rows(t.task)
     assert rows[0] == base and m.sha(profile) == pin and m.sha(t.task) == case["task_sha256"]
+    if mode in ("denied","omitted-no-drill","omitted-zero"):
+        assert len(rows)==1 and not (root/"stop-drill").exists() and not again["case_complete"]
+        if mode=="denied":
+            assert not calls and again["state"] in ("HOLD_RECONCILE","RECOVER_NUMERICS")
+        elif mode=="omitted-zero":
+            assert not calls and again["control"]["reason"]=="BUDGET_EXHAUSTED"
+        else:
+            assert any("intervention" in c for c in calls)
+            assert again["control"]["reason"]=="STOP_DRILL_NOT_ENROLLED"
+        return
     if mode in ("changed","no-drill"):
         assert not calls and len(rows)==1 and not (root/"stop-drill").exists()
         if mode=="changed":
@@ -142,7 +194,7 @@ sys.exit(1)
         return
     assert calls and len(rows) == (1 if veto else 2), (again.get("state"), again.get("reason"), again.get("failure"))
     service.disconnect()
-    service, call = connect()
+    service, call = connect(**options)
     replay = asyncio.run(call("workflow_status"))
     assert replay["observation"]["submissions"] == len(rows), replay
     assert asyncio.run(call("workflow_run"))["state"] == "QUEUED_ONLY"
@@ -152,8 +204,15 @@ sys.exit(1)
     assert len([c for c in calls if "intervention" in c])==1
     if veto:
         assert again["request"]["correction"]["state"] == "HOLD_AGENT_REVIEW"
+        assert not (root/"stop-drill").exists()
         return
     child = rows[1]
+    if supplement:
+        assert child["input_sha256"] == candidate
+        proof=m.wf.read(root/"stop-drill"/"stop.json")
+        assert proof["exit_code"]==124 and proof["active_at_close"]==0
+        assert proof["fixture"]["job_root_pid"]!=base["job_root_pid"]
+        assert proof["first_submit_ns"]==base["first_submit_ns"]
     follow=again["request"]["correction"]
     assert follow["history"][0]["decision"]=="INVALID" and not follow["history"][0]["scores"]
     assert follow["research_summary"]["candidate"]==child["input_sha256"]

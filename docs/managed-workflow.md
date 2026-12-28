@@ -62,6 +62,24 @@ Choose one form per profile. The last form requires the exact prior profile, ori
 
 Add `--drill` only when a disposable independent stop test is authorized on the original route and needed. The standard path is `stop-drill/stop.json`. A clean parent exit of 0 never substitutes for observed stop exit 124. A different missing receipt path requires review. R4 requires separate signatures for SOLVE, STOP_DRILL and REVISION as applicable.
 
+For a new authorized response task, run `campaign.compile_task` before freezing the
+selection and use its returned task. The policy name alone grants no authority.
+
+If a first-managed COMSOL RNG baseline failed during source assembly without
+saving a solution, and the frozen task **omitted** `revision`, the enrolled host
+can bind existing correction authority without editing that task. Start the same
+`scripts/managed_stdio.py` with
+`--rng-recovery FAILED_TERMINAL_SHA256 REPAIR_SHA256 AUTHORIZATION_REF`.
+Use the original FYP authorization reference only when its scope covers this
+numerical repair and the frozen response policy. The host checks the reference
+against the pinned register and regenerates the joint Q/Z recipe. An explicit
+denial, a different parent or recipe, and signed R4 work cannot use this path.
+Only add `--rng-stop-drill` if the disposable fixture is also authorized. Without
+fixture authority or a valid prior receipt, review can proceed but release cannot.
+The original terminal, review, drill evidence and absolute deadline are checked
+on release. Reconnect with identical arguments and use the original
+`workflow_run` identity. No MCP caller can supply or change these host options.
+
 ## Register and operate
 
 Use the host's approved stdio registration with the reviewed Python interpreter, MCP SDK and absolute script path to `scripts/managed_stdio.py`. Bind `P2S_ENROLLMENT` to the absolute profile path and `P2S_ENROLLMENT_SHA256` to its reviewed SHA-256. Retain the existing R4 and solver environment. No caller-supplied command, path, trial input or clock is accepted.

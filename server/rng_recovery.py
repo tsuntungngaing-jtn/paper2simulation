@@ -93,9 +93,39 @@ def candidate(owner,base,doc):
     return item,source,payload
 
 
+def amendment(owner,base,doc,item):
+    """Match the trusted stdio host's existing authority, never infer it from a policy."""
+    from .fyp_managed import register
+    terminal_hash,candidate_hash,ref=owner.rng_recovery
+    file=direct(register(owner.root))
+    frozen=wf.read(file)
+    case=frozen["cases"][owner.root.name]
+    require("revision" not in doc and doc.get("autonomy",{}).get("authorized",True) is True
+            and trial_policy.enabled(doc) and not doc.get("calibration_plan")
+            and frozen["authorized"] is True and ref==frozen["authorization_ref"] and ref.strip()
+            and sha(file)==owner.cfg["fyp_sha256"] and case.get("admission")=="first-managed-v1"
+            and sha(owner.task)==case["task_sha256"] and wf.read(owner.task)==doc
+            and base["operation_id"]==case["operation_id"] and owner.key==base["workflow_owner"]
+            and terminal_hash==base["terminal_sha256"] and candidate_hash==item["sha256"],
+            "UNBOUND_RNG_RECOVERY")
+    require(managed_job.stop_path(owner.root,"stop-drill/stop.json").resolve().is_relative_to(owner.root),
+            "UNSAFE_STOP_PATH")
+    return dict(owner=owner.key,operation=base["operation_id"],task=wf.digest(doc),
+                task_sha256=case["task_sha256"],fyp_sha256=owner.cfg["fyp_sha256"],
+                authorization_ref_sha256=wf.digest(ref),terminal=terminal_hash,
+                parent=base["input_sha256"],candidate=candidate_hash,drill=owner.rng_stop_drill,
+                policy=wf.digest(doc["improvement"]),
+                first_submit_ns=base["first_submit_ns"],deadline_ns=base["deadline_ns"])
+
+
 def verify(owner,base,doc,binding):
     """Recompute inside the original writer transaction. Never call an agent here."""
     item,source,payload=candidate(owner,base,doc)
+    if "revision" not in doc:
+        grant=amendment(owner,base,doc,item)
+        require(grant==owner.rng_grant and
+                wf.read(direct(owner.folder/("rng-grant-"+wf.digest(grant)+".json")))==grant,
+                "CHANGED_RNG_GRANT")
     record=owner.rng_review
     key=wf.digest(["rng-numerics",payload,REVIEW,c3_research.SCHEMA])
     require(owner.parent==base["terminal_sha256"] and owner.key==base["workflow_owner"]
@@ -125,24 +155,28 @@ def resume(owner,rows,doc,report,result):
     owner.parent=base["terminal_sha256"]
     def hold(reason):
         return dict(result,state="RECOVER_NUMERICS",reason=reason)
+    if expired(base):
+        return dict(result,state="EXPIRED")
+    item,source,payload=candidate(owner,base,doc)
+    if hasattr(owner,"rng_recovery"):
+        owner.rng_grant=amendment(owner,base,doc,item)
     entry=trial_policy.continuation(doc,report,True)
     if entry!="ENTER_CORRECTION":
         return hold(entry)
-    req=doc["revision"]
+    req=managed_job.revision(doc)
     if not trial_policy.enabled(doc) or doc["improvement"].get("research_agent") is False:
         return hold("original response policy or independent research unavailable")
+    if doc["improvement"].get("max_revisions")==0:
+        return hold("BUDGET_EXHAUSTED")
     if not str(req.get("reason") or "").strip() or not req.get("stop_receipt"):
         return hold("original revision reason or stop receipt unbound")
     if req.get("parent_sha256",base["input_sha256"])!=base["input_sha256"] or doc.get("calibration_plan"):
         return hold("different parent or calibration scope")
-    if expired(base):
-        return dict(result,state="EXPIRED")
     require(wf.read(owner.folder/"submitted.json")==report["binding"]
             and report["binding"].get("rng_wall") and report["binding"].get("rng_route")
             and report["binding"].get("verification_sha256")==wf.digest(doc.get("numerical_verification")),
             "changed RNG scientific scope")
     rng_native.check_scope(doc,owner.root/owner.plan["recipe"])
-    item,source,payload=candidate(owner,base,doc)
     proposal=(doc["numerical_verification"].get("experiments") or {}).get(item["sha256"],{})
     if proposal.get("veto") is True:
         return hold("numerical experiment veto")
@@ -152,7 +186,7 @@ def resume(owner,rows,doc,report,result):
         key=wf.digest(["rng-numerics",payload,REVIEW,c3_research.SCHEMA])
         direct(owner.folder/("c3-rng-numerics-"+key+".json"))
     elif not managed_job.stop_path(owner.root,req["stop_receipt"]).is_file():
-        if not owner.cfg.get("allow_stop_drill"):
+        if not owner.cfg.get("allow_stop_drill") and not getattr(owner,"rng_grant",None):
             return hold("STOP_DRILL_NOT_ENROLLED")
         if req["stop_receipt"]!="stop-drill/stop.json":
             return hold("STOP_RECEIPT_UNAVAILABLE")
@@ -163,6 +197,16 @@ def resume(owner,rows,doc,report,result):
         return dict(hold(review["reply"]["reason"]),correction=dict(state="HOLD_AGENT_REVIEW",
                     research_summary=review["reply"],new_submissions=0))
     owner.rng_review=review
+    if hasattr(owner,"rng_grant"):
+        grant=owner.rng_grant
+        if (len(rows)==1 and not managed_job.stop_path(owner.root,req["stop_receipt"]).is_file()
+                and not (owner.cfg.get("allow_stop_drill") or grant["drill"])):
+            return dict(hold("STOP_DRILL_NOT_ENROLLED"),correction=dict(state="STOP_DRILL_NOT_ENROLLED",
+                        research_summary=review["reply"],new_submissions=0))
+        proof=owner.folder/("rng-grant-"+wf.digest(grant)+".json")
+        if len(rows)>1:
+            direct(proof)
+        immutable(proof,wf.encode(grant).encode())
     if len(rows)>1:
         require(rows[1]["parent_binding"]==wf.digest(review),"changed first recovery review")
     immutable(owner.root/item["recipe"],source)

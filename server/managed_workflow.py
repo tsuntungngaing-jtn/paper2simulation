@@ -477,7 +477,10 @@ def run(owner):
 
 
 class Service:
-    def __init__(self,file,key,*,enable_stop=False):
+    def __init__(self,file,key,*,enable_stop=False,rng_recovery=None,rng_stop_drill=False):
+        require(not rng_stop_drill or rng_recovery,"RNG stop fixture requires a bound recovery")
+        self.rng_recovery=tuple(rng_recovery) if rng_recovery is not None else None
+        self.rng_stop_drill=rng_stop_drill
         self.file=Path(file)
         self.key=key
         self.pool=ThreadPoolExecutor(max_workers=1)
@@ -599,6 +602,14 @@ class Service:
             with enrolled(self.file,self.key,operation) as owner, standalone.exclusive():
                 owner.closed=self.closed
                 owner.cancel=self.cancel
+                if self.rng_recovery is not None:
+                    rows=campaign.ledger_rows(owner.task)
+                    require(rows and rows[0]["state"]=="FAILED" and rows[0]["solver"]=="comsol"
+                            and rows[0]["submissions"]==1 and "fyp_sha256" in owner.cfg
+                            and owner.cfg["action"]=="RUN_AND_REVIEW" and not owner.cfg["r4"],
+                            "RNG recovery requires the original failed managed release")
+                    owner.rng_recovery=self.rng_recovery
+                    owner.rng_stop_drill=self.rng_stop_drill
                 if self.cancel.is_set():
                     return dict(state="STOPPED_BEFORE_RUN")
                 if self.closed.is_set():

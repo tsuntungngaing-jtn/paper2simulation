@@ -163,7 +163,7 @@ def request(parent, task, plan, base, stamp):
         raise ValueError("missing matching independent stop evidence")
     proof = read(ref)
     proof_hash = local.fr._hash(ref)
-    if managed_job.recovery():
+    if managed_job.recovery() or getattr(managed_job.binding.get(),"rng_grant",None):
         from .java_study_stop import verify_recovery_stop
         verify_recovery_stop(ref,proof,base)
     original = read(Path(base["folder"]) / "plan.json")

@@ -125,9 +125,10 @@ def verify_release(root, base, task, child, stamp, guard, history):
     """Reconcile inside the same writer transaction as the ordinary revision."""
     source, expected, binding, prior, *auto = guard
     doc = wf.read(source)
+    req = managed_job.revision(doc)
     require(source.parent == root and wf.digest(doc) == expected
-            and doc["revision"]["authorized"] is True
-            and not doc["revision"].get("input_sha256")
+            and req["authorized"] is True
+            and not req.get("input_sha256")
             and base["science_snapshot_sha256"] and base.get("stop_requested_ns") is None
             and [r["input_sha256"] for r in history] == prior
             and all(r.get("active_at_close")==0 and r["submissions"]==1 and
@@ -164,12 +165,12 @@ def verify_release(root, base, task, child, stamp, guard, history):
     child_doc = wf.read(task)
     request = child_doc["revision"]
     if recovery:
-        require(request==dict(doc["revision"],parent_sha256=base["input_sha256"],
+        require(request==dict(req,parent_sha256=base["input_sha256"],
                 input_sha256=stamp,reason=request["reason"]), "changed numerical recovery request")
     require(child_doc == dict(doc, plan=child_doc["plan"], revision=request)
             and wf.read(root/child_doc["plan"]) == child
             and request.get("authorized") is True, "changed corrective task")
-    require(request["stop_receipt"] == doc["revision"]["stop_receipt"]
+    require(request["stop_receipt"] == req["stop_receipt"]
             and request["parent_sha256"] == base["input_sha256"], "changed recovery request")
 
 
@@ -181,7 +182,7 @@ def run(path, report, folder, doc, out, finish, execute):
     base, rows = loop.history(root,plan)
     first, end = base["first_submit_ns"],base["deadline_ns"]
     cfg = doc["improvement"]
-    req = doc.get("revision",{})
+    req = managed_job.revision(doc)
     from .trial_policy import enabled
     limit = cfg.get("max_revisions", "until_deadline" if enabled(doc) else None)
     reserve = number(cfg.get("reserve_s",0))

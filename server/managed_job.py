@@ -53,12 +53,31 @@ def stop_path(root, ref):
     return root/ref
 
 
+def revision(doc):
+    """Only the original task can use its live, host-bound RNG amendment."""
+    if "revision" in doc:
+        return doc["revision"]
+    owner=binding.get()
+    grant=getattr(owner,"rng_grant",None)
+    if not grant:
+        return {}
+    from . import science_workflow as wf
+    require(grant["owner"]==owner.key and grant["terminal"]==owner.parent
+            and grant["task"]==wf.digest(doc),"CHANGED_RNG_GRANT")
+    return dict(authorized=True,stop_receipt="stop-drill/stop.json",
+                reason="Reviewed RNG numerical recovery "+wf.digest(grant))
+
+
 def check_drill(task, base):
     """Protect the drill itself, including calls outside the stdio service."""
     owner=binding.get()
     if not owner and not (base and (base.get("workflow_owner") or base.get("s09_profile"))):
         return
-    require(owner and owner.task==task and owner.cfg.get("allow_stop_drill") is True
+    grant=getattr(owner,"rng_grant",None)
+    fixture=(grant and grant["drill"] is True and grant["terminal"]==owner.parent
+             and owner.rng_review["reply"]["verdict"]=="MATCH"
+             and owner.rng_review["request"]["candidate"]==grant["candidate"])
+    require(owner and owner.task==task and (owner.cfg.get("allow_stop_drill") is True or fixture)
             and base and owner.parent and owner.parent==base["terminal_sha256"],
             "STOP_DRILL_NOT_ENROLLED")
     owner.check(base,base)

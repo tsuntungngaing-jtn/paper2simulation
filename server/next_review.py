@@ -206,7 +206,7 @@ def attach(folder,doc,report,out,execute):
         summary=out["research_summary"]
         packet["research"]=dict(state="NO_SUPPORTED_CHANGE" if summary.get("reviewed") is False else "REVIEWED",**summary)
     elif (execute and packet["state"]!="EXPIRED" and packet["remaining_s"]>0 and trial_policy.enabled(doc)
-            and doc.get("revision",{}).get("authorized") is True
+            and managed_job.revision(doc).get("authorized") is True
             and report.get("binding",{}).get("trial_policy_sha256")==wf.digest(cfg)
             and cfg.get("research_agent") is not False
             and (cfg.get("research_agent") is True or managed_job.binding.get() or report.get("r4_plan"))):
