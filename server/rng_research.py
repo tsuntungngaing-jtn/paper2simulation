@@ -50,9 +50,12 @@ def propose(params,review,folder,*,consult=False,task=None):
                 next_check="复核入口湍流来源、匹配面和附着假设。保留原否决，缺证时从上游资料或已保存场补证。")
     if changes:
         candidate=dict(params,**changes)
-        result.update(candidate_sha256=fingerprint(candidate),
-            candidate_trace=wall.inlet_trace(candidate,composite="wallLaw" in candidate),
-            next_check="对照原树审查候选。区分入口通量、近壁处理和局部采样，单独核对各自响应。")
+        try:
+            result.update(candidate_sha256=fingerprint(candidate),
+                candidate_trace=wall.inlet_trace(candidate,composite="wallLaw" in candidate),
+                next_check="对照原树审查候选。区分入口通量、近壁处理和局部采样，单独核对各自响应。")
+        except (ArithmeticError,ValueError) as exc:
+            result.update(changes={},candidate_gap=str(exc))
     if consult:
         payload=dict(task=task,parameters=params,diagnosis=dict(result),
                      basis="Danckwerts total epsilon inflow, OpenCFD exponential dissipation, "

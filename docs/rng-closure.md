@@ -182,8 +182,9 @@ python -m server.rng_native draft/parameters.json draft/NativeRecipe.java --comp
 
 The first command writes `proposal.json` and, when a change is available,
 `parameters.json`. Omit `--consult` for arithmetic replay. In a prepared task
-with an active numerical veto, `workflow_run` returns the draft changes under
-`correction` and consults the existing researcher when enabled. Review the
+with `improvement.research_agent=true` and an active numerical veto,
+`workflow_run` returns draft changes under `correction` and consults the researcher.
+Review the
 prediction, competing explanation and falsifier. A draft has no release
 authority. Use the usual inspection on the changed recipe and the existing
 independent review before submission. Keep the original for comparison.

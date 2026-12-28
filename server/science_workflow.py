@@ -356,13 +356,12 @@ def run(path, execute=False, built=False, *, supplement=None):
     )
     wall_review=None
     if ((built or execute) and "rng_wall" in binding and not changed and not pin.exists()
+            and doc.get("improvement",{}).get("research_agent") is True
             and not native.get("first_submit_ns") and native["state"]=="NOT_STARTED"
             and (doc.get("numerical_verification") or {}).get("veto") is True):
         from .rng_research import propose
         wall_review=propose(rng_native.verify(asset.read_text(encoding="utf-8-sig")),
-            doc["numerical_verification"].get("review"),folder,
-            consult=execute and doc.get("improvement",{}).get("research_agent") is True,
-            task=digest(doc))
+            doc["numerical_verification"].get("review"),folder,consult=execute,task=digest(doc))
         can_start=False
     if execute and can_start:
         if "rng_wall" in binding:

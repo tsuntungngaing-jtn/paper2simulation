@@ -59,6 +59,15 @@ def test_consult_failure_never_manufactures_review(tmp_path,monkeypatch):
     assert out["changes"]["postProbe"] and not out["execution_authorized"]
 
 
+def test_unsupported_crossover_leaves_the_original_available(tmp_path):
+    p=parameters()
+    original=wall.render(p)
+    out=research.propose(p,"check wall coefficients",tmp_path)
+    assert out["candidate_gap"]=="no momentum crossover"
+    assert not out["changes"] and "candidate_sha256" not in out
+    assert original==wall.render(p)
+
+
 @pytest.mark.parametrize("y",[.01,6.,11.,12.,13.,100.])
 def test_wall_limits_and_native_formulas(y):
     p=dict(channel(),wallLaw="composite")
