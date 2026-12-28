@@ -241,6 +241,8 @@ def action(result, native):
         step = "REVIEW_PAIR"
     elif (review.get("research") or {}).get("state")=="PENDING":
         step = "RECOVER_RESEARCH_TOOL"
+        if review["research"].get("failed_role") in ("propose","review"):
+            reason=review["research"]["failed_role"]+" "+review["research"]["reason"]
     elif follow.get("state") == "INSUFFICIENT_TIME":
         step = "HOLD_BUDGET"
     elif follow.get("state") in ("NO_BOUND_TRIAL","NO_FURTHER_SUPPORTED_CONTROL",

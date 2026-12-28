@@ -241,7 +241,8 @@ async def supervise(profiles, *, once=False):
             await asyncio.sleep(5)
             continue
         deadline = control.get("deadline_ns")
-        watch=comparison and control.get("step") in ("HOLD_EVIDENCE","HOLD_BUDGET","REDIAGNOSE")
+        watch=comparison and control.get("step") in ("HOLD_EVIDENCE","HOLD_BUDGET","REDIAGNOSE",
+                                                    "RECOVER_RESEARCH_TOOL")
         if not deadline or (not watch and control.get("step") not in ("HOLD_EVIDENCE","HOLD_BUDGET")):
             return 3
         if began>=deadline or (time.time_ns()>=deadline and not comparison):

@@ -113,7 +113,7 @@ def test_no_successor_without_both_closures(tmp_path,monkeypatch,change):
     assert asyncio.run(runner.supervise(profiles))==3
 
 
-@pytest.mark.parametrize("step",["HOLD_EVIDENCE","REDIAGNOSE","HOLD_BUDGET"])
+@pytest.mark.parametrize("step",["HOLD_EVIDENCE","REDIAGNOSE","HOLD_BUDGET","RECOVER_RESEARCH_TOOL"])
 def test_wait_for_changed_evidence_or_actual_deadline(tmp_path,monkeypatch,step):
     profiles=[register(tmp_path,name) for name in ("first","next")]
     end=1+local_cases.FOUR_HOURS_NS
@@ -141,13 +141,45 @@ def test_wait_for_changed_evidence_or_actual_deadline(tmp_path,monkeypatch,step)
     assert calls==expected+[("op-first",end),("op-next",end)]
 
 
-def test_stale_expiry_does_not_spin_or_skip(tmp_path,monkeypatch):
+@pytest.mark.parametrize("successor",[False,True])
+def test_pending_reviewer_waits_without_retry_until_original_expiry(tmp_path,monkeypatch,successor):
+    profiles=[register(tmp_path,"first")]
+    if successor:
+        profiles.append(register(tmp_path,"next"))
+    end=1+local_cases.FOUR_HOURS_NS
+    tick=SimpleNamespace(now=end-130*10**9)
+    monkeypatch.setattr(runner,"time",SimpleNamespace(time_ns=lambda:tick.now))
+    calls=[]
+    sealed={}
+    async def sleep(seconds):
+        tick.now+=round(seconds*10**9)
+    async def invoke(profile,digest,op,*,status_only=False):
+        if op in sealed:
+            return sealed[op]
+        assert not status_only
+        calls.append((op,tick.now))
+        if tick.now<end:
+            return dict(state="BLOCKED_REDIAGNOSE",
+                        control=dict(step="RECOVER_RESEARCH_TOOL",deadline_ns=end,case_complete=False))
+        sealed[op]=finish((profile,digest),"EXPIRED_UNMET" if op=="op-first" else "PASS")
+        return sealed[op]
+    monkeypatch.setattr(runner.asyncio,"sleep",sleep)
+    monkeypatch.setattr(runner,"invoke",invoke)
+    assert asyncio.run(runner.supervise(profiles))==0
+    assert asyncio.run(runner.supervise(profiles))==0
+    expected=[("op-first",end-130*10**9),("op-first",end)]
+    assert calls==expected+([("op-next",end)] if successor else [])
+    assert not sealed["op-first"]["scientific_pass"]
+
+
+@pytest.mark.parametrize("step",["REDIAGNOSE","RECOVER_RESEARCH_TOOL"])
+def test_stale_expiry_does_not_spin_or_skip(tmp_path,monkeypatch,step):
     profiles=[register(tmp_path,name) for name in ("first","next")]
     calls=[]
     async def invoke(profile,digest,op):
         calls.append(op)
         assert len(calls)==1
-        return dict(state="BLOCKED_REDIAGNOSE",control=dict(step="REDIAGNOSE",deadline_ns=1))
+        return dict(state="BLOCKED_REDIAGNOSE",control=dict(step=step,deadline_ns=1))
     monkeypatch.setattr(runner,"invoke",invoke)
     assert asyncio.run(runner.supervise(profiles))==3
     assert calls==["op-first"]

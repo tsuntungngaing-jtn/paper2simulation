@@ -219,6 +219,12 @@ class Compare(unittest.TestCase):
         self.managed_comparison("budget")
 
     def test_numerical_diagnostic(self):
+        self.diagnostic_review(False)
+
+    def test_numerical_pending_diagnostic_resumes_review_only(self):
+        self.diagnostic_review(True)
+
+    def diagnostic_review(self,resume):
         from server import research_agent
         calls=[]
         def research(packet,until,**kw):
@@ -239,15 +245,17 @@ class Compare(unittest.TestCase):
                         evidence="synthetic heated slab",next_check="read wall gradient")
             if "diagnosis" in packet:
                 answer["reason"]="resolve input source before changing material"
+                if resume and packet["role"]=="review" and calls.count("review")==2:
+                    answer["reason"]="x"*1801
             return answer
         with patch.object(research_agent,"consult",research):
-            self.managed_comparison("diagnostic")
-        self.assertEqual(calls,["propose","review"]*2)
+            self.managed_comparison("diagnostic",resume=resume)
+        self.assertEqual(calls,["propose","review"]*2+(["review"] if resume else []))
 
     def test_numerical_omitted_plan(self):
         self.managed_comparison("omitted")
 
-    def managed_comparison(self,verify):
+    def managed_comparison(self,verify,*,resume=False):
         import asyncio
         from server import managed_workflow as m, study_stop
         from test_improve_case import Loop
@@ -331,6 +339,35 @@ session.transcript.register_callback.side_effect=register""",
             self.assertIn("QUEUED_ONLY",str(asyncio.run(api.call_tool("workflow_run",args))))
             result=service.future.result(timeout=80)
             if verify=="diagnostic":
+                if resume:
+                    self.assertEqual(result["control"]["step"],"RECOVER_RESEARCH_TOOL")
+                    previous=result["case"]
+                    pending=previous["next_review"]["research"]
+                    self.assertEqual(pending["state"],"PENDING")
+                    proposal,=pending["reviews"]
+                    self.assertEqual(proposal["role"],"propose")
+                    rows=m.campaign.ledger_rows(self.task)
+                    calls=launch.call_count
+                    service.disconnect()
+                    # The older release retained the proposal in its journal only.
+                    for cache in self.folder.glob(".paper2simu-science/*/next-review-proposal-*.json"):
+                        cache.unlink()
+                    with tempfile.TemporaryDirectory() as d, patched_checkout(Path(d),self.archive):
+                        resumed=m.Service(file,key)
+                        self.addCleanup(resumed.disconnect)
+                        asyncio.run(m.create(resumed).call_tool("workflow_run",args))
+                        result=resumed.future.result(timeout=30)
+                    case=result["case"]
+                    self.assertEqual(case["comparison_repair"]["original_archive"],local.fr._hash(self.archive))
+                    self.assertEqual(case["owner"],key)
+                    for name in ("first_submit_ns","deadline_ns","operation"):
+                        self.assertEqual(case[name],previous[name])
+                    initial,review=case["next_review"]["research"]["reviews"]
+                    self.assertEqual(initial,proposal)
+                    self.assertEqual(review["answer"]["asset"],proposal["answer"]["asset"])
+                    self.assertEqual(launch.call_count,calls)
+                    self.assertEqual(m.campaign.ledger_rows(self.task),rows)
+                    self.assertFalse(case["complete"] or result["scientific_pass"])
                 self.assertEqual(result["state"],"BLOCKED_REDIAGNOSE",str(result)[:800])
                 trials=result["case"]["rounds"]
                 self.assertEqual([t["decision"] for t in trials],["REVERT","VERIFY"])

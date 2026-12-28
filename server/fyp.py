@@ -214,6 +214,9 @@ def dispatch(run, mode, path, execute, observations, *, owner=None):
                     replay=comparison(mode,path,False,None)
                     if replay["state"]!="REPLAY":
                         raise ValueError("missing comparison registration")
+                    previous=done.get(path.name,{})
+                    if owner is not None and previous.get("owner")==owner.key:
+                        owner.prior_next_review=previous.get("next_review")
                     check=decide(base,rows,{},time.time_ns())
                     if check["action"] in ("OBSERVE_ORIGINAL","RECONCILE"):
                         return save(check)
