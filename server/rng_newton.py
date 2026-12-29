@@ -11,6 +11,9 @@ HEADER = re.compile(r"^\s*Iter\s+SolEst\s+ResEst\s+Damping\s+Stepsize\s+#Res\s+#
 OUTER = re.compile(r"(?:分离式求解器迭代|Segregated solver iteration)\s*(\d+)[。.]*$",re.I)
 FLOW = re.compile(r"(?:速度|Velocity)\s+u\s*[,，]\s*(?:压力|Pressure)\s+p",re.I)
 FLOW_HEADER = re.compile(r"Iter\s+SolEst\s+Damping\s+Stepsize\s+#Res\s+#Jac\s+#Sol\b",re.I)
+GROUP_SUMMARY = re.compile(r"(?:分离组误差估计|Segregated group error estimates|"
+                           r"Error estimates for segregated groups)\s*[:：]?",re.I)
+CFL = re.compile(r"(?:伪时间步进\s*|Pseudo[- ]time stepping\s+)CFL\s*(?:比率|ratio)\s*[:：]?",re.I)
 PROGRESS = re.compile(
     r"^(?:(?:当前进度|Current progress|Progress|Memory|内存)\s*[:：]|"
     r"预计.*内存(?:使用|用量)|Estimated\b.*\bmemory\b|"
@@ -60,6 +63,23 @@ def _progress(lines):
             and not re.search(r"\(comp1\.\w+\)\s*[:：]",s)]
 
 
+def _flow_rows(header,lines):
+    """COMSOL prints group vectors and a separate CFL scalar after the flow table."""
+    end=next((i for i,s in enumerate(lines) if GROUP_SUMMARY.fullmatch(s)),len(lines))
+    rows=_rows(lines[:end],flow=True,header=header)
+    # Keep rejecting another step, a new table or stray numeric data after the boundary.
+    for i in range(end+1,len(lines)):
+        s=lines[i]
+        if re.match(r"^[+-]?(?:\d|\.\d|nan\b|inf\b)",s,re.I):
+            values=s.split(",")
+            require((len(values)>1 or CFL.fullmatch(lines[i-1]))
+                    and all(math.isfinite(float(v)) for v in values),"ambiguous flow summary")
+        else:
+            require(not re.search(r"^Iter\s|偏微分方程|Coefficient Form PDE",s,re.I),
+                    "unexpected table after flow update")
+    return rows
+
+
 def flow_readback(row,original):
     """Check the printed damping for every flow sweep, including restoration."""
     from hashlib import sha256
@@ -77,7 +97,7 @@ def flow_readback(row,original):
         require(n==len(updates)+1 and len(indices)==1 and indices[0]+2<end
                 and FLOW_HEADER.match(lines[indices[0]+1]),"missing or ambiguous flow sweep")
         i=indices[0]+1
-        steps=_rows(lines[i+1:end],flow=True,header=lines[i])
+        steps=_flow_rows(lines[i],lines[i+1:end])
         require(len(steps)==1,"different number of flow updates")
         updates.append(steps[0][1])
     return dict(progress=sha256(raw).hexdigest(),damping=updates,
@@ -124,7 +144,7 @@ def _nonfinite(text,lines,group,params):
             and FLOW_HEADER.match(data[flow[0]+1]),
             "unbound flow update")
     rows=_rows(data[qz[0]+1:flow[0]],header=data[qz[0]])
-    update=_rows(data[flow[0]+2:second],flow=True,header=data[flow[0]+1])
+    update=_flow_rows(data[flow[0]+1],data[flow[0]+2:second])
     require(0<len(rows)<cap and len(update)==1,"missing or ambiguous pre-failure updates")
     require(not _rows(data[qz[1]+1:]),"failure after a reported Q/Z update")
     return dict(kind="nonfinite_residual",group=group,flow_group=steps[-1][0],cap=cap,

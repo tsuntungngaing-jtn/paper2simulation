@@ -35,6 +35,13 @@ Pressure (comp1.p): 1
 Iter SolEst Damping Stepsize #Res #Jac #Sol LinErr LinRes
   1 1.6 0.5 1.6 2 1 1 1e-15 0
 Segregated group error estimates
+0, 1, 1, 0.82
+Updated residuals for segregated groups (#Res)
+3, 3, 15, 3
+Segregated group residual estimates
+1e+04, 1.2e+04, 2.5e+03, 1.8e+03
+Pseudo time stepping CFL ratio:
+0.17
 Segregated solver iteration 2.
 Coefficient Form PDE 2
 Current progress: 5 % - assembling
@@ -73,7 +80,31 @@ def test_localized_residual_with_intervening_thermal_blocks():
 Iter SolEst Damping Stepsize #Res #Jac #Sol LinErr LinRes
   1 1.0 1.0 1.0 2 1 1 1e-15 0
 系数形式偏微分方程 2""")
+    progress=progress.replace("Segregated group error estimates","分离组误差估计").replace(
+        "Pseudo time stepping CFL ratio:","伪时间步进 CFL 比率：")
     assert trace(native.encode("gb18030"),progress.encode(),dict(stationary="backtracking"))==read()
+
+
+@pytest.mark.parametrize("change",[
+    ("Segregated group error estimates",""),
+    ("Segregated group error estimates","0.17\nSegregated group error estimates"),
+    ("1 1.6 0.5 1.6 2 1 1 1e-15 0",""),
+    ("0, 1, 1, 0.82","2 0.7 0.5 0.7 3 2 2 0 0"),
+    ("3, 3, 15, 3","Iter SolEst Damping Stepsize #Res #Jac #Sol"),
+    ("3, 3, 15, 3","Coefficient Form PDE 3"),
+    ("3, 3, 15, 3","3, 3, NaN, 3"),
+    ("Pseudo time stepping CFL ratio:",""),
+])
+def test_summary_cannot_supply_or_hide_a_flow_step(tmp_path,change):
+    text=PROGRESS.replace(*change)
+    with pytest.raises(ValueError):
+        read(progress=text)
+    job=tmp_path.resolve()
+    folder=job/"native"
+    folder.mkdir()
+    (folder/"progress.log").write_text(text.split("Segregated solver iteration 2")[0],encoding="utf8")
+    with pytest.raises(ValueError):
+        flow_readback(dict(folder=str(job),ready=dict(folder=str(folder))),.5)
 
 
 @pytest.mark.parametrize("log",[
