@@ -253,8 +253,7 @@ temp="115" if "(10[W/(m^2*K)])*(T-300[K])" in source else "131" if "9500[W/m^2]"
             queue.prepare(selection,m.sha(selection))
         storage.rmdir()
     assert queue.prepare(selection,m.sha(selection))==m.sha(reg)
-    with pytest.raises(FileExistsError):
-        queue.prepare(selection,m.sha(selection))
+    assert queue.prepare(selection,m.sha(selection))==m.sha(reg)
     changed=m.wf.read(reg)
     changed["cases"][root.name]["reference"]["metrics_sha256"]="0"*64
     with pytest.raises(ValueError,match="reference"):

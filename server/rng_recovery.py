@@ -1,7 +1,7 @@
 """Review a failed, unsaved RNG assembly under the existing Managed owner.
 
 The failed release is evidence, never a solution. Only case_revision can
-release a changed recipe and it still checks the original drill and clocks.
+release a changed recipe and it retains the original clocks and managed stop controls.
 """
 from hashlib import sha256
 from pathlib import Path
@@ -154,7 +154,7 @@ def amendment(owner,base,doc,item):
     return dict(owner=owner.key,operation=base["operation_id"],task=wf.digest(doc),
                 task_sha256=case["task_sha256"],fyp_sha256=owner.cfg["fyp_sha256"],
                 authorization_ref_sha256=wf.digest(ref),terminal=terminal_hash,
-                parent=base["input_sha256"],candidate=candidate_hash,drill=owner.rng_stop_drill,
+                parent=base["input_sha256"],candidate=candidate_hash,drill=False,
                 policy=wf.digest(doc["improvement"]),
                 first_submit_ns=base["first_submit_ns"],deadline_ns=base["deadline_ns"])
 
@@ -195,6 +195,8 @@ def resume(owner,rows,doc,report,result):
     base=rows[0]
     owner.check(base,base)
     owner.parent=base["terminal_sha256"]
+    owner.checked_parent=base
+    guarded=managed_job.guarded_revision(owner.root,base)
     def hold(reason):
         return dict(result,state="RECOVER_NUMERICS",reason=reason)
     if expired(base):
@@ -210,7 +212,7 @@ def resume(owner,rows,doc,report,result):
         return hold("original response policy or independent research unavailable")
     if doc["improvement"].get("max_revisions")==0:
         return hold("BUDGET_EXHAUSTED")
-    if not str(req.get("reason") or "").strip() or not req.get("stop_receipt"):
+    if not str(req.get("reason") or "").strip() or (not guarded and not req.get("stop_receipt")):
         return hold("original revision reason or stop receipt unbound")
     if req.get("parent_sha256",base["input_sha256"])!=base["input_sha256"] or doc.get("calibration_plan"):
         return hold("different parent or calibration scope")
@@ -227,7 +229,7 @@ def resume(owner,rows,doc,report,result):
         # Never back-fill an independent review for an existing revision.
         key=wf.digest(["rng-numerics",payload,prompt(payload),c3_research.SCHEMA])
         direct(owner.folder/("c3-rng-numerics-"+key+".json"))
-    elif not managed_job.stop_path(owner.root,req["stop_receipt"]).is_file():
+    elif not guarded and not managed_job.stop_path(owner.root,req["stop_receipt"]).is_file():
         if not owner.cfg.get("allow_stop_drill") and not getattr(owner,"rng_grant",None):
             return hold("STOP_DRILL_NOT_ENROLLED")
         if req["stop_receipt"]!="stop-drill/stop.json":
@@ -241,8 +243,8 @@ def resume(owner,rows,doc,report,result):
     owner.rng_review=review
     if hasattr(owner,"rng_grant"):
         grant=owner.rng_grant
-        if (len(rows)==1 and not managed_job.stop_path(owner.root,req["stop_receipt"]).is_file()
-                and not (owner.cfg.get("allow_stop_drill") or grant["drill"])):
+        if (not guarded and len(rows)==1 and not managed_job.stop_path(owner.root,req["stop_receipt"]).is_file()
+                and owner.cfg.get("allow_stop_drill") is not True):
             return dict(hold("STOP_DRILL_NOT_ENROLLED"),correction=dict(state="STOP_DRILL_NOT_ENROLLED",
                         research_summary=review["reply"],new_submissions=0))
         proof=owner.folder/("rng-grant-"+wf.digest(grant)+".json")
@@ -255,7 +257,8 @@ def resume(owner,rows,doc,report,result):
     verify(owner,base,doc,wf.digest(review))
     if expired(base):
         return dict(result,state="EXPIRED")
-    if len(rows)==1 and not managed_job.stop_path(owner.root,req["stop_receipt"]).is_file():
+    if (len(rows)==1 and not guarded
+            and not managed_job.stop_path(owner.root,req["stop_receipt"]).is_file()):
         java_study_stop.ensure(owner.task)
     managed_job.check_open()
     follow=wf.continue_authorized(owner.task,report,True)

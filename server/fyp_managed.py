@@ -389,23 +389,22 @@ def prepare(selection, expected, *, profiles=None, drill=False):
     frozen.update(cases=cases,selection_sha256=expected)
     validate(file,frozen)
     # Preserve the exact authorized order. wf.encode sorts mapping keys.
-    if profiles is None:
-        with file.open("x",encoding="utf8") as stream:
-            json.dump(frozen,stream,indent=2,allow_nan=False)
-        return sha(file)
-    from . import managed_workflow
-    require(frozen.get("governance")=="personal-v1" and
-            all(c.get("admission")=="first-managed-v1" for c in cases.values()),
-            "automatic profiles require a fresh personal selection")
-    profiles=Path(profiles).resolve()
-    require(not profiles.is_relative_to(parent), "keep host profiles outside the round")
-    profiles.mkdir(parents=True,exist_ok=True)
+    if profiles is not None:
+        require(frozen.get("governance")=="personal-v1" and
+                all(c.get("admission")=="first-managed-v1" for c in cases.values()),
+                "automatic profiles require a fresh personal selection")
+        profiles=Path(profiles).resolve()
+        require(not profiles.is_relative_to(parent), "keep host profiles outside the round")
+        profiles.mkdir(parents=True,exist_ok=True)
     content=json.dumps(frozen,indent=2,allow_nan=False)
     if file.exists():
         require(direct(file).read_text(encoding="utf8")==content,"changed frozen selection")
     else:
         with file.open("x",encoding="utf8") as stream:
             stream.write(content)
+    if profiles is None:
+        return sha(file)
+    from . import managed_workflow
     pins=[]
     for name,case in cases.items():
         output=profiles/(name+".json")

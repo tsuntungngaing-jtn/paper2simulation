@@ -37,7 +37,11 @@ def _derive(owner, candidate, review):
             and not doc.get("strict_reproduction"), "not a conditional RNG first trial")
     params=rng_native.verify(source.read_text(encoding="utf-8-sig"))
     require("stationary" not in params,"already using a revised stationary sequence")
-    revised=dict(params,stationary="coupled")
+    delta=review["delta"]
+    require(delta=={"stationary":"coupled"} or (
+            delta.get("stationary")=="extend" and set(delta)=={"stationary","subiterations"}
+            and type(delta["subiterations"]) is int), "unexpected stationary change")
+    revised=dict(params,**delta)
     data=rng_native.render(revised).encode()
     before,after=rng_native.signals(params),rng_native.signals(revised)
     require(sha256(data).hexdigest()==candidate!=parent
@@ -49,7 +53,6 @@ def _derive(owner, candidate, review):
             and review["task_sha256"]==sha(owner.task)
             and review["original"]["NativeRecipe.java"]==parent
             and review["candidate"]["NativeRecipe.java"]==candidate
-            and review["delta"]=={"stationary":"coupled"}
             and review["profile_and_artifacts_match"] is True
             and review["original_signals_unchanged"] is True
             and review["state"]=="HOLD" and review["native_run"] is False
@@ -65,7 +68,7 @@ def _derive(owner, candidate, review):
 
 
 def bind(owner, options, stack, *, observe=False):
-    """The trusted stdio host pins both the independent evidence and its separate decision."""
+    """The trusted stdio host pins the independent evidence and the decision covering this candidate."""
     from .fyp_managed import register
     path=owner.folder/"rng-first.json"
     prior=wf.read(direct(path)) if path.exists() else None
@@ -79,7 +82,7 @@ def bind(owner, options, stack, *, observe=False):
             and case["operation_id"]==owner.cfg["operation_id"], "wrong first RNG selection")
     if options:
         candidate,file,review_hash,ref,decision=options
-        require(ref.strip() and ref==frozen["authorization_ref"] and decision.strip() and decision!=ref,
+        require(ref.strip() and ref==frozen["authorization_ref"] and decision.strip(),
                 "missing original authority or first RNG decision")
         review_path=Path(file)
     else:

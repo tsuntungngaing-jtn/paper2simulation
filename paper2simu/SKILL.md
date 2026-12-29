@@ -158,6 +158,15 @@ Do **not** activate those prompts merely by loading this skill for a non-reprodu
 
 Older references describe optional validation/RSI workflows and historical policies. Reading an API reference does not activate its old acceptance gates. Use validation interfaces only when requested by the task. See [interface and migration notes](../docs/execution-acceptance-separation.md).
 
+### Continuing an existing solve
+
+Use the task’s current execution route. Leave standalone CLI tasks on the CLI.
+Reuse the original managed profile for reconnects. When a same-boot managed
+COMSOL or Fluent parent has a verified Job watchdog, use the ordinary correction
+path without an extra stop fixture or repeat consent for the same scope.
+Keep explicit denials, signed R4 scope, original clocks, and scientific vetoes.
+See [managed recovery](../docs/managed-workflow.md) for legacy and restart cases.
+
 ### Research Agent decisions for new authorized cases
 
 For a managed FYP interruption, start with [status-only inspection](../docs/managed-workflow.md#interrupted-revisions).

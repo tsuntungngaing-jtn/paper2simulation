@@ -158,6 +158,16 @@ def request(parent, task, plan, base, stamp):
         raise ValueError("revision reason or input binding mismatch")
     if req.get("authorized") is not True:
         raise ValueError("no authorized revision in task")
+    if managed_job.guarded_revision(parent, base):
+        original = read(Path(base["folder"]) / "plan.json")
+        if original.get("solver")=="fluent" and not plan.get("version"):
+            plan["version"]=original["version"]
+        if plan["solver"] != base["solver"] or any(original.get(k) != plan.get(k)
+                for k in ("version", "root", "profile", "transient")):
+            raise ValueError("original route changed")
+        managed_job.check_open()
+        return {"reason": req["reason"], "stop_control": "managed-job-watchdog",
+                "parent_job": [base["job_root_pid"], base["job_created"]]}
     ref = managed_job.stop_path(parent,req.get("stop_receipt", ""))
     if not ref.is_file():
         raise ValueError("missing matching independent stop evidence")

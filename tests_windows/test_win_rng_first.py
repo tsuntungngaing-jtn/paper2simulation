@@ -33,7 +33,7 @@ Iter SolEst ResEst Damping Stepsize #Res #Jac #Sol LinErr LinRes
 """
 
 
-@pytest.mark.parametrize("mode", ["first", "veto", "tamper", "candidate", "authority", "foreign", "late",
+@pytest.mark.parametrize("mode", ["first", "extended-first", "veto", "tamper", "candidate", "authority", "foreign", "late",
                                   "failure","experiment-veto","decision","metric","physical","interrupted",
                                   "newton","newton-veto","newton-mismatch","newton-no-drill","newton-failure",
                                   "newton-expired"])
@@ -50,7 +50,8 @@ def test_coupled_first_managed(tmp_path, monkeypatch, request, mode):
     (root / "paper.txt").write_text(WALL)
     params = dict(channel(), postR=.001, wallLaw="composite", epsilonInlet="upstream-flux")
     params["postProbe"] = rng_research._probe(params)
-    amended = dict(params, stationary="coupled")
+    delta = dict(stationary="extend",subiterations=20) if mode=="extended-first" else dict(stationary="coupled")
+    amended = dict(params, **delta)
     source = rng_native.render(amended).encode()
     candidate = sha256(source).hexdigest()
     validation = reviewed()
@@ -122,17 +123,17 @@ original=subprocess.Popen''')
     put(selection, dict(root=str(parent), authorized=True, authorization_ref="synthetic", host=m.socket.gethostname(),
                         governance="personal-v1", round_id="fresh", paper="paper", paper_sha256=m.sha(root/"paper.txt"),
                         selected=[case]))
-    (filename, pin), = queue.prepare(selection, m.sha(selection), profiles=tmp_path / "profiles", drill=False)
+    (filename, pin), = queue.prepare(selection, m.sha(selection), profiles=tmp_path / "profiles", drill=newton and mode!="newton-no-drill")
     profile = Path(filename)
     cfg = m.wf.read(profile)
-    assert not cfg["allow_stop_drill"]
+    assert cfg["allow_stop_drill"] == (newton and mode!="newton-no-drill")
     frozen = {root / name:digest for name, digest in cfg["artifacts"].items()}
     frozen.update({parent/"fyp.json":cfg["fyp_sha256"], profile:pin})
     review = tmp_path / "review.json"
     put(review, dict(operation="other" if mode=="foreign" else "first", task_sha256=m.sha(t.task),
                      state="HOLD", submissions=0, first_submit_ns=None, deadline_ns=None, native_run=False,
                      profile_and_artifacts_match=True, compile_exit=0,
-                     delta={"rngGap":1} if mode=="physical" else {"stationary":"coupled"},
+                     delta={"rngGap":1} if mode=="physical" else delta,
                      original={"NativeRecipe.java":m.sha(t.recipe)}, candidate={"NativeRecipe.java":candidate},
                      original_signals_unchanged=True, metrics=["changed"] if mode=="metric" else list(t.doc["metrics"]),
                      added=sorted(rng_native.signals(amended).keys()-validation["signals"].keys()),
@@ -141,7 +142,7 @@ original=subprocess.Popen''')
                          scope="conditional first trial of the coupled candidate only", checks="check Q/Z scales")))
     stamp = m.sha(review)
     options = ("0"*64 if mode=="candidate" else candidate, str(review), stamp,
-               "other" if mode=="authority" else "synthetic", "" if mode=="decision" else "user-message-id")
+               "other" if mode=="authority" else "synthetic", "" if mode=="decision" else ("synthetic" if mode=="extended-first" else "user-message-id"))
     if mode=="tamper":
         review.write_bytes(review.read_bytes()+b" ")
 
@@ -192,7 +193,7 @@ original=subprocess.Popen''')
             _recover_newton(mode, invoke, t.task, base, recovery, digest, launches, reviews, monkeypatch)
             assert all(m.sha(p)==h for p,h in frozen.items())
         return
-    if mode!="first":
+    if mode not in ("first","extended-first"):
         assert result["state"]=="HOLD_RECONCILE", result
         assert rows == ([old] if mode=="late" else [])
         assert len(launches) == int(mode=="late")
@@ -230,13 +231,13 @@ def _recover_newton(mode, invoke, task, base, recovery, digest, launches, review
     if mode=="newton-mismatch":
         for wrong in (("0"*64, digest, "synthetic"), (terminal, base["input_sha256"], "synthetic"),
                       (terminal, digest, "unrelated")):
-            _, blocked = invoke(None, rng_recovery=wrong, rng_stop_drill=True)
+            _, blocked = invoke(None, rng_recovery=wrong)
             assert blocked["state"] in ("HOLD_RECONCILE", "RECOVER_NUMERICS")
             assert not reviews and not (root/"stop-drill").exists()
             assert len(launches)==1 and m.campaign.ledger_rows(task)==[base]
         return
 
-    grant = dict(rng_recovery=(terminal, digest, "synthetic"), rng_stop_drill=mode!="newton-no-drill")
+    grant = dict(rng_recovery=(terminal, digest, "synthetic"))
     if mode=="newton-expired":
         from types import SimpleNamespace
         from time import perf_counter_ns
@@ -257,11 +258,8 @@ def _recover_newton(mode, invoke, task, base, recovery, digest, launches, review
     assert reviews[0]["evidence"]["terminal"]==terminal
     rows = m.campaign.ledger_rows(task)
     assert rows[0]==base
-    if mode in ("newton-veto", "newton-no-drill"):
-        if mode=="newton-veto":
-            assert result["request"]["correction"]["state"]=="HOLD_AGENT_REVIEW"
-        else:
-            assert result["control"]["reason"]=="STOP_DRILL_NOT_ENROLLED"
+    if mode=="newton-veto":
+        assert result["request"]["correction"]["state"]=="HOLD_AGENT_REVIEW"
         assert rows==[base] and len(launches)==1 and not (root/"stop-drill").exists()
         return
 
@@ -272,9 +270,7 @@ def _recover_newton(mode, invoke, task, base, recovery, digest, launches, review
     assert child["workflow_owner"]==base["workflow_owner"]
     assert child["first_submit_ns"]==base["first_submit_ns"] and child["deadline_ns"]==base["deadline_ns"]
     assert child["active_at_close"]==0 and child["guard"]["state"]=="DISARMED"
-    proof = m.wf.read(root/"stop-drill"/"stop.json")
-    assert proof["input_sha256"]==base["input_sha256"] and proof["active_at_close"]==0
-    assert proof["exit_code"]==124 and proof["first_submit_ns"]==base["first_submit_ns"]
+    assert not (root/"stop-drill").exists()
     history = result["request"]["correction"]["history"]
     assert history[0]["decision"]=="INVALID" and not history[0]["scores"]
     if mode=="newton-failure":

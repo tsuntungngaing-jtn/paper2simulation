@@ -419,7 +419,7 @@ def run(path, execute=False, *, supplement=None):
                     return finish("BUILD_REQUIRED", proposal=point, method=method)
                 if dynamic and execute:
                     req=doc["revision"]
-                    if not managed_job.stop_path(root,req["stop_receipt"]).is_file():
+                    if not managed_job.stop_ready(root,req,base):
                         return finish("STOP_RECEIPT_UNAVAILABLE")
                     ac.clock(base)
                     until=min(end,time.time_ns()+base["watch_end_tick"]-time.perf_counter_ns())
@@ -463,7 +463,7 @@ def run(path, execute=False, *, supplement=None):
             return finish("NO_REVISION_AUTHORITY")
         if req.get("parent_sha256", parent) != parent or req.get("input_sha256"):
             return finish("SPECIFIC_REVISION_ONLY")
-        if not req.get("stop_receipt") or not managed_job.stop_path(root,req["stop_receipt"]).is_file():
+        if not managed_job.stop_ready(root,req,base):
             return finish("STOP_RECEIPT_UNAVAILABLE", proposal=point)
         if (
             wf.read(path) != source_doc

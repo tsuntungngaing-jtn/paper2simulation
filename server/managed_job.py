@@ -68,16 +68,40 @@ def revision(doc):
                 reason="Reviewed RNG numerical recovery "+wf.digest(grant))
 
 
+def guarded_revision(root, base=None):
+    """Reuse a verified, same-boot managed Job. Never manufacture a drill receipt."""
+    owner = binding.get()
+    if (not owner or recovery() or root != owner.root or owner.cfg.get("r4")
+            or owner.cfg.get("action") != "RUN_AND_REVIEW"):
+        return False
+    if base is None:
+        base = getattr(owner, "checked_parent", None)
+    if not base or not owner.parent or not owner.boot or base.get("workflow_boot") != owner.boot:
+        return False
+    guard = base.get("guard") or {}
+    receipt = guard.get("receipt") or {}
+    return (base.get("solver") in ("comsol","fluent")
+            and base.get("state") in ("CLOSED","FAILED")
+            and base.get("submissions")==1 and base.get("active_at_close")==0
+            and base.get("workflow_owner")==owner.key and base.get("terminal_sha256")==owner.parent
+            and guard.get("job_root_pid")==base.get("job_root_pid") and bool(base.get("job_root_pid"))
+            and guard.get("state")==receipt.get("reason")=="DISARMED"
+            and guard.get("deadline_ns")==base.get("deadline_ns")
+            and guard.get("end_tick")==base.get("watch_end_tick")
+            and all(guard.get(k) and guard[k]==receipt.get(k) for k in ("pid","token","deadline_ns","end_tick")))
+
+
+def stop_ready(root, req, base):
+    ref = req.get("stop_receipt")
+    return guarded_revision(root,base) or bool(ref and stop_path(root,ref).is_file())
+
+
 def check_drill(task, base):
     """Protect the drill itself, including calls outside the stdio service."""
     owner=binding.get()
     if not owner and not (base and (base.get("workflow_owner") or base.get("s09_profile"))):
         return
-    grant=getattr(owner,"rng_grant",None)
-    fixture=(grant and grant["drill"] is True and grant["terminal"]==owner.parent
-             and owner.rng_review["reply"]["verdict"]=="MATCH"
-             and owner.rng_review["request"]["candidate"]==grant["candidate"])
-    require(owner and owner.task==task and (owner.cfg.get("allow_stop_drill") is True or fixture)
+    require(owner and owner.task==task and owner.cfg.get("allow_stop_drill") is True
             and base and owner.parent and owner.parent==base["terminal_sha256"],
             "STOP_DRILL_NOT_ENROLLED")
     owner.check(base,base)

@@ -721,7 +721,8 @@ def continue_authorized(path, report, execute):
         result=correct(path,True)
         if result:
             return result
-    if doc.get("ordinary_recovery") and report["native_state"]=="CLOSED":
+    guarded=managed_job.guarded_revision(path.parent)
+    if not guarded and doc.get("ordinary_recovery") and report["native_state"]=="CLOSED":
         plan,=local_cases.selected(path.parent/doc["plan"])
         ref=managed_job.stop_path(path.parent,doc["revision"]["stop_receipt"])
         if not ref.is_file() and not doc.get("improvement",{}).get("max_revisions")==0:
@@ -730,7 +731,7 @@ def continue_authorized(path, report, execute):
             else:
                 from .study_stop import ensure
             ensure(path)
-    elif doc.get("study") and report["native_state"]=="CLOSED":
+    elif not guarded and doc.get("study") and report["native_state"]=="CLOSED":
         from .study_stop import ensure
         ensure(path)
     from .improve_case import run as improve

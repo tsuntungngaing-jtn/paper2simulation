@@ -99,7 +99,7 @@ sys.exit(1)
                         governance="personal-v1", round_id="fresh", paper="paper", paper_sha256=m.sha(root/"paper.txt"),
                         selected=[case]))
     (filename, pin), = queue.prepare(selection, m.sha(selection), profiles=tmp_path / "profiles",
-                                     drill=not supplement and mode!="no-drill")
+                                     drill=mode not in ("no-drill","omitted-no-drill","denied"))
     profile = Path(filename)
 
     def connect(**options):
@@ -115,7 +115,7 @@ sys.exit(1)
     service, call = connect()
     assert asyncio.run(call("workflow_status"))["state"] == "NO_MANAGED_REQUEST"
     if mode=="omitted":
-        fresh, run=connect(rng_recovery=("0"*64,"1"*64,"synthetic"),rng_stop_drill=True)
+        fresh, run=connect(rng_recovery=("0"*64,"1"*64,"synthetic"))
         assert asyncio.run(run("workflow_run"))["state"]=="QUEUED_ONLY"
         assert fresh.future.result(timeout=60)["state"]=="HOLD_RECONCILE"
         fresh.disconnect()
@@ -156,13 +156,13 @@ sys.exit(1)
         assert missing["native"]["reason"] == missing["control"]["reason"] == "NO_REVISION_GRANT"
         assert missing["request"]["correction"] is None and m.campaign.ledger_rows(t.task)==[base]
         assert not calls and not (root/"stop-drill").exists()
-        assert m.wf.read(profile)["allow_stop_drill"] is False
+        assert m.wf.read(profile)["allow_stop_drill"] == (mode not in ("omitted-no-drill","denied"))
         terminal = base["terminal_sha256"]
         candidate = sha256(rng_native.render(dict(params,stationary="coupled")).encode()).hexdigest()
-        options = dict(rng_recovery=(terminal,candidate,"synthetic"), rng_stop_drill=mode!="omitted-no-drill")
+        options = dict(rng_recovery=(terminal,candidate,"synthetic"))
         if mode=="omitted":
             for bad in [(terminal,candidate,"other"), (terminal,"0"*64,"synthetic"), ("0"*64,candidate,"synthetic")]:
-                blocked, run = connect(rng_recovery=bad, rng_stop_drill=True)
+                blocked, run = connect(rng_recovery=bad)
                 assert asyncio.run(run("workflow_run"))["state"] == "QUEUED_ONLY"
                 refused = blocked.future.result(timeout=60)
                 blocked.disconnect()
@@ -175,22 +175,14 @@ sys.exit(1)
     again = service.future.result(timeout=60)
     rows = m.campaign.ledger_rows(t.task)
     assert rows[0] == base and m.sha(profile) == pin and m.sha(t.task) == case["task_sha256"]
-    if mode in ("denied","omitted-no-drill","omitted-zero"):
-        assert len(rows)==1 and not (root/"stop-drill").exists() and not again["case_complete"]
-        if mode=="denied":
-            assert not calls and again["state"] in ("HOLD_RECONCILE","RECOVER_NUMERICS")
-        elif mode=="omitted-zero":
-            assert not calls and again["control"]["reason"]=="BUDGET_EXHAUSTED"
-        else:
-            assert any("intervention" in c for c in calls)
-            assert again["control"]["reason"]=="STOP_DRILL_NOT_ENROLLED"
-        return
-    if mode in ("changed","no-drill"):
+    if mode in ("denied","omitted-zero","changed"):
         assert not calls and len(rows)==1 and not (root/"stop-drill").exists()
-        if mode=="changed":
-            assert "no native RNG source division failure" in again["reason"]
+        if mode=="denied":
+            assert again["state"] in ("HOLD_RECONCILE","RECOVER_NUMERICS")
+        elif mode=="omitted-zero":
+            assert again["control"]["reason"]=="BUDGET_EXHAUSTED"
         else:
-            assert again["control"]["reason"]=="STOP_DRILL_NOT_ENROLLED"
+            assert "no native RNG source division failure" in again["reason"]
         return
     assert calls and len(rows) == (1 if veto else 2), (again.get("state"), again.get("reason"), again.get("failure"))
     service.disconnect()
@@ -209,10 +201,7 @@ sys.exit(1)
     child = rows[1]
     if supplement:
         assert child["input_sha256"] == candidate
-        proof=m.wf.read(root/"stop-drill"/"stop.json")
-        assert proof["exit_code"]==124 and proof["active_at_close"]==0
-        assert proof["fixture"]["job_root_pid"]!=base["job_root_pid"]
-        assert proof["first_submit_ns"]==base["first_submit_ns"]
+    assert not (root/"stop-drill").exists()
     follow=again["request"]["correction"]
     assert follow["history"][0]["decision"]=="INVALID" and not follow["history"][0]["scores"]
     assert follow["research_summary"]["candidate"]==child["input_sha256"]

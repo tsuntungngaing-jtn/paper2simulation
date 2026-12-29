@@ -183,7 +183,7 @@ def verify_release(root, base, task, child, stamp, guard, history):
     require(child_doc == dict(doc, plan=child_doc["plan"], revision=request)
             and wf.read(root/child_doc["plan"]) == child
             and request.get("authorized") is True, "changed corrective task")
-    require(request["stop_receipt"] == req["stop_receipt"]
+    require(request.get("stop_receipt") == req.get("stop_receipt")
             and request["parent_sha256"] == base["input_sha256"], "changed recovery request")
     if len(auto)==2:
         return record
@@ -506,8 +506,7 @@ def run(path, report, folder, doc, out, finish, execute):
                 return finish("EXHAUSTED", reason="No frozen paper source or research disabled")
             if not replay and not execute:
                 return finish("RESEARCH_PENDING", reason="Prepared trials measured. Re-diagnosis required.")
-            if not replay and (wf.read(path)!=doc or not req.get("stop_receipt")
-                    or not managed_job.stop_path(root,req["stop_receipt"]).is_file()):
+            if not replay and (wf.read(path)!=doc or not managed_job.stop_ready(root,req,base)):
                 return finish("INPUT_CHANGED" if wf.read(path)!=doc else "STOP_RECEIPT_UNAVAILABLE")
         if resume_study:
             from . import adaptive_repair
@@ -711,7 +710,7 @@ def run(path, report, folder, doc, out, finish, execute):
                 agent_route=False
                 if not replay and not execute:
                     return finish("RESEARCH_PENDING")
-                if not replay and (not req.get("stop_receipt") or not managed_job.stop_path(root,req["stop_receipt"]).is_file()):
+                if not replay and (not managed_job.stop_ready(root,req,base)):
                     return finish("STOP_RECEIPT_UNAVAILABLE")
                 if wf.read(path)!=doc or report["binding"].get("trial_policy_sha256")!=wf.digest(cfg):
                     return finish("INPUT_CHANGED")
@@ -740,7 +739,7 @@ def run(path, report, folder, doc, out, finish, execute):
                 if not point:
                     return finish("REVISION_MISMATCH" if replay else method,reason="No distinct study geometry")
             if agent_route and not selected_control and (execute or replay):
-                if not replay and (not req.get("stop_receipt") or not managed_job.stop_path(root,req["stop_receipt"]).is_file()):
+                if not replay and (not managed_job.stop_ready(root,req,base)):
                     return finish("STOP_RECEIPT_UNAVAILABLE")
                 if wf.read(path)!=doc:
                     return finish("INPUT_CHANGED")
@@ -832,7 +831,7 @@ def run(path, report, folder, doc, out, finish, execute):
             if not replay:
                 if not execute:
                     return finish("CORRECTION_PROPOSED")
-                if not req.get("stop_receipt") or not managed_job.stop_path(root,req["stop_receipt"]).is_file():
+                if not managed_job.stop_ready(root,req,base):
                     return finish("STOP_RECEIPT_UNAVAILABLE")
                 if wf.read(path)!=doc or managed_job.remaining(end)<=budget:
                     return finish("INPUT_CHANGED" if wf.read(path)!=doc else "INSUFFICIENT_TIME")
@@ -888,7 +887,7 @@ def run(path, report, folder, doc, out, finish, execute):
         out["proposal"] = item
         if not execute:
             return finish("CORRECTION_PROPOSED")
-        if not req.get("stop_receipt") or not managed_job.stop_path(root,req["stop_receipt"]).is_file():
+        if not managed_job.stop_ready(root,req,base):
             return finish("STOP_RECEIPT_UNAVAILABLE")
         if wf.read(path)!=doc:
             return finish("INPUT_CHANGED")

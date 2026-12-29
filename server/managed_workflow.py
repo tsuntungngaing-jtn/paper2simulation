@@ -500,6 +500,7 @@ def run(owner):
             attach(owner.folder,doc,report,result,True)
             return result
         owner.parent=base["terminal_sha256"]
+        owner.checked_parent=base
         if expired(base):
             return dict(result,state="EXPIRED")
         if report["verdict"]=="PAIR_PENDING" and owner.cfg.get("peer_task"):
@@ -529,9 +530,10 @@ def run(owner):
         if not owner.recovery:
             check_generation(base,owner.boot)
         ref=doc["revision"].get("stop_receipt")
-        if not ref:
+        guarded=managed_job.guarded_revision(owner.root,base)
+        if not guarded and not ref:
             return dict(result,state="STOP_RECEIPT_UNBOUND")
-        if owner.recovery or not managed_job.stop_path(owner.root,ref).is_file():
+        if not guarded and (owner.recovery or not managed_job.stop_path(owner.root,ref).is_file()):
             from .improve_case import run as preview
             proposal=preview(task,False)
             if proposal["state"] not in ("PROPOSED","CORRECTION_PROPOSED","RESEARCH_PENDING"):
@@ -542,7 +544,7 @@ def run(owner):
         if owner.recovery:
             require(ref=="stop-drill/stop.json","UNBOUND_REBOOT_DRILL")
             require(owner.cfg.get("allow_stop_drill") is True,"STOP_DRILL_NOT_ENROLLED")
-        if not managed_job.stop_path(owner.root,ref).is_file():
+        if not guarded and not managed_job.stop_path(owner.root,ref).is_file():
             if not owner.cfg.get("allow_stop_drill") is True:
                 return dict(result,state="STOP_DRILL_NOT_ENROLLED")
             if ref!="stop-drill/stop.json":
@@ -572,12 +574,10 @@ def run(owner):
 
 
 class Service:
-    def __init__(self,file,key,*,enable_stop=False,rng_recovery=None,rng_stop_drill=False,rng_first=None):
-        require(not rng_stop_drill or rng_recovery,"RNG stop fixture requires a bound recovery")
+    def __init__(self,file,key,*,enable_stop=False,rng_recovery=None,rng_first=None):
         require(not rng_first or not rng_recovery,"first trial and recovery are mutually exclusive")
         self.rng_first=tuple(rng_first) if rng_first else None
         self.rng_recovery=tuple(rng_recovery) if rng_recovery is not None else None
-        self.rng_stop_drill=rng_stop_drill
         self.file=Path(file)
         self.key=key
         self.pool=ThreadPoolExecutor(max_workers=1)
@@ -734,7 +734,6 @@ class Service:
                             and owner.cfg["action"]=="RUN_AND_REVIEW" and not owner.cfg["r4"],
                             "RNG recovery requires the original failed managed release")
                     owner.rng_recovery=self.rng_recovery
-                    owner.rng_stop_drill=self.rng_stop_drill
                 if self.cancel.is_set():
                     return dict(state="STOPPED_BEFORE_RUN")
                 if self.closed.is_set():
@@ -910,15 +909,15 @@ def prepare(task, output, *, peer=None, original=None, drill=False, personal=Fal
     file=Path(output).resolve()
     require(not file.is_relative_to(root),"WRONG_ROOT")
     import json
-    if not (personal and file.exists()):
+    require(not Path(output).is_symlink(),"unsafe host profile")
+    if not file.exists():
         with file.open("x",encoding="utf8") as out:
             json.dump(cfg,out,indent=2)
     elif file.read_bytes()!=json.dumps(cfg,indent=2).replace("\n",os.linesep).encode("utf8"):
-        raise ValueError("changed personal profile or inputs")
+        raise ValueError("changed personal profile or inputs" if personal else "changed profile or inputs")
     key=sha(file)
     with enrolled(file,key,cfg["operation_id"]) as owner:
-        if personal:
-            require(owner.cfg==cfg,"changed personal scope")
+        require(owner.cfg==cfg,"changed profile scope")
         return key
 
 
