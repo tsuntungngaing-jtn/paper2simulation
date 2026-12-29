@@ -141,7 +141,11 @@ def amendment(owner,base,doc,item):
     file=direct(register(owner.root))
     frozen=wf.read(file)
     case=frozen["cases"][owner.root.name]
-    require("revision" not in doc and doc.get("autonomy",{}).get("authorized",True) is True
+    # With an existing revision this binds the terminal and candidate only.
+    # managed_job.revision keeps the frozen terms and never replaces a denial.
+    revision=doc.get("revision")
+    require(("revision" not in doc or (isinstance(revision,dict) and revision.get("authorized") is True))
+            and doc.get("autonomy",{}).get("authorized",True) is True
             and trial_policy.enabled(doc) and not doc.get("calibration_plan")
             and frozen["authorized"] is True and ref==frozen["authorization_ref"] and ref.strip()
             and sha(file)==owner.cfg["fyp_sha256"] and case.get("admission")=="first-managed-v1"
@@ -162,7 +166,7 @@ def amendment(owner,base,doc,item):
 def verify(owner,base,doc,binding):
     """Recompute inside the original writer transaction. Never call an agent here."""
     item,source,payload=candidate(owner,base,doc)
-    if "revision" not in doc:
+    if "revision" not in doc or hasattr(owner,"rng_recovery"):
         grant=amendment(owner,base,doc,item)
         require(grant==owner.rng_grant and
                 wf.read(direct(owner.folder/("rng-grant-"+wf.digest(grant)+".json")))==grant,

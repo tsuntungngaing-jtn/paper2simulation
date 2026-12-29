@@ -74,9 +74,12 @@ Add `--drill` only when a disposable independent stop test is authorized on the 
 For a new authorized response task, run `campaign.compile_task` before freezing the
 selection and use its returned task. The policy name alone grants no authority.
 
-If a first-managed COMSOL RNG baseline failed during source assembly without
-saving a solution, and the frozen task **omitted** `revision`, the enrolled host
-can bind existing correction authority without editing that task. Start the same
+For a failed first-managed COMSOL RNG assembly or Newton solve with a
+persisted first-trial binding, use recovery even if the frozen task already
+contains `revision.authorized=true`. The terminal and repair identify the
+transition from the first trial. The original revision terms still apply.
+When the task omitted `revision`, the host can bind existing correction
+authority as before. Leave the frozen task intact and start the same
 `scripts/managed_stdio.py` with
 `--rng-recovery FAILED_TERMINAL_SHA256 REPAIR_SHA256 AUTHORIZATION_REF`.
 Use the original FYP authorization reference only when its scope covers this

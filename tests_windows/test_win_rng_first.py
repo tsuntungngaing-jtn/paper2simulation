@@ -36,8 +36,11 @@ Iter SolEst ResEst Damping Stepsize #Res #Jac #Sol LinErr LinRes
 @pytest.mark.parametrize("mode", ["first", "extended-first", "veto", "tamper", "candidate", "authority", "foreign", "late",
                                   "failure","experiment-veto","decision","metric","physical","interrupted",
                                   "newton","newton-veto","newton-mismatch","newton-no-drill","newton-failure",
-                                  "newton-expired","newton-chain","newton-extended","newton-chain-hold","newton-chain-long"])
+                                  "newton-expired","newton-chain","newton-extended","newton-chain-hold","newton-chain-long",
+                                  "newton-extended+revision","newton-chain-long+revision",
+                                  "newton-mismatch+revision","newton-extended+denied"])
 def test_coupled_first_managed(tmp_path, monkeypatch, request, mode):
+    mode, _, revision = mode.partition("+")
     newton = mode.startswith("newton")
     parent = tmp_path / "round"
     parent.mkdir()
@@ -65,7 +68,11 @@ def test_coupled_first_managed(tmp_path, monkeypatch, request, mode):
                  improvement=dict(trial_policy="response-v1", pivot_strategy="physics-discovery-v1",
                                   research_agent=True, max_revisions="until_deadline"),
                  metrics=dict(bulk=dict(reference=300, unit="K", definition="mean", source="fixture")))
-    del t.doc["revision"]
+    if revision:
+        t.doc["revision"]=dict(authorized=revision=="revision",reason="Existing numerical correction",
+                               stop_receipt="stop-drill/stop.json")
+    else:
+        del t.doc["revision"]
     t.recipe.write_bytes(rng_native.render(params).encode())
     t.f.write(dict(case_id="duct", operation_id="first", recipe=t.recipe.name, root=str(root), viscous="rng-ke"))
     put(t.task, t.doc)
@@ -186,6 +193,9 @@ original=subprocess.Popen''')
     rows = m.campaign.ledger_rows(t.task)
     assert all(m.sha(p)==digest for p,digest in frozen.items())
     assert not (root/"stop-drill").exists()
+    if revision=="denied":
+        assert not rows and not launches and not reviews, result
+        return
     if mode=="failure" or newton:
         base,=rows
         assert base["state"]=="FAILED" and base["submissions"]==1 and base["active_at_close"]==0

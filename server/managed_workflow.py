@@ -23,7 +23,7 @@ def runtime_identity(route="managed"):
     functions=[rng_native.render,rng_inspect.inspect,rng_closure.check_release,
                wf.run,numerical_verification.assess,Service.call,rng_recovery.resume,rng_first.bind,
                rng_newton.trace,rng_newton.experiment,rng_stationary.augment,
-               rng_recovery.followup,assumption_search.observe,assumption_search.propose]
+               rng_recovery.followup,rng_recovery.amendment,rng_recovery.verify,assumption_search.observe,assumption_search.propose]
     return dict(route=route,package=__version__,python=sys.version.split()[0],pid=os.getpid(),
         template_sha256=sha(rng_native.TEMPLATE),
         code_sha256={f.__module__+"."+f.__qualname__:hashlib.sha256(marshal.dumps(f.__code__)).hexdigest()
