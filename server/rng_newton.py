@@ -10,6 +10,7 @@ LIMIT = r"(?:达到(?:了)?最大牛顿迭代次数|Maximum number of Newton ite
 HEADER = re.compile(r"^\s*Iter\s+SolEst\s+ResEst\s+Damping\s+Stepsize\s+#Res\s+#Jac\s+#Sol\b",re.I)
 PROGRESS = re.compile(
     r"^(?:(?:当前进度|Current progress|Progress|Memory|内存)\s*[:：]|"
+    r"预计.*内存(?:使用|用量)|Estimated\b.*\bmemory\b|"
     r"找到.*矩阵|(?:Found|Detected).+matrix|缩放因变量|Scales? for dependent variables|"
     r"已使用.*零空间|.*null.space function|.*\(comp1\.rng[QZ]\)\s*[:：])",re.I)
 

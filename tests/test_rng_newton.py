@@ -79,9 +79,12 @@ Memory: 1100/1200 2000/2100
 已使用正交零空间函数。
 当前进度: 9 % - 矩阵分解
 Memory: 1300/1400 1500/1600
+预计“MUMPS”中的总内存使用率为：1.25 GB。
 """
     mixed=TABLE.replace("  Iter",prelude+"  Iter").replace("  3 20","Memory: 10/20 20/30\n  3 20")
     assert trace(LOG.encode(),mixed.encode())["steps"]==4
+    english=mixed.replace("预计“MUMPS”中的总内存使用率为：1.25 GB。","Estimated total memory usage in MUMPS: 1.25 GB.")
+    assert trace(LOG.encode(),english.encode())["steps"]==4
     for different in ("系数形式偏微分方程 4","Iter SolEst Damping Stepsize","Laminar Flow"):
         with pytest.raises(ValueError):
             trace(LOG.encode(),mixed.replace(prelude,different+"\n"+prelude).encode())
