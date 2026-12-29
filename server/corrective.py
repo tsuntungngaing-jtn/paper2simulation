@@ -355,9 +355,12 @@ def run(path, report, folder, doc, out, finish, execute):
         permitted=measured_trial
         if recovery and row["state"]=="FAILED":
             trial.update(scores={},finished_ns=row["finished_ns"])
-            error=("RNG_NEWTON_LIMIT" if "newton" in recovery["request"]["evidence"]
-                   else "RNG_SOURCE_ASSEMBLY") if row is base else "NATIVE_REVIEW"
+            observed=recovery["request"]["evidence"].get("newton")
+            error="NATIVE_REVIEW"
             if row is base:
+                error=("RNG_SOURCE_ASSEMBLY" if observed is None else
+                       "RNG_NONFINITE_RESIDUAL" if observed.get("kind")=="nonfinite_residual" else
+                       "RNG_NEWTON_LIMIT")
                 # There is no field response before assembly succeeds. Only the
                 # specific reviewed numerical experiment can supply that response.
                 from functools import partial
@@ -430,6 +433,8 @@ def run(path, report, folder, doc, out, finish, execute):
             pool.update(candidates(root,doc,plan,base,nxt))
             seeds.add(h)
             proposal=opinion["request"]
+            if proposal["evidence"].get("newton",{}).get("kind")=="nonfinite_residual":
+                trial["reason"]="RNG_NONFINITE_RESIDUAL"
             generated_plans[h]=dict(field="solver",source=nxt["source"],review=opinion["key"],
                 hypothesis=proposal["hypothesis"],prediction=proposal["prediction"],
                 alternative=opinion["reply"]["alternative"],falsifier=opinion["reply"]["falsifier"],

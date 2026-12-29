@@ -149,6 +149,56 @@ _BACKTRACK = _TEMPLATE.replace("/*RNG_NEWTON*/", r"""            block.set("subd
         }""")
 
 
+# 6.3 Tables 6-66 (SegregatedStep) and 2-111 (probes). niterCMP counts
+# outer iterations. A stored expression is not evidence of effective damping.
+_FLOW = r"""
+        SolverFeature flow=null;
+        for(String tag:seg.feature().tags()) {
+            var step=seg.feature(tag);
+            if(!step.isActive() || !"SegregatedStep".equals(step.getType())) continue;
+            var group=new HashSet<String>();
+            for(String field:step.getStringArray("segvar")) group.add(field.replaceFirst("^comp1[_.]",""));
+            if(!group.contains("u") && !group.contains("p")) continue;
+            require(flow==null && group.equals(Set.of("u","p")),"ambiguous flow group");
+            flow=step;
+        }
+        require(flow!=null && "const".equals(flow.getString("subdtech")) &&
+            "iter".equals(flow.getString("subtermconst")) && flow.getInt("subiter")==1,
+            "expected one constant flow step");
+        String schedule="if(niterCMP==1,/*TRIAL*/,/*ORIGINAL*/)";
+        if(configure) {
+            require(flow.getDouble("subdamp")==/*ORIGINAL*/,"flow damping changed before trial");
+            flow.set("subdamp",schedule);
+        }
+        String actual=flow.getString("subdamp");
+        System.err.println("RNG flow "+flow.tag()+" subdamp="+actual);
+        require(schedule.equals(actual.replaceAll("\\s+","")),"first-only flow schedule unavailable");
+        if(configure) {
+            // The last active group is u,p. Outer probes cannot observe a rejected inner trial.
+            var file=Path.of("rng-extrema.txt").toAbsolutePath();
+            require(!Files.exists(file),"existing RNG probe data");
+            m.result().table().create("rngExtrema","Table");
+            var table=m.result().table("rngExtrema");
+            table.set("storetable","inmodelandonfile");
+            table.set("filename",file.toString());
+            String[] expr={"sqrt(abs(rngS2))","rngQ","rngZ","2*rngQ-rngZ","2*rngZ-rngQ"};
+            String[] names={"Strain","Q","Z","NutLog","SinkLog"};
+            for(int i=0;i<expr.length;i++) for(String kind:new String[]{"minimum","maximum"}) {
+                String tag="rng"+names[i]+kind;
+                m.component("comp1").probe().create(tag,"Domain");
+                var probe=m.component("comp1").probe(tag);
+                probe.selection().named("rngFluid");
+                probe.set("type",kind);
+                probe.set("points","integration");
+                probe.set("expr",expr[i]);
+                probe.set("table","rngExtrema");
+                probe.genResult(seq.tag());
+            }
+            seg.set("probesel","all");
+        }
+"""
+
+
 def augment(source, params):
     if "subiterations" in params and params.get("stationary") != "extend":
         raise ValueError("observed limit requires an RNG extension")
@@ -174,6 +224,14 @@ def augment(source, params):
         block=block.replace('String method=block.getString("subbackmethod");',
             'require("tol".equals(mode) && block.getInt("maxsubiter")=='+str(cap)+',"cap changed");\n'
             '            String method=block.getString("subbackmethod");')
+    if "first_flow" in params:
+        d=params["first_flow"]
+        if (params["stationary"]!="backtracking" or type(d) not in (int,float)
+                or not 0<d<=1 or d/2==0):
+            raise ValueError("invalid observed flow damping")
+        hook=_FLOW.replace("/*TRIAL*/",str(d/2)).replace("/*ORIGINAL*/",str(d))
+        anchor="        if(configure) stationary(m,false);"
+        block=block.replace(anchor,hook+anchor)
     build = "    static void build(Model m) {"
     results = "    static void results(Model m) {"
     reports = "    static Map<String,Double> readReports(Model m,boolean evaluate) {"

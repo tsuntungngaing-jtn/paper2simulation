@@ -336,14 +336,14 @@ def _recover_newton(mode, invoke, task, base, recovery, digest, launches, review
     assert len(launches)==2 and len(reviews)==1 and m.campaign.ledger_rows(task)==rows
 
 
-def _revisit_hold(invoke, task, grant, rows, launches, reviews):
+def _revisit_hold(invoke, task, grant, rows, launches, reviews, *,
+                  text="Q and Z share the active stationary step ss3 with manual unit scales."):
     """Only fresh evidence against the original HOLD reaches the independent reviewer."""
     n = len(reviews)
     old, = (p for p in task.parent.rglob("c3-rng-numerics-*.json") if m.wf.read(p)["reply"]["verdict"]=="HOLD")
     original = m.sha(old)
     evidence = task.parent.parent.parent / "inspection.json"
-    note = dict(review_sha256=original, source="synthetic independent solver tree",
-                text="Q and Z share the active stationary step ss3 with manual unit scales.")
+    note = dict(review_sha256=original, source="synthetic independent solver tree", text=text)
     replay = invoke(None, **grant)[1]
     assert replay["request"]["correction"]["state"]=="HOLD_AGENT_REVIEW", replay
     assert len(reviews)==n and len(launches)==len(rows)
@@ -369,7 +369,8 @@ def _revisit_hold(invoke, task, grant, rows, launches, reviews):
     assert m.sha(old)==original and m.wf.read(old)["reply"]["verdict"]=="HOLD"
 
 
-@pytest.mark.parametrize("mode", ["MATCH", "HOLD", "AUTO", "OMITTED", "DENIED", "EXPIRED", "EXPIRED_NO_TRACE", "LONG"])
+@pytest.mark.parametrize("mode", ["MATCH", "HOLD", "AUTO", "OMITTED", "DENIED", "EXPIRED", "EXPIRED_NO_TRACE", "LONG",
+                                  "NONFINITE"])
 def test_rng_comparison_recovery(tmp_path, monkeypatch, request, mode):
     """Replay a failed independently registered comparison on a patched host."""
     from test_version_comparison import Compare, patched_checkout
@@ -429,6 +430,11 @@ def test_rng_comparison_recovery(tmp_path, monkeypatch, request, mode):
             return {k:"check original residuals" for k in kwargs["schema"]["required"]}
         if "intervention" in payload:
             reviews.append(payload)
+            if payload["evidence"]["newton"].get("kind")=="nonfinite_residual":
+                return dict(reply(), verdict="MATCH" if payload.get("supplements") else "HOLD",
+                            reason="Check the velocity and pressure step before testing its first update.",
+                            falsifier="A nonfinite residual recurs before the next joint step.",
+                            next_check="Compare first and later velocity and pressure damping.")
             return dict(reply(), verdict=verdict, reason="inspect the decreasing joint Newton estimates")
         return reply()
 
@@ -437,11 +443,23 @@ def test_rng_comparison_recovery(tmp_path, monkeypatch, request, mode):
         assert action == "independent"
         launches.append(action)
         worker = fx.fx.JAVA
-        if len(launches)==1:
-            progress = "" if mode=="EXPIRED_NO_TRACE" else _PROGRESS
-            worker = worker.split('if mode=="failure":')[0] + (
-                f"sys.stderr.buffer.write({_NEWTON_LOG.encode()!r})\n"
-                f"pathlib.Path('progress.log').write_bytes({progress.encode()!r})\nsys.exit(1)\n")
+        if len(launches)==1 or mode=="NONFINITE":
+            log, progress = _NEWTON_LOG, "" if mode=="EXPIRED_NO_TRACE" else _PROGRESS
+            if len(launches)==2:
+                log += "RNG Newton ss3 tol maxsubiter=6 subtermonres=auto subntolfact=1\n"
+                progress += "4 0.09 1 0.5 0.1 6 4 8\n5 0.08 0.9 0.6 0.1 7 5 10\n6 0.07 0.6 0.7 0.1 8 6 12\n"
+            if len(launches)>=3:
+                from test_rng_nonfinite import LOG, PROGRESS
+                log, progress = LOG, PROGRESS
+            if len(launches)==4:
+                log = log.split("Stationary Solver")[0] + "RNG flow ss5 subdamp=if(niterCMP==1,0.25,0.5)\n"
+                progress = progress.replace("1.6 0.5 1.6", "1.6 0.25 1.6") + (
+                    "1 0.03 0.002 1 0.03 6 3 3 0 0\nVelocity u, Pressure p\n"
+                    "Iter SolEst Damping Stepsize #Res #Jac #Sol LinErr LinRes\n1 0.1 0.5 0.1 4 2 2 0 0\n")
+            worker = worker.replace('if mode=="failure": sys.exit(9)',
+                f"sys.stderr.buffer.write({log.encode()!r})\n"
+                f"pathlib.Path('progress.log').write_bytes({progress.encode()!r})\n"
+                + ("sys.exit(1)" if len(launches)<4 else ""))
         return [sys.executable, "-I", "-B", "-c", script, str(fx.fx.ROOT), worker, READER]
 
     monkeypatch.setattr(c3_research.r4.agent, "consult", consult)
@@ -500,6 +518,31 @@ def test_rng_comparison_recovery(tmp_path, monkeypatch, request, mode):
         observed, result = invoke(grant)
         assert observed["observation"]["submissions"]==1
         assert observed["diagnosis"]["candidate"]==digest, observed
+        if mode=="NONFINITE":
+            rows=m.campaign.ledger_rows(pair.task)
+            record=result["request"]["correction"]
+            assert record["state"]=="HOLD_AGENT_REVIEW", record.get("reason")
+            assert len(rows)==len(reviews)==len(launches)==3 and rows[0]==base
+            assert all(r["state"]=="FAILED" and r["active_at_close"]==0 for r in rows)
+            assert all(t["decision"]=="INVALID" and not t["scores"] for t in record["history"])
+            assert [q["evidence"]["terminal"] for q in reviews]==[r["terminal_sha256"] for r in rows]
+            assert [q["parameters"]["stationary"] for q in reviews]==["coupled","extend","backtracking"]
+            status, held=invoke(grant)
+            diagnosis=status["diagnosis"]
+            assert diagnosis["evidence"]["newton"]["kind"]=="nonfinite_residual"
+            expected=rng_native.render(dict(params,stationary="backtracking",first_flow=0.5)).encode()
+            assert diagnosis["candidate"]==reviews[-1]["candidate"]==sha256(expected).hexdigest()
+            assert len(launches)==len(reviews)==3 and not held["scientific_pass"]
+            def revisit(_, rng_evidence=None):
+                return invoke(grant, rng_evidence)
+            _revisit_hold(revisit,pair.task,{},rows,launches,reviews,
+                          text="The last active group is const u,p with one reported update at damping 0.5.")
+            child=m.campaign.ledger_rows(pair.task)[-1]
+            assert child["workflow_owner"]==pin and child["revision_of"]==asset
+            assert child["comparison_repair"]["original_archive"]==m.sha(pair.archive)
+            assert (Path(child["folder"])/"NativeRecipe.java").read_bytes()==expected
+            assert m.sha(pair.r.db)==original and all(m.sha(p)==h for p,h in frozen.items())
+            return
         assert len(reviews)==1 and reviews[0]["evidence"]["terminal"]==base["terminal_sha256"], result
         assert reviews[0]["candidate"]==digest and not result["scientific_pass"]
         assert result["case"]["comparison_repair"]["original_archive"]==m.sha(pair.archive)

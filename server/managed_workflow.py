@@ -648,12 +648,13 @@ class Service:
                     rng_first.bind(owner,self.rng_first,locks,observe=True)
                 status=progress.status(owner)
                 if (not status["case_complete"] and status["observation"]["phase"]=="FAILED"
-                        and status["observation"]["submissions"]==1 and progress.rng_registered(owner)
+                        and progress.rng_registered(owner)
                         and owner.plan["solver"]=="comsol"):
                     from .rng_recovery import diagnosis
-                    base,=campaign.ledger_rows(owner.task)
-                    owner.check_binding(base,base)
-                    status["diagnosis"]=diagnosis(owner,base,wf.read(owner.task))
+                    rows=campaign.ledger_rows(owner.task)
+                    if rows and all(r["state"]=="FAILED" for r in rows):
+                        owner.check_binding(rows[-1],rows[0])
+                        status["diagnosis"]=diagnosis(owner,rows[-1],wf.read(owner.task))
                 return status
         except Exception as exc:
             return dict(state="HOLD_RECONCILE",reason=str(exc),case_complete=False,
