@@ -139,7 +139,7 @@ def ensure(path):
         if (not clean or base["submissions"] != 1 or (children and not recovery)
                 or base["active_at_close"] != 0
                 or base["plan_sha256"] != lc.fr.content_digest(plan)
-                or base["input_sha256"] != lc.fr._hash(root/plan["recipe"])
+                or base["input_sha256"] != lc.fr._hash(lc.selected_asset(root,plan))
                 or base["deadline_ns"]-base["first_submit_ns"] != lc.FOUR_HOURS_NS):
             raise ValueError("no matching clean Java baseline")
         limit = min(time.time_ns()+120*10**9, base["deadline_ns"])

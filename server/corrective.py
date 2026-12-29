@@ -340,7 +340,8 @@ def run(path, report, folder, doc, out, finish, execute):
         permitted=measured_trial
         if recovery and row["state"]=="FAILED":
             trial.update(scores={},finished_ns=row["finished_ns"])
-            error="RNG_SOURCE_ASSEMBLY" if row is base else "NATIVE_REVIEW"
+            error=("RNG_NEWTON_LIMIT" if "newton" in recovery["request"]["evidence"]
+                   else "RNG_SOURCE_ASSEMBLY") if row is base else "NATIVE_REVIEW"
             if row is base:
                 # There is no field response before assembly succeeds. Only the
                 # specific reviewed numerical experiment can supply that response.

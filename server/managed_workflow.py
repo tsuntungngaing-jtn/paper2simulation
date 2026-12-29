@@ -19,8 +19,10 @@ def runtime_identity(route="managed"):
     """Report code actually loaded here. Do not infer a Git revision from a working directory."""
     import hashlib, marshal, sys
     from . import __version__, rng_closure, rng_native, rng_inspect, numerical_verification, rng_recovery, rng_first
+    from . import rng_newton, rng_stationary
     functions=[rng_native.render,rng_inspect.inspect,rng_closure.check_release,
-               wf.run,numerical_verification.assess,Service.call,rng_recovery.resume,rng_first.bind]
+               wf.run,numerical_verification.assess,Service.call,rng_recovery.resume,rng_first.bind,
+               rng_newton.trace,rng_newton.experiment,rng_stationary.augment]
     return dict(route=route,package=__version__,python=sys.version.split()[0],pid=os.getpid(),
         template_sha256=sha(rng_native.TEMPLATE),
         code_sha256={f.__module__+"."+f.__qualname__:hashlib.sha256(marshal.dumps(f.__code__)).hexdigest()
@@ -188,8 +190,7 @@ class Enrollment:
     def check_binding(self, row, base):
         if hasattr(self,"rng_first"):
             from .rng_first import verify_snapshot
-            require(row is base, "coupled first trial cannot authorize revisions")
-            verify_snapshot(self,row)
+            verify_snapshot(self,base)
         require(lc.identity(row) == self.identity and row["solver"] == self.plan["solver"]
                 and row["first_submit_ns"] == base["first_submit_ns"]
                 and row["deadline_ns"] == base["deadline_ns"]
@@ -216,8 +217,14 @@ class Enrollment:
         # Called again inside the original revision transaction before any worker launch.
         if hasattr(self,"rng_first"):
             from .rng_first import verify_snapshot
-            require(base is None,"first RNG trial only")
-            verify_snapshot(self,row)
+            verify_snapshot(self,base if base is not None else row)
+            if base is not None:
+                grant=getattr(self,"rng_grant",None)
+                review=getattr(self,"rng_review",None)
+                require(grant and review and grant["terminal"]==base["terminal_sha256"]
+                        and grant["candidate"]==row["input_sha256"]==review["request"]["candidate"]
+                        and row["parent_binding"]==wf.digest(review) and review["reply"]["verdict"]=="MATCH",
+                        "first trial alone cannot authorize a revision")
         if "comparison_location" in self.cfg:
             from .version_comparison import verify_location
             verify_location(self,registered=True)
@@ -387,6 +394,11 @@ def run(owner):
                         return dict(state="EXPIRED_UNMET",deadline_ns=row["deadline_ns"],
                                     correction=expired_revision(task,rows))
                     return dict(state="EXPIRED_UNMET",deadline_ns=row["deadline_ns"])
+                if (row is not rows[0] and rows[0]["state"]=="FAILED" and row["solver"]=="comsol"
+                        and row["state"]=="FAILED" and row.get("parent_binding") and "fyp_sha256" in owner.cfg):
+                    from .fyp_legacy import terminal
+                    terminal(row,owner.root/".paper2simu-local",None,time.time_ns(),verify_failed=True)
+                    continue
                 if not (row is rows[0] and row["state"]=="FAILED" and row["solver"]=="comsol"
                         and "fyp_sha256" in owner.cfg):
                     return dict(state="HOLD_RECONCILE",reason=row.get("error") or row["state"])
@@ -451,11 +463,14 @@ def run(owner):
                     baseline_verdict=report["verdict"],deadline_ns=report.get("deadline_ns"))
         if report.get("verification"):
             result["verification"]=report["verification"]
-        if hasattr(owner,"rng_first"):
+        if hasattr(owner,"rng_first") and not hasattr(owner,"rng_recovery"):
             # A first-trial decision cannot grant an automatic retry or a correction.
             if current:
                 require(len(current)==1, "unexpected later RNG trial")
-                if current[0]["state"]=="CLOSED":
+                if current[0]["state"]=="FAILED":
+                    from .rng_recovery import diagnosis
+                    result["diagnosis"]=diagnosis(owner,current[0],doc)
+                elif current[0]["state"]=="CLOSED":
                     owner.check(current[0],current[0])
                 result.update(deadline_ns=current[0].get("deadline_ns"),
                               parent_terminal_sha256=current[0].get("terminal_sha256"))
@@ -621,7 +636,14 @@ class Service:
                 from . import rng_first
                 if rng_first.present(owner):
                     rng_first.bind(owner,self.rng_first,locks,observe=True)
-                return progress.status(owner)
+                status=progress.status(owner)
+                if (hasattr(owner,"rng_first") and status["state"]=="RECOVER_NUMERICS"
+                        and status["observation"]["submissions"]==1):
+                    from .rng_recovery import diagnosis
+                    base,=campaign.ledger_rows(owner.task)
+                    owner.check(base,base)
+                    status["diagnosis"]=diagnosis(owner,base,wf.read(owner.task))
+                return status
         except Exception as exc:
             return dict(state="HOLD_RECONCILE",reason=str(exc),case_complete=False,
                         failure=progress.failure(exc,"workflow_status"),next_action="RECONCILE_ORIGINAL")
@@ -719,7 +741,9 @@ class Service:
                     return dict(state="HOST_CLOSED")
                 from . import rng_first
                 if self.rng_first or rng_first.present(owner):
-                    rng_first.bind(owner,self.rng_first,locks)
+                    # A recovery can only read an existing first-trial snapshot.
+                    # Its separate terminal/candidate grant is checked in resume().
+                    rng_first.bind(owner,self.rng_first,locks,observe=self.rng_recovery is not None)
                 result=self.drive(owner) if hasattr(self,"operation") else self.dispatch(owner)
                 if self.cancel.is_set():
                     return self.stopped(owner)

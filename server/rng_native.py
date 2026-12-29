@@ -115,7 +115,7 @@ OUTWARD={"massInOutward","massOut","energyInOutward","energyOut","jointOutward",
 def reports(post,params=None):
     p=params or {}
     raw=list(REPORTS)
-    if p.get("stationary")=="coupled":
+    if p.get("stationary") in ("coupled","extend","backtracking"):
         # Extrema of the saved fluid solution, not of rejected Newton iterates.
         raw.extend((name+bound,bound+"Volume","rngFluid",field,"1")
                    for name,field in (("logK","rngQ"),("logEpsilon","rngZ"))
@@ -146,7 +146,7 @@ def signals(params=None):
     outward=(OUTWARD-{"dragWall"}) | set(POST_MOMENTUM.values()) if post else OUTWARD
     for key in outward:
         result[key].update(normal="outward",frame="fixed")
-    if (params or {}).get("stationary")=="coupled":
+    if (params or {}).get("stationary") in ("coupled","extend","backtracking"):
         from . import rng_eta
         result.update(rng_eta.signals())
     return result
@@ -201,7 +201,8 @@ def _log_variables(variables,composite):
 
 
 def render(params):
-    if not isinstance(params,dict) or set(params)-{"wallLaw","epsilonInlet","postProbe","stationary"}!=set(UNITS):
+    if (not isinstance(params,dict) or set(params)-{"wallLaw","epsilonInlet","postProbe","stationary","subiterations"}!=set(UNITS)
+            or ("subiterations" in params and params.get("stationary")!="extend")):
         raise ValueError("supply exactly the reviewed channel parameters in SI")
     for key in UNITS:
         number(params[key],key not in ("postR","rngPout","rngLoad","postX"))

@@ -433,10 +433,12 @@ def sealed_history(task):
                 selected_after=best["asset"] if best else None))
             continue
         if row is base and row["state"]=="FAILED" and row["solver"]=="comsol":
-            from .rng_recovery import eligible
-            if not eligible(row):
+            from .rng_recovery import evidence
+            if row.get("revision_of"):
                 raise ValueError("unverified failure")
-            history.append(dict(asset=row["input_sha256"],decision="INVALID",reason="RNG_SOURCE_ASSEMBLY",
+            _,logs=evidence(row)
+            history.append(dict(asset=row["input_sha256"],decision="INVALID",
+                reason="RNG_NEWTON_LIMIT" if "newton" in logs else "RNG_SOURCE_ASSEMBLY",
                 method="baseline",events=round_events.describe(row),scores={},point={},
                 finished_ns=row["finished_ns"],elapsed_s=(row["finished_ns"]-row["first_submit_ns"])/1e9,
                 selected_after=None))

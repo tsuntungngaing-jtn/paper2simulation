@@ -5,7 +5,7 @@ Variables (Table 6-81). Q and Z are dimensionless log ratios, so a unit
 step is one natural-log unit. Leave damping values to the nonlinear solver.
 """
 
-_BLOCK = r"""
+_TEMPLATE = r"""
     static SolverFeature activeSolver(SolverFeatureList nodes,String type) {
         SolverFeature found=null;
         for(String tag:nodes.tags()) {
@@ -71,11 +71,7 @@ _BLOCK = r"""
                 seg.feature().remove(steps.get(1));
                 block.set("segvar",members.values().toArray(new String[0]));
             }
-            block.set("subdtech","hnlin");
-        } else {
-            require(steps.size()==1 && "hnlin".equals(block.getString("subdtech")),
-                    "RNG joint nonlinear step changed");
-        }
+/*RNG_NEWTON*/
         for(var field:fields.values()) {
             if(configure) {
                 field.set("scalemethod","manual");
@@ -90,11 +86,82 @@ _BLOCK = r"""
     }
 """
 
+# Preserve the bytes of the reviewed parent.
+_BLOCK = _TEMPLATE.replace("/*RNG_NEWTON*/", r"""            block.set("subdtech","hnlin");
+        } else {
+            require(steps.size()==1 && "hnlin".equals(block.getString("subdtech")),
+                    "RNG joint nonlinear step changed");
+        }""")
+
+# 6.3 Reference, Fully Coupled, Termination Technique. Only "tol" uses
+# Maximum number of iterations. "itertol" uses Number of iterations and
+# may finish an inner sweep before tolerance. Never exchange those modes.
+_EXTEND = _TEMPLATE.replace("/*RNG_NEWTON*/", r"""            block.set("subdtech","hnlin");
+            String mode=block.getString("subtermauto");
+            int limit=block.getInt("maxsubiter");
+            System.err.println("RNG parent "+block.tag()+" "+mode+" maxsubiter="+limit);
+            require("tol".equals(mode) && limit==/*OBSERVED*/,"different RNG Newton limit or mode");
+            String stop=block.getString("subtermonres");
+            double factor=block.getDouble("subntolfact");
+            block.set("maxsubiter",Math.addExact(limit,/*OBSERVED*/));
+            require(stop.equals(block.getString("subtermonres")) && factor==block.getDouble("subntolfact"),
+                    "RNG Newton tolerance changed");
+        } else {
+            String mode=block.getString("subtermauto");
+            int limit=block.getInt("maxsubiter");
+            require(steps.size()==1 && "hnlin".equals(block.getString("subdtech"))
+                    && "tol".equals(mode) && limit==2*/*OBSERVED*/,"RNG joint extended step changed");
+            System.err.println("RNG Newton "+block.tag()+" "+mode+" maxsubiter="+limit
+                    +" subtermonres="+block.getString("subtermonres")+" subntolfact="+block.getDouble("subntolfact"));
+        }""")
+
+# Backtracking uses the residual and system matrix to estimate a step (6.3
+# Reference, Fully Coupled, Backtracking (Newton)). subjtech applies to
+# bcktrack, not hnlin. The stationary default is already onevery.
+_BACKTRACK = _TEMPLATE.replace("/*RNG_NEWTON*/", r"""            block.set("subdtech","hnlin");
+            // bcktrack uses subtermconst, whose default is fixed iterations.
+            // Carry over the effective automatic Newton stopping technique.
+            String mode=block.getString("subtermauto");
+            require("tol".equals(mode) || "itertol".equals(mode),"unknown RNG termination");
+            String limitKey="tol".equals(mode) ? "maxsubiter" : "subiter";
+            int limit=block.getInt(limitKey);
+            String stop=block.getString("subtermonres");
+            double factor=block.getDouble("subntolfact");
+            block.set("subdtech","bcktrack");
+            block.set("subbackmethod","fullest");
+            block.set("subjtech","onevery");
+            block.set("subtermconst",mode);
+            require(mode.equals(block.getString("subtermconst")) && limit==block.getInt(limitKey)
+                    && stop.equals(block.getString("subtermonres")) && factor==block.getDouble("subntolfact"),
+                    "RNG Newton termination changed");
+        } else {
+            String mode=block.getString("subtermconst");
+            String method=block.getString("subbackmethod");
+            String jac=block.getString("subjtech");
+            require(steps.size()==1 && "bcktrack".equals(block.getString("subdtech"))
+                    && "fullest".equals(method) && "onevery".equals(jac)
+                    && ("tol".equals(mode) || "itertol".equals(mode)),
+                    "RNG joint backtracking step changed");
+            String limitKey="tol".equals(mode) ? "maxsubiter" : "subiter";
+            System.err.println("RNG backtracking "+block.tag()+" "+method+" "+jac+" "+mode
+                    +" "+limitKey+"="+block.getInt(limitKey)+" subtermonres="+block.getString("subtermonres")
+                    +" subntolfact="+block.getDouble("subntolfact"));
+        }""")
+
 
 def augment(source, params):
+    if "subiterations" in params and params.get("stationary") != "extend":
+        raise ValueError("observed limit requires an RNG extension")
     if "stationary" not in params:
         return source
-    if params["stationary"] != "coupled":
+    if params["stationary"] == "extend":
+        n = params.get("subiterations")
+        if type(n) is not int or not 0 < 2*n <= 2**31-1:
+            raise ValueError("need a positive observed Newton limit that can be doubled in Java")
+        block = _EXTEND.replace("/*OBSERVED*/", str(n))
+    elif params["stationary"] in ("coupled", "backtracking"):
+        block = _BACKTRACK if params["stationary"] == "backtracking" else _BLOCK
+    else:
         raise ValueError("unknown RNG stationary strategy")
     build = "    static void build(Model m) {"
     results = "    static void results(Model m) {"
@@ -103,7 +170,7 @@ def augment(source, params):
         raise ValueError("RNG stationary recipe anchors missing or ambiguous")
     # The solve worker calls the hook before HELD. InspectRng creates the
     # empty sequence then results directly. Neither reader may reconfigure it.
-    return source.replace(build, _BLOCK + build +
+    return source.replace(build, block + build +
         "\n        NativeComsol.configureStationary=model->stationary(model,true);").replace(
         results, results + "\n        if(m.sol(NativeComsol.solver(m)).isEmpty()) stationary(m,true);").replace(
         reports, reports + "\n        stationary(m,false);")

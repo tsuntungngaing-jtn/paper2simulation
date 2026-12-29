@@ -11,14 +11,34 @@ import pytest
 from server import c3_research, java_study_stop, managed_job, rng_native, rng_research
 from test_discovery import WALL
 from test_fyp_migration import put, queue
-from test_managed_workflow import CHILD, READER, m, fx
+from test_managed_workflow import CHILD, DRILL, READER, m, fx
 from test_rng_native import reviewed
 from test_rng_research import channel, reply
 
 
+_NEWTON_LOG = """RNG step ss3 [comp1_rngZ, comp1_rngQ] hnlin
+RNG scale comp1_rngQ manual 1
+RNG scale comp1_rngZ manual 1
+特征: 稳态求解器 1 (sol1/s1)
+找不到解。
+在 系数形式偏微分方程 2:
+达到最大牛顿迭代次数。
+返回的解不收敛。
+"""
+_PROGRESS = """系数形式偏微分方程 2
+Iter SolEst ResEst Damping Stepsize #Res #Jac #Sol LinErr LinRes
+1 9.4 1000 0.0001000 9.4 3 1 2 1e-14 3e-12
+2 1.2 30 0.02 2 4 2 4 1e-14 3e-12
+3 0.1 2 0.4 0.15 5 3 6 1e-14 3e-12
+"""
+
+
 @pytest.mark.parametrize("mode", ["first", "veto", "tamper", "candidate", "authority", "foreign", "late",
-                                  "failure","experiment-veto","decision","metric","physical","interrupted"])
+                                  "failure","experiment-veto","decision","metric","physical","interrupted",
+                                  "newton","newton-veto","newton-mismatch","newton-no-drill","newton-failure",
+                                  "newton-expired"])
 def test_coupled_first_managed(tmp_path, monkeypatch, request, mode):
+    newton = mode.startswith("newton")
     parent = tmp_path / "round"
     parent.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(parent))
@@ -51,11 +71,20 @@ def test_coupled_first_managed(tmp_path, monkeypatch, request, mode):
     monkeypatch.setattr(m, "boot_marker", lambda: dict(record=7, started_ns=1))
     monkeypatch.setattr(m.standalone, "discover", lambda path: root)
     monkeypatch.setattr(m.standalone, "version", lambda path: (6, 3, 0, 0))
-    monkeypatch.setattr(java_study_stop, "ensure", lambda *a: pytest.fail("unexpected stop drill"))
+    if mode not in ("newton", "newton-failure"):
+        monkeypatch.setattr(java_study_stop, "ensure", lambda *a: pytest.fail("unexpected stop drill"))
 
+    reviews = []
     def consult(payload, end, **kwargs):
         if "role" in payload:
             return {k:"inspect the native trace" for k in kwargs["schema"]["required"]}
+        if newton and "intervention" in payload:
+            reviews.append(payload)
+            return dict(reply(), verdict="HOLD" if mode=="newton-veto" else "MATCH",
+                        reason="both inner estimates decrease through the last allowed Newton step",
+                        alternative="the matching surface may be incompatible",
+                        falsifier="the coupled step reaches its Newton limit again",
+                        next_check="read the actual damping sequence and nonlinear residuals")
         return reply()
 
     monkeypatch.setattr(c3_research.r4.agent, "consult", consult)
@@ -65,14 +94,25 @@ def test_coupled_first_managed(tmp_path, monkeypatch, request, mode):
         script=script.replace("original=subprocess.Popen",
             '''sys.argv[2]=sys.argv[2].split('if mode=="failure":')[0]+"\\nraise SystemExit(1)\\n"
 original=subprocess.Popen''')
-    cmd = [sys.executable, "-I", "-B", "-c", script, str(fx.fx.ROOT),
-           fx.fx.JAVA.replace("mean_temperature_K", "bulk"), READER.replace("mean_temperature_K", "bulk")]
+    worker = fx.fx.JAVA.replace("mean_temperature_K", "bulk")
     launches = []
 
     def command(action):
+        if action == "solve" and newton:
+            assert len(reviews)==1 and mode in ("newton", "newton-failure")
+            return [sys._base_executable, "-I", "-c", DRILL]
         assert action == "independent"
         launches.append(action)
-        return cmd
+        java = worker
+        if newton and len(launches)==1:
+            java = worker.split('if mode=="failure":')[0] + (
+                f"sys.stderr.buffer.write({_NEWTON_LOG.encode()!r})\n"
+                f"pathlib.Path('progress.log').write_bytes({_PROGRESS.encode()!r})\n"
+                "sys.exit(1)\n")
+        elif mode=="newton-failure":
+            java = worker.split('if mode=="failure":')[0] + "sys.exit(1)\n"
+        return [sys.executable, "-I", "-B", "-c", script, str(fx.fx.ROOT),
+                java, READER.replace("mean_temperature_K", "bulk")]
 
     monkeypatch.setattr(m.lc, "command", command)
     case = dict(directory=root.name, case_id="duct", operation_id="first", task=t.task.name,
@@ -105,8 +145,8 @@ original=subprocess.Popen''')
     if mode=="tamper":
         review.write_bytes(review.read_bytes()+b" ")
 
-    def invoke(binding):
-        service = m.Service(profile, pin, rng_first=binding)
+    def invoke(binding, **extra):
+        service = m.Service(profile, pin, rng_first=binding, **extra)
         api = m.create(service)
         async def call(name):
             args = dict(operation_id="first", enrollment_sha256=pin)
@@ -134,13 +174,23 @@ original=subprocess.Popen''')
     rows = m.campaign.ledger_rows(t.task)
     assert all(m.sha(p)==digest for p,digest in frozen.items())
     assert not (root/"stop-drill").exists()
-    if mode=="failure":
+    if mode=="failure" or newton:
         base,=rows
         assert base["state"]=="FAILED" and base["submissions"]==1 and base["active_at_close"]==0
         assert base["guard"]["state"]=="DISARMED" and base["input_sha256"]==candidate
         assert result["state"]=="RECOVER_NUMERICS" and not result["scientific_pass"], result
         assert invoke(options)[1]["state"]=="RECOVER_NUMERICS"
         assert launches==["independent"] and m.campaign.ledger_rows(t.task)==rows
+        if newton:
+            assert not reviews and not (root/"stop-drill").exists()
+            recovery = rng_native.render(dict(params,stationary="extend",subiterations=3)).encode()
+            digest = sha256(recovery).hexdigest()
+            assert result["native"]["diagnosis"]["candidate"]==digest
+            submitted, = root.rglob("submitted.json")
+            frozen.update({p:m.sha(p) for p in submitted.parent.glob("rng-first*")})
+            frozen[submitted]=base["science_snapshot_sha256"]
+            _recover_newton(mode, invoke, t.task, base, recovery, digest, launches, reviews, monkeypatch)
+            assert all(m.sha(p)==h for p,h in frozen.items())
         return
     if mode!="first":
         assert result["state"]=="HOLD_RECONCILE", result
@@ -171,3 +221,69 @@ original=subprocess.Popen''')
     assert invoke(None)[1]["state"]=="HOLD_RECONCILE"
     assert launches==["independent"] and m.campaign.ledger_rows(t.task)==rows
     assert all(m.sha(p)==digest for p,digest in frozen.items())
+
+
+def _recover_newton(mode, invoke, task, base, recovery, digest, launches, reviews, monkeypatch):
+    terminal = base["terminal_sha256"]
+    root = task.parent
+    assert base["deadline_ns"] == base["first_submit_ns"]+14400*10**9
+    if mode=="newton-mismatch":
+        for wrong in (("0"*64, digest, "synthetic"), (terminal, base["input_sha256"], "synthetic"),
+                      (terminal, digest, "unrelated")):
+            _, blocked = invoke(None, rng_recovery=wrong, rng_stop_drill=True)
+            assert blocked["state"] in ("HOLD_RECONCILE", "RECOVER_NUMERICS")
+            assert not reviews and not (root/"stop-drill").exists()
+            assert len(launches)==1 and m.campaign.ledger_rows(task)==[base]
+        return
+
+    grant = dict(rng_recovery=(terminal, digest, "synthetic"), rng_stop_drill=mode!="newton-no-drill")
+    if mode=="newton-expired":
+        from types import SimpleNamespace
+        from time import perf_counter_ns
+        # A test-only time provider for the deadline observer. Keep the actual ledger untouched.
+        clock = SimpleNamespace(time_ns=lambda:base["deadline_ns"]+1, perf_counter_ns=perf_counter_ns)
+        monkeypatch.setattr(queue, "time", clock)
+        monkeypatch.setattr(m.progress, "time", clock)
+        _, sealed = invoke(None, **grant)
+        assert sealed["state"]=="EXPIRED_UNMET" and sealed["case_complete"] and not sealed["scientific_pass"]
+        assert invoke(None, **grant)[1]["case_complete"]
+        assert not reviews and not (root/"stop-drill").exists()
+        assert len(launches)==1 and m.campaign.ledger_rows(task)==[base]
+        return
+    status, result = invoke(None, **grant)
+    assert status["observation"]["submissions"]==1
+    assert not result.get("scientific_pass") and not result.get("case_complete"), result
+    assert len(reviews)==1 and reviews[0]["candidate"]==digest, result
+    assert reviews[0]["evidence"]["terminal"]==terminal
+    rows = m.campaign.ledger_rows(task)
+    assert rows[0]==base
+    if mode in ("newton-veto", "newton-no-drill"):
+        if mode=="newton-veto":
+            assert result["request"]["correction"]["state"]=="HOLD_AGENT_REVIEW"
+        else:
+            assert result["control"]["reason"]=="STOP_DRILL_NOT_ENROLLED"
+        assert rows==[base] and len(launches)==1 and not (root/"stop-drill").exists()
+        return
+
+    assert len(rows)==2, (result.get("state"), result.get("control",{}).get("reason"))
+    child = rows[1]
+    assert child["revision_of"]==base["input_sha256"] and child["input_sha256"]==digest
+    assert (Path(child["folder"])/"NativeRecipe.java").read_bytes()==recovery
+    assert child["workflow_owner"]==base["workflow_owner"]
+    assert child["first_submit_ns"]==base["first_submit_ns"] and child["deadline_ns"]==base["deadline_ns"]
+    assert child["active_at_close"]==0 and child["guard"]["state"]=="DISARMED"
+    proof = m.wf.read(root/"stop-drill"/"stop.json")
+    assert proof["input_sha256"]==base["input_sha256"] and proof["active_at_close"]==0
+    assert proof["exit_code"]==124 and proof["first_submit_ns"]==base["first_submit_ns"]
+    history = result["request"]["correction"]["history"]
+    assert history[0]["decision"]=="INVALID" and not history[0]["scores"]
+    if mode=="newton-failure":
+        assert child["state"]=="FAILED" and history[1]["decision"]=="INVALID"
+        assert not history[1]["scores"]
+    else:
+        assert child["state"]=="CLOSED" and child["exit_code"]==0
+        assert child["independent_sha256"]==managed_job.verify_reader(child)
+    observed, replay = invoke(None, **grant)
+    assert observed["observation"]["submissions"]==2
+    assert replay["state"]!="HOLD_RECONCILE", replay.get("reason")
+    assert len(launches)==2 and len(reviews)==1 and m.campaign.ledger_rows(task)==rows
