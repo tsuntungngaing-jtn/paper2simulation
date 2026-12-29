@@ -215,7 +215,7 @@ original=subprocess.Popen''')
     receipt = snapshot["rng_first"]
     assert receipt["original"]==m.sha(t.recipe) and receipt["candidate"]==candidate
     assert receipt["owner"]==pin and receipt["task_sha256"]==case["task_sha256"]
-    assert receipt["review_sha256"]==stamp and receipt["decision_ref"]=="user-message-id"
+    assert receipt["review_sha256"]==stamp and receipt["decision_ref"]==options[4]
     status, resumed = invoke(options)
     assert status["observation"]["submissions"]==1
     assert resumed["state"]!="HOLD_RECONCILE", resumed
