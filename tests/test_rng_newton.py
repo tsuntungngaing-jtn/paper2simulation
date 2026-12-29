@@ -1,5 +1,6 @@
 """Synthetic COMSOL group traces. Never use the failed solve for scoring."""
 import pytest
+from server import c3_research as c3
 
 from server.rng_newton import trace, experiment
 
@@ -55,3 +56,32 @@ def test_chinese_system_codepage():
     log=log.replace("Maximum number of Newton iterations reached.","达到最大牛顿迭代次数。")
     table=TABLE.replace("Coefficient Form PDE","系数形式偏微分方程")
     assert trace(log.encode("gb18030"),table.encode("gb18030"))["steps"]==4
+
+
+def test_bound_cached_review_cannot_omit_falsification(tmp_path):
+    role="rng-numerics"
+    key=c3.wf.digest([role,{},"prompt",c3.SCHEMA])
+    reply=dict.fromkeys(c3.FIELDS,"evidence")
+    reply.update(verdict="MATCH",falsifier="  ")
+    c3.save(tmp_path/("c3-"+role+"-"+key+".json"),
+            dict(role=role,key=key,request={},reply=reply,sha=c3.wf.digest(reply)))
+    with pytest.raises(ValueError,match="incomplete C3 review"):
+        c3.consult(tmp_path,{},role,"prompt",None)
+
+
+def test_native_progress_messages_do_not_hide_or_cross_a_group():
+    prelude="""当前进度: 9 % - 组装稀疏模式
+Memory: 1100/1200 2000/2100
+找到非对称矩阵。
+缩放因变量：
+因变量 rngZ (comp1.rngZ): 1
+因变量 rngQ (comp1.rngQ): 1
+已使用正交零空间函数。
+当前进度: 9 % - 矩阵分解
+Memory: 1300/1400 1500/1600
+"""
+    mixed=TABLE.replace("  Iter",prelude+"  Iter").replace("  3 20","Memory: 10/20 20/30\n  3 20")
+    assert trace(LOG.encode(),mixed.encode())["steps"]==4
+    for different in ("系数形式偏微分方程 4","Iter SolEst Damping Stepsize","Laminar Flow"):
+        with pytest.raises(ValueError):
+            trace(LOG.encode(),mixed.replace(prelude,different+"\n"+prelude).encode())

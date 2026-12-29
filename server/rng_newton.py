@@ -8,6 +8,10 @@ from .fyp_legacy import require
 PDE = r"(?:系数形式偏微分方程|Coefficient Form PDE)\s*2\b"
 LIMIT = r"(?:达到(?:了)?最大牛顿迭代次数|Maximum number of Newton iterations reached)"
 HEADER = re.compile(r"^\s*Iter\s+SolEst\s+ResEst\s+Damping\s+Stepsize\s+#Res\s+#Jac\s+#Sol\b",re.I)
+PROGRESS = re.compile(
+    r"^(?:(?:当前进度|Current progress|Progress|Memory|内存)\s*[:：]|"
+    r"找到.*矩阵|(?:Found|Detected).+matrix|缩放因变量|Scales? for dependent variables|"
+    r"已使用.*零空间|.*null.space function|.*\(comp1\.rng[QZ]\)\s*[:：])",re.I)
 
 
 def decode(data):
@@ -34,12 +38,13 @@ def trace(native,progress):
     header=max((i for i,s in enumerate(lines) if HEADER.match(s)),default=-1)
     require(header>=0,"missing Newton iteration table")
     # Never splice the end of an outer iteration or a different segregated group.
-    label=next((s for s in reversed(lines[:header]) if s.strip(" -=\t")),"")
+    label=next((s for s in reversed(lines[:header])
+                if s.strip(" -=\t") and not PROGRESS.match(s.strip())),"")
     require(re.search(PDE,label,re.I),"unbound final Newton group")
     rows=[]
     for line in lines[header+1:]:
         fields=line.split()
-        if not fields:
+        if not fields or PROGRESS.match(line.strip()):
             continue
         if not fields[0].isdigit():
             require(not re.search(r"^\s*(?:Iter\s|[+-]?\d|.*(?:偏微分方程|Coefficient Form PDE))",line,re.I),

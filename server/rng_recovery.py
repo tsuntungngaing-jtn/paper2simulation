@@ -168,6 +168,7 @@ def verify(owner,base,doc,binding):
                 wf.read(direct(owner.folder/("rng-grant-"+wf.digest(grant)+".json")))==grant,
                 "CHANGED_RNG_GRANT")
     record=owner.rng_review
+    c3_research.check_reply(record["reply"],"rng-numerics")
     key=wf.digest(["rng-numerics",payload,prompt(payload),c3_research.SCHEMA])
     require(owner.parent==base["terminal_sha256"] and owner.key==base["workflow_owner"]
             and base["finished_ns"]<=record["start_ns"]<=record["end_ns"]<base["deadline_ns"]
