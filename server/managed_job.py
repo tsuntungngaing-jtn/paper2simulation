@@ -71,12 +71,14 @@ def revision(doc):
 def guarded_revision(root, base=None):
     """Reuse a verified, same-boot managed Job. Never manufacture a drill receipt."""
     owner = binding.get()
-    if (not owner or recovery() or root != owner.root or owner.cfg.get("r4")
+    if (not owner or recovery() or root != getattr(owner, "root", None)
+            or not getattr(owner, "cfg", None) or owner.cfg.get("r4")
             or owner.cfg.get("action") != "RUN_AND_REVIEW"):
         return False
     if base is None:
         base = getattr(owner, "checked_parent", None)
-    if not base or not owner.parent or not owner.boot or base.get("workflow_boot") != owner.boot:
+    if (not base or not getattr(owner, "parent", None) or not getattr(owner, "boot", None)
+            or base.get("workflow_boot") != owner.boot):
         return False
     guard = base.get("guard") or {}
     receipt = guard.get("receipt") or {}
