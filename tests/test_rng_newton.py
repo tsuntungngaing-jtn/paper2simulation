@@ -69,6 +69,46 @@ def test_bound_cached_review_cannot_omit_falsification(tmp_path):
         c3.consult(tmp_path,{},role,"prompt",None)
 
 
+def test_held_review_requires_new_text_and_replays_only_bound_receipts(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    import time
+    from server import rng_recovery as recovery
+    row=dict(finished_ns=time.time_ns(),deadline_ns=time.time_ns()+10**11,
+             watch_end_tick=time.perf_counter_ns()+10**11)
+    owner=SimpleNamespace(folder=tmp_path,checked_parent=row)
+    payload=dict(owner="test",operation="case",candidate="proposal",evidence=dict(terminal="failed"))
+    calls=[]
+    def consult(request,*args,**kwargs):
+        calls.append(request)
+        return dict(dict.fromkeys(c3.FIELDS,"unresolved"),verdict="HOLD")
+    monkeypatch.setattr(c3.r4.agent,"consult",consult)
+    def review():
+        return recovery.review_attempt(owner,row,payload,create=True)
+    first=review()
+    note=dict(review_sha256=c3.wf.digest(first),source="build log",text="Q and Z share ss3.")
+    owner.rng_evidence=note
+    second=review()
+    assert second["reply"]["verdict"]=="HOLD" and review()==second
+    assert calls[-1]["supplements"][0]["prior_hold"]==first["reply"]
+    owner.rng_evidence=dict(note,review_sha256=c3.wf.digest(second),source="copy",text="Q and Z   share ss3.")
+    with pytest.raises(ValueError,match="duplicate RNG evidence"):
+        review()
+    owner.rng_evidence=None
+    (tmp_path/("c3-rng-numerics-"+second["key"]+".json")).unlink()
+    with pytest.raises(FileNotFoundError):
+        review()
+    assert len(calls)==2
+
+
+@pytest.mark.parametrize("text",["   ","a"*64,"SHA256: "+"b"*64])
+def test_digest_is_not_review_text(tmp_path,text):
+    from server import rng_recovery as recovery
+    path=tmp_path/"note.json"
+    c3.save(path,dict(review_sha256="0"*64,source="log",text=text))
+    with pytest.raises(ValueError,match="substantive"):
+        recovery.supplement(path,recovery.sha(path))
+
+
 def test_native_progress_messages_do_not_hide_or_cross_a_group():
     prelude="""当前进度: 9 % - 组装稀疏模式
 Memory: 1100/1200 2000/2100

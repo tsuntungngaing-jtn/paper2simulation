@@ -23,7 +23,8 @@ def runtime_identity(route="managed"):
     functions=[rng_native.render,rng_inspect.inspect,rng_closure.check_release,
                wf.run,numerical_verification.assess,Service.call,rng_recovery.resume,rng_first.bind,
                rng_newton.trace,rng_newton.experiment,rng_stationary.augment,
-               rng_recovery.followup,rng_recovery.amendment,rng_recovery.verify,assumption_search.observe,assumption_search.propose]
+               rng_recovery.followup,rng_recovery.amendment,rng_recovery.verify,rng_recovery.review_attempt,
+               assumption_search.observe,assumption_search.propose]
     return dict(route=route,package=__version__,python=sys.version.split()[0],pid=os.getpid(),
         template_sha256=sha(rng_native.TEMPLATE),
         code_sha256={f.__module__+"."+f.__qualname__:hashlib.sha256(marshal.dumps(f.__code__)).hexdigest()
@@ -168,7 +169,7 @@ class Enrollment:
     def check(self, row, base, *, terminal_only=False):
         self.check_binding(row,base)
         if (row is not base and row["state"]=="FAILED" and base["state"]=="FAILED"
-                and row["solver"]=="comsol" and row.get("parent_binding") and "fyp_sha256" in self.cfg):
+                and row["solver"]=="comsol" and row.get("parent_binding") and progress.rng_registered(self)):
             from .fyp_legacy import terminal
             terminal(row,self.root/".paper2simu-local",None,time.time_ns(),verify_failed=True)
             return
@@ -177,7 +178,7 @@ class Enrollment:
             terminal(row,self.root/".paper2simu-local",None,time.time_ns(),verify_failed=True)
             return
         if (row is base and row["state"]=="FAILED" and row["solver"]=="comsol"
-                and "fyp_sha256" in self.cfg and self.cfg["action"]=="RUN_AND_REVIEW"):
+                and progress.rng_registered(self) and self.cfg["action"]=="RUN_AND_REVIEW"):
             from .rng_recovery import eligible
             require(Path(row["folder"]).parent==self.root/".paper2simu-local" and eligible(row),
                     "HOLD_RECOVER_NUMERICS: no verified RNG source failure")
@@ -402,12 +403,12 @@ def run(owner):
                                     correction=expired_revision(task,rows))
                     return dict(state="EXPIRED_UNMET",deadline_ns=row["deadline_ns"])
                 if (row is not rows[0] and rows[0]["state"]=="FAILED" and row["solver"]=="comsol"
-                        and row["state"]=="FAILED" and row.get("parent_binding") and "fyp_sha256" in owner.cfg):
+                        and row["state"]=="FAILED" and row.get("parent_binding") and progress.rng_registered(owner)):
                     from .fyp_legacy import terminal
                     terminal(row,owner.root/".paper2simu-local",None,time.time_ns(),verify_failed=True)
                     continue
                 if not (row is rows[0] and row["state"]=="FAILED" and row["solver"]=="comsol"
-                        and "fyp_sha256" in owner.cfg):
+                        and progress.rng_registered(owner)):
                     return dict(state="HOLD_RECONCILE",reason=row.get("error") or row["state"])
             if len(rows)==1 and counter_candidate(owner,row):
                 evidence=owner.check(row,row,terminal_only=True)
@@ -483,7 +484,7 @@ def run(owner):
                               parent_terminal_sha256=current[0].get("terminal_sha256"))
             return dict(result,rng_first=owner.rng_first,reason=report.get("native_error") or report["next"])
         if (rows and rows[0]["state"]=="FAILED" and report["verdict"]=="FAILED"
-                and "fyp_sha256" in owner.cfg and rows[0]["solver"]=="comsol"):
+                and progress.rng_registered(owner) and rows[0]["solver"]=="comsol"):
             from .rng_recovery import resume
             return resume(owner,rows,doc,report,result)
         if not current and report.get("correction",{}).get("state")=="RNG_REVIEW":
@@ -581,8 +582,10 @@ def run(owner):
 
 
 class Service:
-    def __init__(self,file,key,*,enable_stop=False,rng_recovery=None,rng_first=None):
+    def __init__(self,file,key,*,enable_stop=False,rng_recovery=None,rng_first=None,rng_evidence=None):
         require(not rng_first or not rng_recovery,"first trial and recovery are mutually exclusive")
+        require(not rng_evidence or rng_recovery,"RNG evidence requires the bound recovery")
+        self.rng_evidence=rng_evidence
         self.rng_first=tuple(rng_first) if rng_first else None
         self.rng_recovery=tuple(rng_recovery) if rng_recovery is not None else None
         self.file=Path(file)
@@ -644,11 +647,12 @@ class Service:
                 if rng_first.present(owner):
                     rng_first.bind(owner,self.rng_first,locks,observe=True)
                 status=progress.status(owner)
-                if (hasattr(owner,"rng_first") and status["state"]=="RECOVER_NUMERICS"
-                        and status["observation"]["submissions"]==1):
+                if (not status["case_complete"] and status["observation"]["phase"]=="FAILED"
+                        and status["observation"]["submissions"]==1 and progress.rng_registered(owner)
+                        and owner.plan["solver"]=="comsol"):
                     from .rng_recovery import diagnosis
                     base,=campaign.ledger_rows(owner.task)
-                    owner.check(base,base)
+                    owner.check_binding(base,base)
                     status["diagnosis"]=diagnosis(owner,base,wf.read(owner.task))
                 return status
         except Exception as exc:
@@ -737,10 +741,14 @@ class Service:
                 if self.rng_recovery is not None:
                     rows=campaign.ledger_rows(owner.task)
                     require(rows and rows[0]["state"]=="FAILED" and rows[0]["solver"]=="comsol"
-                            and rows[0]["submissions"]==1 and "fyp_sha256" in owner.cfg
+                            and rows[0]["submissions"]==1 and progress.rng_registered(owner)
                             and owner.cfg["action"]=="RUN_AND_REVIEW" and not owner.cfg["r4"],
                             "RNG recovery requires the original failed managed release")
                     owner.rng_recovery=self.rng_recovery
+                    if self.rng_evidence:
+                        from .rng_recovery import supplement
+                        path,pin=self.rng_evidence
+                        owner.rng_evidence=supplement(Path(path),pin)
                 if self.cancel.is_set():
                     return dict(state="STOPPED_BEFORE_RUN")
                 if self.closed.is_set():

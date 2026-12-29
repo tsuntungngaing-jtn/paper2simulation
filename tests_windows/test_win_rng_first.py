@@ -88,7 +88,8 @@ def test_coupled_first_managed(tmp_path, monkeypatch, request, mode):
             return {k:"inspect the native trace" for k in kwargs["schema"]["required"]}
         if newton and "intervention" in payload:
             reviews.append(payload)
-            return dict(reply(), verdict="HOLD" if mode=="newton-veto" or (mode=="newton-chain-hold" and len(reviews)==2) else "MATCH",
+            hold = mode=="newton-veto" or (mode=="newton-chain-hold" and "attempts" in payload)
+            return dict(reply(), verdict="HOLD" if hold and not payload.get("supplements") else "MATCH",
                         reason="both inner estimates decrease through the last allowed Newton step",
                         alternative="the matching surface may be incompatible",
                         falsifier="the coupled step reaches its Newton limit again",
@@ -300,6 +301,8 @@ def _recover_newton(mode, invoke, task, base, recovery, digest, launches, review
         replay=replayed["request"]["correction"]
         assert replay["state"]==record["state"] and replay["new_submissions"]==0, replay.get("reason")
         assert len(launches)==count and len(reviews)==count-1+int(held) and m.campaign.ledger_rows(task)==rows
+        if held:
+            _revisit_hold(invoke, task, grant, rows, launches, reviews)
         return
     assert len(reviews)==1 and reviews[0]["candidate"]==digest, result
     assert reviews[0]["evidence"]["terminal"]==terminal
@@ -308,6 +311,7 @@ def _recover_newton(mode, invoke, task, base, recovery, digest, launches, review
     if mode=="newton-veto":
         assert result["request"]["correction"]["state"]=="HOLD_AGENT_REVIEW"
         assert rows==[base] and len(launches)==1 and not (root/"stop-drill").exists()
+        _revisit_hold(invoke, task, grant, rows, launches, reviews)
         return
 
     assert len(rows)==2, (result.get("state"), result.get("control",{}).get("reason"))
@@ -330,3 +334,175 @@ def _recover_newton(mode, invoke, task, base, recovery, digest, launches, review
     assert observed["observation"]["submissions"]==2
     assert replay["state"]!="HOLD_RECONCILE", replay.get("reason")
     assert len(launches)==2 and len(reviews)==1 and m.campaign.ledger_rows(task)==rows
+
+
+def _revisit_hold(invoke, task, grant, rows, launches, reviews):
+    """Only fresh evidence against the original HOLD reaches the independent reviewer."""
+    n = len(reviews)
+    old, = (p for p in task.parent.rglob("c3-rng-numerics-*.json") if m.wf.read(p)["reply"]["verdict"]=="HOLD")
+    original = m.sha(old)
+    evidence = task.parent.parent.parent / "inspection.json"
+    note = dict(review_sha256=original, source="synthetic independent solver tree",
+                text="Q and Z share the active stationary step ss3 with manual unit scales.")
+    replay = invoke(None, **grant)[1]
+    assert replay["request"]["correction"]["state"]=="HOLD_AGENT_REVIEW", replay
+    assert len(reviews)==n and len(launches)==len(rows)
+    for wrong, bad_pin in ((note, True), (dict(note, review_sha256="0"*64), False)):
+        put(evidence, wrong)
+        pin = "0"*64 if bad_pin else m.sha(evidence)
+        _, denied = invoke(None, **grant, rng_evidence=(str(evidence), pin))
+        assert len(reviews)==n and len(launches)==len(rows) and m.campaign.ledger_rows(task)==rows, denied
+    put(evidence, note)
+    _, corrected = invoke(None, **grant, rng_evidence=(str(evidence), m.sha(evidence)))
+    assert len(reviews)==n+1 and reviews[-1]["supplements"][-1]["text"]==note["text"], corrected
+    assert reviews[-1]["candidate"]==reviews[-2]["candidate"]
+    assert reviews[-1]["evidence"]["terminal"]==rows[-1]["terminal_sha256"]
+    actual = m.campaign.ledger_rows(task)
+    assert actual[:-1]==rows and len(launches)==len(actual), corrected
+    child = actual[-1]
+    assert child["state"]=="CLOSED" and child["input_sha256"]==reviews[-1]["candidate"]
+    assert child["deadline_ns"]==rows[0]["deadline_ns"] and child["first_submit_ns"]==rows[0]["first_submit_ns"]
+    assert child["independent_sha256"]==managed_job.verify_reader(child)
+    _, resumed = invoke(None, **grant)
+    assert resumed["state"]!="HOLD_RECONCILE" and resumed["request"]["correction"]["new_submissions"]==0, resumed
+    assert len(reviews)==n+1 and len(launches)==len(actual) and m.campaign.ledger_rows(task)==actual
+    assert m.sha(old)==original and m.wf.read(old)["reply"]["verdict"]=="HOLD"
+
+
+@pytest.mark.parametrize("mode", ["MATCH", "HOLD", "AUTO", "OMITTED", "DENIED", "EXPIRED", "EXPIRED_NO_TRACE"])
+def test_rng_comparison_recovery(tmp_path, monkeypatch, request, mode):
+    """Replay a failed independently registered comparison on a patched host."""
+    from test_version_comparison import Compare, patched_checkout
+    from unittest.mock import patch
+
+    verdict = "HOLD" if mode=="HOLD" else "MATCH"
+    pair = Compare("test_cli")  # expired historical COMSOL parent, fresh comparison directory
+    request.addfinalizer(pair.doCleanups)
+    pair.setUp()
+    original = m.sha(pair.r.db)
+    doc = m.wf.read(pair.task)
+    params = dict(channel(), wallLaw="composite", epsilonInlet="upstream-flux", stationary="coupled")
+    pair.asset.write_bytes(rng_native.render(params).encode())
+    asset = m.sha(pair.asset)
+    repair = rng_native.render(dict(params, stationary="extend", subiterations=3)).encode()
+    digest = sha256(repair).hexdigest()
+    plan = dict(m.wf.read(pair.plan), case_sha256=asset, viscous="rng-ke")
+    put(pair.plan, plan)
+    put(pair.auth, dict(m.wf.read(pair.auth), built_sha256=asset))
+    doc["round_evidence"]["built_sha256"] = asset
+    validation = reviewed()
+    validation["wall_model"].update(method="rng-composite", attached_high_re=False)
+    validation["signals"] = rng_native.signals(params)
+    doc.update(target_figure="Figure A", solver="comsol", numerical_verification=validation,
+               rng_routes={"comsol-equations": dict(scope=True, version=True, adapter=True, source="fixture")},
+               improvement=dict(trial_policy="response-v1", pivot_strategy="physics-discovery-v1",
+                                research_agent=True, max_revisions="until_deadline"),
+               revision=dict(authorized=mode!="DENIED", reason="numerical correction", stop_receipt="stop-drill/stop.json"))
+    if mode=="OMITTED":
+        del doc["revision"]
+    put(pair.task, doc)
+    pair.frozen()
+    monkeypatch.setattr(m, "boot_marker", lambda: dict(record=7, started_ns=1))
+    monkeypatch.setattr(m.standalone, "discover", lambda path: pair.folder)
+    monkeypatch.setattr(m.standalone, "version", lambda path: (6, 3, 0, 0))
+    monkeypatch.setattr(java_study_stop, "ensure", lambda *a: pytest.fail("unexpected stop drill"))
+    reviews, launches = [], []
+
+    def consult(payload, end, **kwargs):
+        if "role" in payload:
+            return {k:"check original residuals" for k in kwargs["schema"]["required"]}
+        if "intervention" in payload:
+            reviews.append(payload)
+            return dict(reply(), verdict=verdict, reason="inspect the decreasing joint Newton estimates")
+        return reply()
+
+    script = CHILD[:CHILD.index("v=float(")] + CHILD[CHILD.index("original=subprocess.Popen"):]
+    def command(action):
+        assert action == "independent"
+        launches.append(action)
+        worker = fx.fx.JAVA
+        if len(launches)==1:
+            progress = "" if mode=="EXPIRED_NO_TRACE" else _PROGRESS
+            worker = worker.split('if mode=="failure":')[0] + (
+                f"sys.stderr.buffer.write({_NEWTON_LOG.encode()!r})\n"
+                f"pathlib.Path('progress.log').write_bytes({progress.encode()!r})\nsys.exit(1)\n")
+        return [sys.executable, "-I", "-B", "-c", script, str(fx.fx.ROOT), worker, READER]
+
+    monkeypatch.setattr(c3_research.r4.agent, "consult", consult)
+    monkeypatch.setattr(m.lc, "command", command)
+    m.wf.run(pair.task, False, True)
+    profile = pair.root / "host.json"
+    pin = m.prepare(pair.task, profile, drill=False)
+    cfg = m.wf.read(profile)
+    assert "fyp_sha256" not in cfg and cfg["comparison_fyp_sha256"] == m.sha(pair.folder/"fyp.json")
+    frozen = {p:m.sha(p) for p in (profile, pair.auth, pair.asset, pair.plan, pair.task, pair.archive)}
+
+    def invoke(grant=None):
+        service = m.Service(profile, pin, rng_recovery=grant)
+        api = m.create(service)
+        async def call(name):
+            args = dict(operation_id=doc["operation_id"], enrollment_sha256=pin)
+            return json.loads((await api.call_tool(name, args))[0].text)
+        try:
+            status = asyncio.run(call("workflow_status"))
+            assert asyncio.run(call("workflow_run"))["state"] == "QUEUED_ONLY"
+            return status, service.future.result(timeout=60)
+        finally:
+            service.disconnect()
+
+    _, result = invoke()
+    base, = m.campaign.ledger_rows(pair.task)
+    assert base["state"]=="FAILED" and base["input_sha256"]==asset and not reviews, result
+    assert base["workflow_owner"]==pin and base["active_at_close"]==0
+    assert base["first_submit_ns"]>pair.original["deadline_ns"]
+    assert base["deadline_ns"]==base["first_submit_ns"]+14400*10**9
+    authority = doc["round_evidence"]["authorization_ref"]
+    grant = (base["terminal_sha256"], digest, authority)
+    with patched_checkout(tmp_path/"updated", pair.archive):
+        if mode.startswith("EXPIRED"):
+            with patch("time.time_ns", return_value=base["deadline_ns"]+1):
+                _, sealed = invoke()
+                assert sealed["state"]=="EXPIRED_UNMET" and sealed["case_complete"], sealed
+                assert not sealed["scientific_pass"] and sealed["case"]["deadline_ns"]==base["deadline_ns"]
+                assert invoke()[1]["case_complete"]
+            assert not reviews and len(launches)==1 and m.campaign.ledger_rows(pair.task)==[base]
+            return
+        if mode=="DENIED":
+            for binding in (None, grant):
+                _, refused = invoke(binding)
+                assert not reviews and len(launches)==1 and m.campaign.ledger_rows(pair.task)==[base], refused
+            return
+        if mode=="AUTO":
+            grant = None
+        elif mode=="OMITTED":
+            _, missing=invoke()
+            assert not reviews and len(launches)==1 and m.campaign.ledger_rows(pair.task)==[base], missing
+        elif mode=="MATCH":
+            for bad in ((grant[0], digest, "unrelated"), (grant[0], asset, authority)):
+                _, blocked = invoke(bad)
+                assert not reviews and len(launches)==1 and m.campaign.ledger_rows(pair.task)==[base], blocked
+        observed, result = invoke(grant)
+        assert observed["observation"]["submissions"]==1
+        assert observed["diagnosis"]["candidate"]==digest, observed
+        assert len(reviews)==1 and reviews[0]["evidence"]["terminal"]==base["terminal_sha256"], result
+        assert reviews[0]["candidate"]==digest and not result["scientific_pass"]
+        assert result["case"]["comparison_repair"]["original_archive"]==m.sha(pair.archive)
+        rows = m.campaign.ledger_rows(pair.task)
+        assert rows[0]==base
+        if verdict=="MATCH":
+            _, child = rows
+            assert child["state"]=="CLOSED" and child["exit_code"]==child["active_at_close"]==0
+            assert child["input_sha256"]==digest and child["revision_of"]==asset
+            assert child["comparison_repair"]==result["case"]["comparison_repair"]
+            assert child["workflow_owner"]==pin and child["deadline_ns"]==base["deadline_ns"]
+            assert child["first_submit_ns"]==base["first_submit_ns"]
+            assert child["independent_sha256"]==managed_job.verify_reader(child)
+            assert result["case"]["rounds"][0]["decision"]=="INVALID"
+            assert not result["case"]["rounds"][0]["scores"]
+        else:
+            assert rows==[base] and result["request"]["correction"]["state"]=="HOLD_AGENT_REVIEW"
+        observed, replay = invoke(grant)
+        assert observed["observation"]["submissions"]==len(rows)
+        assert replay["state"]!="HOLD_RECONCILE", replay
+        assert len(launches)==len(rows) and len(reviews)==1 and m.campaign.ledger_rows(pair.task)==rows
+    assert m.sha(pair.r.db)==original and all(m.sha(p)==h for p,h in frozen.items())

@@ -24,6 +24,11 @@ def receipt(owner):
     return record
 
 
+def rng_registered(owner):
+    """The enrolled profile pins either the original queue or its independent comparison."""
+    return ("fyp_sha256" in owner.cfg) != ("comparison_fyp_sha256" in owner.cfg)
+
+
 def evidence_key(task):
     """Wake a held comparison on a changed checkout or a late registered input.
 
@@ -207,7 +212,7 @@ def observe(owner, rows):
             if row is not last:
                 require(row["state"]=="FAILED" and (row is base or
                         (base["state"]=="FAILED" and row["solver"]=="comsol" and row.get("parent_binding")
-                         and "fyp_sha256" in owner.cfg)), "UNVERIFIED_FAILURE")
+                         and rng_registered(owner))), "UNVERIFIED_FAILURE")
                 owner.check(row,base)
             require(terminal.resolve(strict=True) == terminal
                     and terminal.parent.parent == owner.root/".paper2simu-local"
