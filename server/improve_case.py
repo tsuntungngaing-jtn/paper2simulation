@@ -184,7 +184,10 @@ def run(path, execute=False, *, supplement=None):
         if out.get('history'):
             try:
                 from scripts.round_pdf import render
-                target = journal / (wf.digest(out) + '.pdf')
+                # The companion .audit.json can exceed MAX_PATH before the PDF does.
+                stem = wf.digest(out)
+                audit = revision_assets.record_path(journal / (stem + '.audit.json'))
+                target = audit.with_name(stem + '.pdf')
                 if not target.exists():
                     render(folder / 'improvement.json', target)
             except Exception as exc:

@@ -6,7 +6,7 @@ import time
 
 from . import managed_job, trial_policy
 from . import science_workflow as wf
-from .revision_assets import immutable
+from .revision_assets import immutable, record_path
 
 STOPS={"NO_BOUND_TRIAL","NO_BOUNDED_ASSUMPTIONS","DIAGNOSE","INSUFFICIENT_TIME",
        "BUDGET_EXHAUSTED","PREPARED_EXHAUSTED","EXHAUSTED","NO_FURTHER_SUPPORTED_CONTROL",
@@ -293,7 +293,7 @@ def dispatch(packet,doc,*,proposal=None,save_proposal=None):
 
 
 def _resume(folder,key,packet,doc):
-    cache=folder/("next-review-proposal-"+key+".json")
+    cache=record_path(folder/("next-review-proposal-"+key+".json"))
     proposal=None
     if cache.exists():
         saved=wf.read(cache)
@@ -358,12 +358,12 @@ def attach(folder,doc,report,out,execute):
                 if any(str(packet["reason"]).endswith("missing local condition or branch: "+k) for k in observed):
                     out["reason"]=packet["reason"]=packet["checks"][0]["action"]
     key=wf.digest({k:v for k,v in packet.items() if k!="remaining_s"})
-    request=folder/("next-review-"+key+".json")
+    request=record_path(folder/("next-review-"+key+".json"))
     if not request.exists():
         immutable(request,wf.encode(packet).encode())
     elif wf.digest({k:v for k,v in wf.read(request).items() if k!="remaining_s"})!=key:
         raise ValueError("changed next review")
-    answer=folder/("next-review-answer-"+key+".json")
+    answer=record_path(folder/("next-review-answer-"+key+".json"))
     if out.get("research_summary") and "saved_fields" not in packet and "numerical_followup" not in packet and not ((series or (doc.get("controls") and
             cfg.get("pivot_strategy")=="physics-discovery-v1")) and out["state"]=="NO_BOUND_TRIAL"):
         summary=out["research_summary"]

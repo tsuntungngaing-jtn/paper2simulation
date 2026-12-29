@@ -2,7 +2,7 @@
 import copy, hashlib, json, re, time
 from pathlib import Path
 from . import uncertainty_plan as r4, science_inputs as si, science_workflow as wf
-from .revision_assets import immutable
+from .revision_assets import immutable, record_path
 
 FIELDS="verdict quote reason alternative falsifier next_check query".split()
 SCHEMA=dict(type="object",additionalProperties=False,required=FIELDS,
@@ -52,9 +52,13 @@ def check_reply(reply,role):
         raise ValueError("incomplete C3 review")
 
 
+def review_path(folder,role,key):
+    return record_path(folder/("c3-"+role+"-"+key+".json"))
+
+
 def consult(folder,payload,role,prompt,until,tick=None):
     key=wf.digest([role,payload,prompt,SCHEMA])
-    path=folder/("c3-"+role+"-"+key+".json")
+    path=review_path(folder,role,key)
     if path.exists():
         record=wf.read(path)
         if record.get("role")!=role or record.get("key")!=key or record.get("request")!=payload or record.get("sha")!=wf.digest(record["reply"]):

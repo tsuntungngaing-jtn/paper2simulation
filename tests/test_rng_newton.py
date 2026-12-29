@@ -1,4 +1,6 @@
 """Synthetic COMSOL group traces. Never use the failed solve for scoring."""
+import os
+from pathlib import Path
 import pytest
 from server import c3_research as c3
 
@@ -56,6 +58,37 @@ def test_chinese_system_codepage():
     log=log.replace("Maximum number of Newton iterations reached.","达到最大牛顿迭代次数。")
     table=TABLE.replace("Coefficient Form PDE","系数形式偏微分方程")
     assert trace(log.encode("gb18030"),table.encode("gb18030"))["steps"]==4
+
+
+@pytest.mark.skipif(os.name!="nt",reason="Windows extended-length paths")
+@pytest.mark.parametrize("length",[259,281])
+def test_immutable_review_path(tmp_path,monkeypatch,length):
+    from server import revision_assets as assets, rng_recovery
+    key="e"*64
+    name="c3-rng-numerics-"+key+".json"
+    folder=tmp_path/("x"*(length-len(str(tmp_path/name))-1))
+    folder.mkdir()
+    raw=folder/name
+    assert len(str(raw))==length
+    io=c3.review_path(folder,"rng-numerics",key)
+    assert (io==raw)==(length==259) and assets.record_path(io)==io
+    try:
+        assets.immutable(raw,b"original")
+        assets.immutable(io,b"original")
+        with pytest.raises(ValueError,match="differs"):
+            assets.immutable(raw,b"different")
+        assert rng_recovery.direct(io).read_bytes()==b"original"
+        io.unlink()
+        if length==281:
+            def interrupted(src,dst):
+                assert Path(src).parent==io.parent and Path(src).read_bytes()==b"complete"
+                raise PermissionError("interrupted publish")
+            monkeypatch.setattr(os,"rename",interrupted)
+            with pytest.raises(PermissionError,match="interrupted publish"):
+                assets.immutable(raw,b"complete")
+            assert not io.exists() and not list(io.parent.iterdir())
+    finally:
+        io.unlink(missing_ok=True)
 
 
 def test_bound_cached_review_cannot_omit_falsification(tmp_path):

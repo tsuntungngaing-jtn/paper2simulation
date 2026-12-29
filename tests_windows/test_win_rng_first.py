@@ -369,16 +369,32 @@ def _revisit_hold(invoke, task, grant, rows, launches, reviews):
     assert m.sha(old)==original and m.wf.read(old)["reply"]["verdict"]=="HOLD"
 
 
-@pytest.mark.parametrize("mode", ["MATCH", "HOLD", "AUTO", "OMITTED", "DENIED", "EXPIRED", "EXPIRED_NO_TRACE"])
+@pytest.mark.parametrize("mode", ["MATCH", "HOLD", "AUTO", "OMITTED", "DENIED", "EXPIRED", "EXPIRED_NO_TRACE", "LONG"])
 def test_rng_comparison_recovery(tmp_path, monkeypatch, request, mode):
     """Replay a failed independently registered comparison on a patched host."""
     from test_version_comparison import Compare, patched_checkout
     from unittest.mock import patch
 
-    verdict = "HOLD" if mode=="HOLD" else "MATCH"
+    verdict = "HOLD" if mode in ("HOLD","LONG") else "MATCH"
     pair = Compare("test_cli")  # expired historical COMSOL parent, fresh comparison directory
     request.addfinalizer(pair.doCleanups)
-    pair.setUp()
+    if mode=="LONG":
+        # A normal comparison root, but the 195-character science directory
+        # puts the original review, supplement and revision receipts over MAX_PATH.
+        import shutil
+        parent = tempfile.TemporaryDirectory(prefix="review-record-path-")
+        pair.addCleanup(parent.cleanup)
+        prepare = Compare.prepare
+        def padded(case, exp):
+            size = len(str(case.home/exp/".paper2simu-science"/("a"*24)))
+            prepare(case,exp.ljust(len(exp)+195-size,"x"))
+        with patch.object(tempfile,"tempdir",parent.name), patch.object(Compare,"prepare",padded):
+            pair.setUp()
+        # Python cleanup itself may not see the long receipt names.
+        assert pair.folder.resolve().is_relative_to(Path(parent.name).resolve())
+        pair.addCleanup(shutil.rmtree,"\\\\?\\"+str(pair.folder))
+    else:
+        pair.setUp()
     original = m.sha(pair.r.db)
     doc = m.wf.read(pair.task)
     params = dict(channel(), wallLaw="composite", epsilonInlet="upstream-flux", stationary="coupled")
@@ -437,8 +453,8 @@ def test_rng_comparison_recovery(tmp_path, monkeypatch, request, mode):
     assert "fyp_sha256" not in cfg and cfg["comparison_fyp_sha256"] == m.sha(pair.folder/"fyp.json")
     frozen = {p:m.sha(p) for p in (profile, pair.auth, pair.asset, pair.plan, pair.task, pair.archive)}
 
-    def invoke(grant=None):
-        service = m.Service(profile, pin, rng_recovery=grant)
+    def invoke(grant=None, evidence=None):
+        service = m.Service(profile, pin, rng_recovery=grant, rng_evidence=evidence)
         api = m.create(service)
         async def call(name):
             args = dict(operation_id=doc["operation_id"], enrollment_sha256=pin)
@@ -505,4 +521,17 @@ def test_rng_comparison_recovery(tmp_path, monkeypatch, request, mode):
         assert observed["observation"]["submissions"]==len(rows)
         assert replay["state"]!="HOLD_RECONCILE", replay
         assert len(launches)==len(rows) and len(reviews)==1 and m.campaign.ledger_rows(pair.task)==rows
+        if mode=="LONG":
+            note=tmp_path/"addition.json"
+            put(note,dict(review_sha256=result["request"]["correction"]["review_sha256"],
+                          source="fixture ss3",text="Joint estimates fall in the measured table."))
+            verdict="MATCH"
+            _, revised=invoke(grant,(str(note),m.sha(note)))
+            first,child=m.campaign.ledger_rows(pair.task)
+            assert first==base and child["state"]=="CLOSED" and child["deadline_ns"]==base["deadline_ns"]
+            assert child["independent_sha256"]==managed_job.verify_reader(child)
+            assert reviews[-1]["supplements"][0]["prior_hold"]["verdict"]=="HOLD"
+            _, replay=invoke(grant)
+            assert replay["state"]==revised["state"] and len(launches)==len(reviews)==2
+            assert m.campaign.ledger_rows(pair.task)==[first,child]
     assert m.sha(pair.r.db)==original and all(m.sha(p)==h for p,h in frozen.items())
