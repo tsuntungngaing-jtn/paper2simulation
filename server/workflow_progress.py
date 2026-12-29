@@ -205,7 +205,9 @@ def observe(owner, rows):
         else:
             terminal = Path(row["folder"])/"terminal-c2.json"
             if row is not last:
-                require(row is base and row["state"]=="FAILED", "UNVERIFIED_FAILURE")
+                require(row["state"]=="FAILED" and (row is base or
+                        (base["state"]=="FAILED" and row["solver"]=="comsol" and row.get("parent_binding")
+                         and "fyp_sha256" in owner.cfg)), "UNVERIFIED_FAILURE")
                 owner.check(row,base)
             require(terminal.resolve(strict=True) == terminal
                     and terminal.parent.parent == owner.root/".paper2simu-local"

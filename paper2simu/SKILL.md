@@ -165,6 +165,14 @@ Reuse the original managed profile for reconnects. When a same-boot managed
 COMSOL or Fluent parent has a verified Job watchdog, use the ordinary correction
 path without an extra stop fixture or repeat consent for the same scope.
 Keep explicit denials, signed R4 scope, original clocks, and scientific vetoes.
+
+After each COMSOL or Fluent attempt, inspect the terminal log and the saved
+result. Use feedback to compare every target with the best valid run. For a
+failed solve, diagnose the latest numerical evidence before changing settings.
+Keep the best valid model available when a trial fails or regresses. Continue
+with a distinct supported change under the original deadline until every target
+passes. When evidence is missing or no supported change remains, report the
+specific gap and the last attempted change. Never score a failed solve.
 See [managed recovery](../docs/managed-workflow.md) for legacy and restart cases.
 
 ### Research Agent decisions for new authorized cases

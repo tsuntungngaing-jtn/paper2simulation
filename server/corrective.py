@@ -136,7 +136,10 @@ def verify_release(root, base, task, child, stamp, guard, history):
             "changed recovery scope or stale attempt sequence")
     (plan,) = local.selected(root/doc["plan"])
     generated = None
-    if len(auto)==2:
+    if len(auto)==1:
+        require(base["state"]=="FAILED" and history and
+                getattr(managed_job.binding.get(),"rng_review",None),"unbound numerical review")
+    elif len(auto)==2:
         from .fluent_scheme import check
         contract,record=auto
         generated=check(root,doc,plan,base,history,contract,record)
@@ -165,8 +168,20 @@ def verify_release(root, base, task, child, stamp, guard, history):
             require(not auto and stamp==seed["sha256"],"wrong first numerical recovery")
             generated=seed
         else:
-            require(history[0]["input_sha256"]==seed["sha256"] and history[0]["state"]=="CLOSED",
-                    "missing reviewed recovery")
+            require(history[0]["input_sha256"]==seed["sha256"],"missing reviewed recovery")
+            from .rng_recovery import followup
+            for i,previous in enumerate(history):
+                if previous["state"]=="CLOSED":
+                    break
+                if i+1<len(history):
+                    earlier,proof=followup(owner,base,doc,history[:i+1])
+                    require(earlier["sha256"]==history[i+1]["input_sha256"] and
+                            wf.digest(proof)==history[i+1].get("numerical_review"),"changed repair chain")
+            if len(auto)==1:
+                generated,proof=followup(owner,base,doc,history)
+                require(wf.digest(proof)==auto[0] and generated["sha256"]==stamp,"changed numerical choice")
+            else:
+                require(any(r["state"]=="CLOSED" for r in history),"missing reviewed recovery")
     require(local.fr.content_digest(plan) == base["plan_sha256"] and
             candidates(root,doc,plan,base,generated,scheme=len(auto)==2)[stamp][2] == child, "changed recovery input")
     if base["state"] == "FAILED":
@@ -372,9 +387,7 @@ def run(path, report, folder, doc, out, finish, execute):
                 if not error:
                     trial["decision"] = "SUPERSEDED"
                     trial["reason"] = "SOURCE_REVIEW" if note["unresolved"] else "SOURCE_MISMATCH"
-        if "residuals" in trial and loop.search.retain(out["best"],trial):
-            trial["decision"] = "KEEP"
-            out["best"] = trial
+        loop.search.observe(out,trial,error)
         if (stamp in generated_plans
                 and "response_test" in generated_plans[stamp]):
             from .response_evidence import evaluate
@@ -386,9 +399,43 @@ def run(path, report, folder, doc, out, finish, execute):
                 trial["test_result"].update(actual=actual,expected=expected,
                     prediction_error=None if expected is None else actual-expected,
                     scope="score response only; mechanism unverified")
-        trial["selected_after"] = out["best"]["asset"] if out["best"] else None
+        retry_review=None
         if recovery and row is not base and row["state"]=="FAILED":
-            return finish("DIAGNOSE",reason="Recovered assembly has no valid solution. Inspect its native log and domain traces.")
+            from .rng_recovery import followup
+            prior=rows[:len(seen)]
+            replaying=len(rows)>len(seen)
+            if not replaying:
+                if limit!="until_deadline" and len(seen)>=limit:
+                    return finish("BUDGET_EXHAUSTED")
+                left=managed_job.remaining(end)
+                if left<=0:
+                    return finish("EXPIRED")
+                if left<=max(estimate,int(trial["elapsed_s"]*1e9))+int(reserve*10**9):
+                    return finish("INSUFFICIENT_TIME")
+                if not execute:
+                    return finish("RESEARCH_PENDING")
+            try:
+                nxt,opinion=followup(owner,base,doc,prior,create=not replaying)
+            except (ValueError,OSError,KeyError,TypeError) as exc:
+                if replaying:
+                    return finish("REVISION_MISMATCH",reason=str(exc))
+                return finish("HOLD_AGENT_REVIEW" if str(exc).startswith("HOLD_AGENT_REVIEW") else "DIAGNOSE",
+                              reason=str(exc))
+            h=nxt["sha256"]
+            retry_review=wf.digest(opinion)
+            if replaying:
+                old=rows[len(seen)]
+                require(old["input_sha256"]==h and old.get("numerical_review")==retry_review,
+                        "changed replayed numerical candidate")
+            pool.update(candidates(root,doc,plan,base,nxt))
+            seeds.add(h)
+            proposal=opinion["request"]
+            generated_plans[h]=dict(field="solver",source=nxt["source"],review=opinion["key"],
+                hypothesis=proposal["hypothesis"],prediction=proposal["prediction"],
+                alternative=opinion["reply"]["alternative"],falsifier=opinion["reply"]["falsifier"],
+                next_check=opinion["reply"]["next_check"])
+            out["research_summary"]=opinion["reply"]
+            permitted=lambda policy,key,item,verification,**kw: key==h and item==nxt and verification is None
         estimate = max(estimate,row["finished_ns"]-row.get("started_ns",first))
         replay = len(seen)<len(rows)
         learn=learning and (not replay or "study_decision" in rows[len(seen)])
@@ -412,7 +459,8 @@ def run(path, report, folder, doc, out, finish, execute):
         issues = [v["domain"] for v in trial.get("diagnosis",[])]
         if needs_verification:
             issues.insert(0,"numerics")
-            retry=(auto and study and learn and verification_plan.get("veto") is False
+            retry=(auto and study and enabled(doc) and cfg.get("research_agent",True) is True
+                   and verification_plan.get("veto") is False
                    and numerical_retry(row,trial,note,cap))
             if auto and not controls and not retry:
                 return finish("DIAGNOSE",reason=trial["verification"]["next_action"])
@@ -424,6 +472,8 @@ def run(path, report, folder, doc, out, finish, execute):
         available={h:entry for h,entry in pool.items() if h not in seen and h not in vetoes
                    and permitted(verification_plan,h,entry[1],trial.get("verification"),history=out["history"],
                                  prepared_metrics=doc["metrics"] if initial_limit else ())}
+        if retry_review:
+            guard+=(retry_review,)
         def supplement():
             from .fluent_scheme import propose
             require(report["binding"].get("trial_policy_sha256")==wf.digest(cfg)

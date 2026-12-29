@@ -22,13 +22,15 @@ def decode(data):
         return data.decode("gb18030",errors="replace")
 
 
-def trace(native,progress):
+def trace(native,progress,params=None):
     """Only the last, contiguous inner Newton table of the failed Q/Z group."""
     text=decode(native)
     require(re.search(PDE+r"\s*[:：]?\s*"+LIMIT,text,re.I)
             and re.search(r"稳态求解器|Stationary Solver",text,re.I),
             "no native stationary RNG Newton limit")
-    blocks=re.findall(r"RNG step (\S+) \[([^\]]+)\] hnlin\b",text)
+    mode=(params or {}).get("stationary","coupled")
+    method="bcktrack" if mode=="backtracking" else "hnlin"
+    blocks=re.findall(r"RNG step (\S+) \[([^\]]+)\] "+method+r"\b",text)
     groups={tag for tag,fields in blocks
             if sorted(re.sub(r"^comp1[_.]","",v.strip()) for v in fields.split(","))==["rngQ","rngZ"]}
     require(len(groups)==1,"missing or ambiguous joint RNG Newton step")
@@ -60,6 +62,15 @@ def trace(native,progress):
                 "invalid Newton estimates or counters")
         rows.append([sol,res,damp,step,*counts])
     require(len(rows)>1,"no measured Newton trend")
+    if mode in ("extend","backtracking"):
+        prefix = ("RNG Newton " if mode=="extend" else "RNG backtracking ")
+        controls = (" tol maxsubiter=" if mode=="extend" else " fullest onevery tol maxsubiter=")
+        limits = re.findall(re.escape(prefix+next(iter(groups))+controls)+r"(\d+)\b",text)
+        require(limits and set(map(int,limits))=={len(rows)}, "active Newton cap differs from trace")
+        if mode=="extend":
+            require(len(rows)==2*params["subiterations"],"different measured Newton extension")
+        if "newton_cap" in params:
+            require(len(rows)==params["newton_cap"],"different measured backtracking cap")
     pairs=list(zip(rows,rows[1:]))
     decreases=[sum(b[i]<a[i] for a,b in pairs) for i in (0,1)]
     rises=[sum(b[i]>a[i] for a,b in pairs) for i in (0,1)]
@@ -72,7 +83,22 @@ def trace(native,progress):
 def experiment(params,observed):
     # No target, fitted material, numerical pass threshold or change of tolerance.
     # One equal observation interval tests whether the measured decay persists.
-    if all(observed["decreases"]) and not any(observed["rises"]):
+    contracting=all(observed["decreases"]) and not any(observed["rises"])
+    if params.get("stationary")=="extend":
+        # Repeating the same extension would start from the native default again.
+        change=dict(stationary="backtracking")
+        hypothesis="The extended highly nonlinear step still reached its cap. Test residual-based step selection."
+        intervention="Use backtracking Newton with full estimation and a fresh Jacobian for Q/Z. Read back the native cap and unchanged tolerance."
+        prediction="The inner block finishes and the outer solve resumes. Compare estimates at common steps, not unequal final limits."
+    elif params.get("stationary")=="backtracking":
+        require(contracting,"backtracking stalled; review coupling and initial state")
+        n=observed["steps"]
+        require(0<n<=2147483647//2,"Newton limit outside native range")
+        change=dict(stationary="backtracking",newton_cap=2*n)
+        hypothesis="Both estimates contracted under backtracking, but the measured limit interrupted the iteration."
+        intervention=f"Extend the measured backtracking limit from {n} to {2*n} with the same stopping test."
+        prediction="Both estimates continue to fall and the next outer sweep starts."
+    elif contracting:
         n=observed["steps"]
         change=dict(stationary="extend",subiterations=n)
         hypothesis="Both estimates fell without a rise. The inner cap may truncate a contracting update."
@@ -84,7 +110,10 @@ def experiment(params,observed):
         hypothesis="The estimates did not both decline monotonically. Test residual-based step selection."
         intervention="Use backtracking Newton with full estimation only on Q/Z. Keep original stopping criteria."
         prediction="The recorded residual decreases and the inner step finishes under the original criterion."
-    return dict(params,**change),dict(hypothesis=hypothesis,intervention=intervention,
+    revised=dict(params,**change)
+    if revised["stationary"]=="backtracking":
+        revised.pop("subiterations",None)
+    return revised,dict(hypothesis=hypothesis,intervention=intervention,
         prediction=prediction,alternative="Inconsistent wall or inlet data, coupling or initialization.",
         falsifier="Another inner failure or loss of decay contradicts the predicted improvement. "
                   "No physical inference is possible without a valid reopened solution.",

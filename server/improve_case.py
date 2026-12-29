@@ -253,7 +253,7 @@ def run(path, execute=False, *, supplement=None):
             ac.reservation(plan)
     if auto_channel:
         from . import channel_revision
-    limit = cfg.get("max_revisions")
+    limit = cfg.get("max_revisions","until_deadline" if trial_policy.enabled(doc) else None)
     if limit != "until_deadline" and (type(limit) is not int or limit < 0):
         return finish("REVISION_SCOPE_UNSPECIFIED")
     fit = None
@@ -364,14 +364,8 @@ def run(path, execute=False, *, supplement=None):
             trial["analysis"]=expected
             trial["observed"]=ac.compare(trial,expected)
             out.pop("next_analysis",None)
-        better = not error and search.retain(out["best"], trial)
-        trial["decision"] = "INVALID" if error else "KEEP" if better else trial.get("decision","REVERT")
-        if error:
-            trial["reason"] = error
-        if better:
-            out["best"] = trial
+        search.observe(out,trial,error)
         estimate = max(estimate, row["finished_ns"] - row.get("started_ns", first))
-        trial["selected_after"] = out["best"]["asset"] if out["best"] else None
         if len(out["history"])>len(rows) and supported(trial) and not error and all(s["status"] == "PASS" for s in trial["scores"].values()):
             return finish("CONDITIONAL_PASS" if row is not base or "rng_route" in report.get("binding", {}) else "PASS")
         index = len(out["history"]) - 1

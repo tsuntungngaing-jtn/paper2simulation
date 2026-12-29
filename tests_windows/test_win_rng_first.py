@@ -36,7 +36,7 @@ Iter SolEst ResEst Damping Stepsize #Res #Jac #Sol LinErr LinRes
 @pytest.mark.parametrize("mode", ["first", "extended-first", "veto", "tamper", "candidate", "authority", "foreign", "late",
                                   "failure","experiment-veto","decision","metric","physical","interrupted",
                                   "newton","newton-veto","newton-mismatch","newton-no-drill","newton-failure",
-                                  "newton-expired"])
+                                  "newton-expired","newton-chain","newton-extended","newton-chain-hold","newton-chain-long"])
 def test_coupled_first_managed(tmp_path, monkeypatch, request, mode):
     newton = mode.startswith("newton")
     parent = tmp_path / "round"
@@ -50,7 +50,7 @@ def test_coupled_first_managed(tmp_path, monkeypatch, request, mode):
     (root / "paper.txt").write_text(WALL)
     params = dict(channel(), postR=.001, wallLaw="composite", epsilonInlet="upstream-flux")
     params["postProbe"] = rng_research._probe(params)
-    delta = dict(stationary="extend",subiterations=20) if mode=="extended-first" else dict(stationary="coupled")
+    delta = dict(stationary="extend",subiterations=20) if mode=="extended-first" else dict(stationary="extend",subiterations=3) if mode=="newton-extended" else dict(stationary="coupled")
     amended = dict(params, **delta)
     source = rng_native.render(amended).encode()
     candidate = sha256(source).hexdigest()
@@ -81,7 +81,7 @@ def test_coupled_first_managed(tmp_path, monkeypatch, request, mode):
             return {k:"inspect the native trace" for k in kwargs["schema"]["required"]}
         if newton and "intervention" in payload:
             reviews.append(payload)
-            return dict(reply(), verdict="HOLD" if mode=="newton-veto" else "MATCH",
+            return dict(reply(), verdict="HOLD" if mode=="newton-veto" or (mode=="newton-chain-hold" and len(reviews)==2) else "MATCH",
                         reason="both inner estimates decrease through the last allowed Newton step",
                         alternative="the matching surface may be incompatible",
                         falsifier="the coupled step reaches its Newton limit again",
@@ -105,7 +105,18 @@ original=subprocess.Popen''')
         assert action == "independent"
         launches.append(action)
         java = worker
-        if newton and len(launches)==1:
+        if mode=="newton-chain-long" and len(launches)==3:
+            log=_NEWTON_LOG.replace("] hnlin","] bcktrack")+"RNG backtracking ss3 fullest onevery tol maxsubiter=3\n"
+            java=worker.split('if mode=="failure":')[0]+(
+                f"sys.stderr.buffer.write({log.encode()!r})\n"
+                f"pathlib.Path('progress.log').write_bytes({_PROGRESS.encode()!r})\nsys.exit(1)\n")
+        elif (mode.startswith("newton-chain") and len(launches)==2) or (mode=="newton-extended" and len(launches)==1):
+            log=_NEWTON_LOG+"RNG Newton ss3 tol maxsubiter=6 subtermonres=auto subntolfact=1\n"
+            progress=_PROGRESS+"4 0.09 1 0.5 0.1 6 4 8\n5 0.08 0.9 0.6 0.1 7 5 10\n6 0.07 0.6 0.7 0.1 8 6 12\n"
+            java=worker.split('if mode=="failure":')[0]+(
+                f"sys.stderr.buffer.write({log.encode()!r})\n"
+                f"pathlib.Path('progress.log').write_bytes({progress.encode()!r})\nsys.exit(1)\n")
+        elif newton and len(launches)==1:
             java = worker.split('if mode=="failure":')[0] + (
                 f"sys.stderr.buffer.write({_NEWTON_LOG.encode()!r})\n"
                 f"pathlib.Path('progress.log').write_bytes({_PROGRESS.encode()!r})\n"
@@ -185,6 +196,8 @@ original=subprocess.Popen''')
         if newton:
             assert not reviews and not (root/"stop-drill").exists()
             recovery = rng_native.render(dict(params,stationary="extend",subiterations=3)).encode()
+            if mode=="newton-extended":
+                recovery=rng_native.render(dict(params,stationary="backtracking")).encode()
             digest = sha256(recovery).hexdigest()
             assert result["native"]["diagnosis"]["candidate"]==digest
             submitted, = root.rglob("submitted.json")
@@ -254,6 +267,30 @@ def _recover_newton(mode, invoke, task, base, recovery, digest, launches, review
     status, result = invoke(None, **grant)
     assert status["observation"]["submissions"]==1
     assert not result.get("scientific_pass") and not result.get("case_complete"), result
+    if mode.startswith("newton-chain"):
+        rows=m.campaign.ledger_rows(task)
+        held=mode=="newton-chain-hold"
+        count=2 if held else 4 if mode=="newton-chain-long" else 3
+        record=result["request"]["correction"]
+        assert len(rows)==count, record.get("reason")
+        assert [r["state"] for r in rows]==["FAILED"]*(count-1)+["FAILED" if held else "CLOSED"]
+        assert len(reviews)==count-1+int(held)
+        assert all(review["evidence"]["terminal"]==rows[i]["terminal_sha256"]
+                   for i,review in enumerate(reviews))
+        if held:
+            assert record["state"]=="HOLD_AGENT_REVIEW"
+        else:
+            assert rows[-1]["input_sha256"]==reviews[-1]["candidate"] and rows[-1]["numerical_review"]
+            assert rows[-1]["independent_sha256"]==managed_job.verify_reader(rows[-1])
+        assert all(r["deadline_ns"]==base["deadline_ns"] and r["active_at_close"]==0 for r in rows)
+        for attempt in record["history"][:len(reviews)]:
+            assert attempt["decision"]=="INVALID" and not attempt["scores"]
+        observed,replayed=invoke(None,**grant)
+        assert observed["observation"]["submissions"]==count and replayed["state"]!="HOLD_RECONCILE",replayed
+        replay=replayed["request"]["correction"]
+        assert replay["state"]==record["state"] and replay["new_submissions"]==0, replay.get("reason")
+        assert len(launches)==count and len(reviews)==count-1+int(held) and m.campaign.ledger_rows(task)==rows
+        return
     assert len(reviews)==1 and reviews[0]["candidate"]==digest, result
     assert reviews[0]["evidence"]["terminal"]==terminal
     rows = m.campaign.ledger_rows(task)

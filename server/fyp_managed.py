@@ -203,7 +203,9 @@ def observe(owner, rows):
                 owner.check(row,rows[0],terminal_only=True)
             else:
                 owner.check(row,rows[0])
-        elif (row is rows[0] and row["state"]=="FAILED" and row["solver"]=="comsol"
+        elif ((row is rows[0] or (row is not rows[-1] and rows[0]["state"]=="FAILED"
+                                  and row.get("parent_binding")))
+              and row["state"]=="FAILED" and row["solver"]=="comsol"
               and (row is not rows[-1] or time.time_ns()<row["deadline_ns"])):
             # Verification permits review only. A retry still needs the original
             # revision authority, an independent review and the writer transaction.

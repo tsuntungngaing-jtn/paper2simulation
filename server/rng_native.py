@@ -201,7 +201,8 @@ def _log_variables(variables,composite):
 
 
 def render(params):
-    if (not isinstance(params,dict) or set(params)-{"wallLaw","epsilonInlet","postProbe","stationary","subiterations"}!=set(UNITS)
+    if (not isinstance(params,dict) or set(params)-{"wallLaw","epsilonInlet","postProbe","stationary","subiterations","newton_cap"}!=set(UNITS)
+            or ("newton_cap" in params and params.get("stationary")!="backtracking")
             or ("subiterations" in params and params.get("stationary")!="extend")):
         raise ValueError("supply exactly the reviewed channel parameters in SI")
     for key in UNITS:

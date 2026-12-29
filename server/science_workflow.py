@@ -736,7 +736,7 @@ def continue_authorized(path, report, execute):
         ensure(path)
     from .improve_case import run as improve
     result = improve(path, True)
-    fields=("state","new_submissions","best","reason","deadline_ns","agent_request","decisions","agent_calls","research_failure","research_summary","next_review","estimated_with_reserve_s","trial_basis",
+    fields=("state","new_submissions","best","feedback","reason","deadline_ns","agent_request","decisions","agent_calls","research_failure","research_summary","next_review","estimated_with_reserve_s","trial_basis",
             "control_review","read_only_recheck","actions","policy_calls")
     if result.get("scheme_exclusions"):
         fields+=("scheme_exclusions",)

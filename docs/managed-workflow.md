@@ -84,6 +84,18 @@ numerical repair and the frozen response policy. The host checks the reference
 against the pinned register and regenerates the joint Q/Z recipe. An explicit
 denial, a different parent or recipe, and signed R4 work cannot use this path.
 The same managed Job rules apply to assembly and Newton corrections.
+For a Newton failure after an extension, inspect the active limit and both
+estimates in the new log. Recovery can switch to backtracking and subsequently
+increase its limit when both estimates contract. Each follow-up uses the latest
+failed Job and its own review. Reconnect using the first recovery arguments.
+The service replays the intervening decisions before submitting any new work.
+
+For Fluent, a measured iteration limit with a verified restart can lead to
+another extension under the response policy. Check the new termination reason
+after each run. A numerical retry alone supplies no evidence of a better fit.
+For scored trials use feedback to identify the worst remaining target and
+compare absolute errors. Preserve the incumbent after regression.
+
 A separately authorized, never-submitted experiment can start with a reviewed
 stationary=extend recipe. A single user decision that explicitly covers the
 round and that exact first candidate can be cited in both reference fields.

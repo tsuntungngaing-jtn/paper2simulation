@@ -19,10 +19,11 @@ def runtime_identity(route="managed"):
     """Report code actually loaded here. Do not infer a Git revision from a working directory."""
     import hashlib, marshal, sys
     from . import __version__, rng_closure, rng_native, rng_inspect, numerical_verification, rng_recovery, rng_first
-    from . import rng_newton, rng_stationary
+    from . import rng_newton, rng_stationary, assumption_search
     functions=[rng_native.render,rng_inspect.inspect,rng_closure.check_release,
                wf.run,numerical_verification.assess,Service.call,rng_recovery.resume,rng_first.bind,
-               rng_newton.trace,rng_newton.experiment,rng_stationary.augment]
+               rng_newton.trace,rng_newton.experiment,rng_stationary.augment,
+               rng_recovery.followup,assumption_search.observe,assumption_search.propose]
     return dict(route=route,package=__version__,python=sys.version.split()[0],pid=os.getpid(),
         template_sha256=sha(rng_native.TEMPLATE),
         code_sha256={f.__module__+"."+f.__qualname__:hashlib.sha256(marshal.dumps(f.__code__)).hexdigest()
@@ -166,6 +167,11 @@ class Enrollment:
 
     def check(self, row, base, *, terminal_only=False):
         self.check_binding(row,base)
+        if (row is not base and row["state"]=="FAILED" and base["state"]=="FAILED"
+                and row["solver"]=="comsol" and row.get("parent_binding") and "fyp_sha256" in self.cfg):
+            from .fyp_legacy import terminal
+            terminal(row,self.root/".paper2simu-local",None,time.time_ns(),verify_failed=True)
+            return
         if row is base and row["state"]=="FAILED" and hasattr(self,"rng_first"):
             from .fyp_legacy import terminal
             terminal(row,self.root/".paper2simu-local",None,time.time_ns(),verify_failed=True)
@@ -222,7 +228,8 @@ class Enrollment:
                 grant=getattr(self,"rng_grant",None)
                 review=getattr(self,"rng_review",None)
                 require(grant and review and grant["terminal"]==base["terminal_sha256"]
-                        and grant["candidate"]==row["input_sha256"]==review["request"]["candidate"]
+                        and grant["candidate"]==(history[0] if history else row)["input_sha256"]==review["request"]["candidate"]
+                        and (not history or row.get("numerical_review") or any(r["state"]=="CLOSED" for r in history))
                         and row["parent_binding"]==wf.digest(review) and review["reply"]["verdict"]=="MATCH",
                         "first trial alone cannot authorize a revision")
         if "comparison_location" in self.cfg:

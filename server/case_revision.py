@@ -404,6 +404,8 @@ def run(path, execute=False, task=None, *, correction=None, contract=None):
             row["correction_contract"] = contract
             row["parent_state"] = base["state"]
             row["parent_binding"] = correction[2]
+            if len(correction)==5 and base["state"]=="FAILED":
+                row["numerical_review"]=correction[4]
             if scheme:
                 row["scheme_trial"]=scheme
             elif len(correction)==9 and (correction[-1].get("study_review") or

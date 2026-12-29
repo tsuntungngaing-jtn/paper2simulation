@@ -163,6 +163,17 @@ def augment(source, params):
         block = _BACKTRACK if params["stationary"] == "backtracking" else _BLOCK
     else:
         raise ValueError("unknown RNG stationary strategy")
+    if "newton_cap" in params:
+        cap=params["newton_cap"]
+        if params["stationary"]!="backtracking" or type(cap) is not int or not 1<cap<=2147483647:
+            raise ValueError("invalid backtracking cap")
+        block=block.replace('block.set("subtermconst",mode);',
+            'block.set("subtermconst",mode);\n'
+            '            require("tol".equals(mode) && limit<'+str(cap)+',"unexpected termination or cap");\n'
+            '            block.set("maxsubiter",'+str(cap)+'); limit='+str(cap)+';')
+        block=block.replace('String method=block.getString("subbackmethod");',
+            'require("tol".equals(mode) && block.getInt("maxsubiter")=='+str(cap)+',"cap changed");\n'
+            '            String method=block.getString("subbackmethod");')
     build = "    static void build(Model m) {"
     results = "    static void results(Model m) {"
     reports = "    static Map<String,Double> readReports(Model m,boolean evaluate) {"

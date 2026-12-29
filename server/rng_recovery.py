@@ -70,12 +70,12 @@ def evidence(row):
     log=direct(native/"native.log").read_bytes()
     progress=native/"progress.log"
     data=direct(progress).read_bytes() if progress.exists() else b""
-    if params.get("stationary")=="coupled":
-        observed=rng_newton.trace(log,data)
+    if params.get("stationary") in ("coupled","extend","backtracking"):
+        observed=rng_newton.trace(log,data,params)
         return params,dict(terminal=row["terminal_sha256"],recipe=row["input_sha256"],
                            native=sha256(log).hexdigest(),progress=sha256(data).hexdigest(),
-                           newton=observed,elapsed_ns=row["finished_ns"]-row["first_submit_ns"])
-    require("stationary" not in params,"need a new diagnosis after the changed Newton step")
+                           newton=observed,elapsed_ns=row["finished_ns"]-(row["started_ns"] if row.get("revision_of") else row["first_submit_ns"]))
+    require("stationary" not in params,"unknown stationary controls")
     text=failure_text(log)
     return params,dict(terminal=row["terminal_sha256"],recipe=row["input_sha256"],
                        native=sha256(log).hexdigest(),progress=sha256(data).hexdigest(),
@@ -180,6 +180,47 @@ def verify(owner,base,doc,binding):
             "changed RNG numerical review or input")
     rng_native.check_scope(doc,owner.root/item["recipe"])
     return item
+
+
+def followup(owner,base,doc,prior,*,create=False):
+    """Derive from the latest terminal. On replay verify only, never ask for a new opinion."""
+    row=prior[-1]
+    require(all(r["state"]=="FAILED" and r.get("parent_binding")==wf.digest(owner.rng_review)
+                for r in prior),"not a sequence of failed numerical attempts")
+    owner.check_binding(row,base)
+    item,data,payload=candidate(owner,row,doc)
+    item["parent_sha256"]=base["input_sha256"]
+    stamp=item["sha256"]
+    require(stamp not in {r["input_sha256"] for r in [base,*prior]},"no distinct numerical candidate")
+    policy=doc["numerical_verification"]
+    require(policy.get("veto") is False and not policy.get("experiments",{}).get(stamp,{}).get("veto"),
+            "numerical experiment veto")
+    payload["attempts"]=[dict(recipe=r["input_sha256"],terminal=r["terminal_sha256"],
+                              elapsed_ns=r["finished_ns"]-r.get("started_ns",r["first_submit_ns"]))
+                         for r in [base,*prior]]
+    role="rng-numerics"
+    key=wf.digest([role,payload,prompt(payload),c3_research.SCHEMA])
+    proof=owner.folder/("c3-rng-numerics-"+key+".json")
+    if create:
+        managed_job.check_open()
+        require(managed_job.remaining(base["deadline_ns"])>0,"EXPIRED")
+        record=c3_research.consult(owner.folder,payload,role,prompt(payload),
+                                   base["deadline_ns"],managed_job.ceiling(base))
+    else:
+        record=wf.read(direct(proof))
+    c3_research.check_reply(record["reply"],role)
+    require(record["role"]==role and record["key"]==key and record["request"]==payload
+            and record["sha"]==wf.digest(record["reply"]) and record==wf.read(direct(proof))
+            and row["finished_ns"]<=record["start_ns"]<=record["end_ns"]<base["deadline_ns"],
+            "changed follow-up evidence")
+    if record["reply"]["verdict"]!="MATCH":
+        raise ValueError("HOLD_AGENT_REVIEW "+record["reply"]["reason"])
+    asset=owner.root/item["recipe"]
+    if create:
+        immutable(asset,data)
+    require(direct(asset).read_bytes()==data,"changed follow-up input")
+    rng_native.check_scope(doc,asset)
+    return item,record
 
 
 def assembly_trial(reviewed,plan,stamp,item,verification,*,history=(),prepared_metrics=()):
