@@ -13,15 +13,17 @@ from server import (case_revision, corrective, fluent_scheme as fs, improve_case
 from test_numerical_verification import fixture
 
 
-def build(path,k=0,e=0,zone=b"water",mesh=1):
+def build(path,k=0,e=0,zone=b"water",mesh=1,*,omega=None):
+    model="(rp-ke? . #t)" if omega is None else "(rp-ke? . #f) (rp-kw? . #t)"
+    extra="" if omega is None else f"(omega/scheme {omega})\n"
     with h5py.File(path,"w") as h:
         h.create_dataset("settings/Version",data=[b"24.2"],dtype="S5")
         h.create_dataset("settings/Solver",data=[b"ANSYS_FLUENT"],dtype="S13")
         h.create_dataset("settings/Thread Variables",data=[zone],dtype="S12")
         h["meshes/1/cells"]=[mesh]
         h.create_dataset("settings/Rampant Variables",dtype="S256",data=[(
-            "(37 (\n(rp-ke? #f)\n(case-config ((rp-ke? . #t) (rp-turb? . #t)))\n"
-            f"(k/scheme {k})\n(epsilon/scheme {e})\n))").encode()])
+            f"(37 (\n(rp-ke? #f)\n(case-config ({model} (rp-turb? . #t)))\n"
+            f"(k/scheme {k})\n(epsilon/scheme {e})\n{extra}))").encode()])
     return m.sha(path)
 
 
@@ -64,6 +66,93 @@ def test_one_control_only(tmp_path,change):
         fs.candidate(tmp_path,doc,plan,base,"k/scheme")
 
 
+@pytest.mark.parametrize("before,after",[
+    ("rp-kw? . #t","rp-kw? . #f"), ("rp-ke? . #f","rp-ke? . #t"),
+    ("rp-turb? . #t","rp-turb? . #f"), ("rp-kw? . #t","rp-kw? . #t) (rp-kw? . #f"),
+    ("omega/scheme 0","omega/scheme 2"), ("omega/scheme 0","inactive 0"),
+    ("omega/scheme 0","omega/scheme 0)\n(omega/scheme 1"),
+    ("omega/scheme 0","omega/scheme 1)\n (omega/scheme 0"),
+])
+def test_bad_kw_readback(tmp_path,before,after):
+    path=tmp_path/"input.cas.h5"
+    build(path,omega=0)
+    with h5py.File(path,"r+") as h:
+        data=h["settings/Rampant Variables"]
+        data[0]=data[0].replace(before.encode(),after.encode())
+    with pytest.raises(ValueError):
+        fs.snapshot(path,m.sha(path))
+
+
+@pytest.mark.parametrize("field,change",[
+    ("k/scheme",dict(k=1,omega=0)),("omega/scheme",dict(omega=1)),
+    ("epsilon/scheme",dict(e=1,omega=0)),("omega/scheme",dict(omega=1,e=1)),
+    ("omega/scheme",dict(omega=1,k=1)),("omega/scheme",dict(omega=1,mesh=2)),
+    ("omega/scheme",dict(omega=1,zone=b"salt")),("omega/scheme",dict(e=1)),
+])
+def test_kw_draft_and_single_change(tmp_path,field,change):
+    path=tmp_path/"input.cas.h5"
+    parent=build(path,omega=0)
+    args=dict(qoi="heat",source="synthetic turbulent transport")
+    slots=fs.draft_slots(path,parent,**args)
+    assert set(slots)=={"k/scheme","omega/scheme"}
+    assert list(tmp_path.iterdir())==[path]
+    slots["epsilon/scheme"]=dict(case="inactive.cas.h5",**args)
+    doc=dict(metrics=dict(heat={}),improvement=dict(response_schemes=slots))
+    plan=dict(case=path.name,solver="fluent",version="24.2")
+    other=tmp_path/slots[field]["case"]
+    stamp=build(other,**change)
+    fn=lambda:fs.candidate(tmp_path,doc,plan,dict(input_sha256=parent),field)
+    if change in (dict(k=1,omega=0),dict(omega=1)):
+        assert fn()["orders"]==dict(fs.snapshot(path,parent)[1],**{field:1})
+        assert set(fs.draft_slots(other,stamp,**args))=={"k/scheme","omega/scheme"}-{field}
+    else:
+        with pytest.raises(ValueError,match="isolated"):
+            fn()
+
+
+def test_kw_reopened_order_mismatch_with_valid_file_hashes(tmp_path):
+    asset=tmp_path/"trial.cas.h5"
+    build(asset,omega=1)
+    folder=tmp_path/"saved"
+    row=saved(folder,asset)
+    assert fs.pair(row)["orders"]=={"k/scheme":0,"omega/scheme":1}
+    row["saved"][fs.PAIR[0]]=build(folder/fs.PAIR[0],omega=0)
+    (folder/"saved.json").write_text(wf.encode(row["saved"]))
+    with pytest.raises(ValueError,match="reopened orders"):
+        fs.pair(row)
+
+
+def test_diagnosis_needs_verified_parent_and_bound_zero_step_reader(tmp_path):
+    asset=tmp_path/"base.cas.h5"
+    build(asset,k=1,omega=0)
+    base=saved(tmp_path/"saved",asset)
+    base.update(workflow_owner="owner",readback=dict(pid=42,iteration_evidence="MEASURED_ZERO",
+                                                     additional_iterations=0))
+    binding=dict(terminal=base["terminal_sha256"],checkpoint=base["saved"],readback=wf.digest(base["readback"]))
+    evidence=dict(binding=binding,asset=base["input_sha256"],termination="CONVERGED",reopen="VERIFIED")
+    trial=dict(decision="VERIFY",verification=evidence)
+    assert fs.diagnostic(base,trial) is None
+    owner=SimpleNamespace(key="owner",parent=base["terminal_sha256"])
+    token=m.managed_job.binding.set(owner)
+    try:
+        assert fs.diagnostic(base,trial)["contrasts"]=={"omega/scheme":[0,1]}
+        assert fs.diagnostic(dict(base,workflow_owner="other"),trial) is None
+        assert fs.diagnostic(base,dict(trial,decision="INVALID")) is None
+        reader=dict(base["readback"],additional_iterations=1)
+        assert fs.diagnostic(dict(base,readback=reader),trial) is None
+        binding["readback"]=wf.digest(reader)
+        assert fs.diagnostic(dict(base,readback=reader),trial) is None
+        binding["readback"]=wf.digest(base["readback"])
+        (tmp_path/"saved"/fs.PAIR[1]).write_bytes(b"other data")
+        assert fs.diagnostic(base,trial) is None
+    finally:
+        m.managed_job.binding.reset(token)
+    with h5py.File(asset,"r+") as h:
+        h.attrs["metadata"]="unbound"
+    with pytest.raises(ValueError,match="variable-length attribute"):
+        fs.snapshot(asset,m.sha(asset))
+
+
 # Order is chosen by the synthetic researcher, not by the insertion order of the files.
 # A local veto removes only its target. A case hold survives the next workflow_run.
 JOINT = {
@@ -80,12 +169,13 @@ JOINT = {
 
 
 @pytest.mark.parametrize("decision",["ACCEPT","HOLD","VETO","expired","stale","case_hold","late","two",
-                                     "no_seed","study_no_seed","siblings",*JOINT])
+                                     "no_seed","study_no_seed","sst","sst_empty","siblings",*JOINT])
 def test_workflow_late_trial(tmp_path,monkeypatch,decision):
     root=tmp_path.resolve()
     task=root/"task.json"
     doc,base,events=fixture("fluent")
-    parent=build(root/"base.cas.h5")
+    unseeded=decision in ("no_seed","study_no_seed","sst")
+    parent=build(root/"base.cas.h5",omega=0 if decision.startswith("sst") else None)
     base.update({k:v for k,v in saved(root/"baseline",root/"base.cas.h5").items() if k!="readback"})
     base["readback"].update(pid=42)
     base["readback"]["raw"]["bulk"]=140
@@ -105,6 +195,8 @@ def test_workflow_late_trial(tmp_path,monkeypatch,decision):
     nv=doc["numerical_verification"]
     nv["builds"][parent]=nv["builds"].pop("grid")
     nv["experiments"]={seed:dict(veto=True)}
+    if decision=="sst_empty":
+        del cfg["response_schemes"]
     if decision=="siblings":
         del cfg["response_schemes"]
         second=build(root/"local.cas.h5",mesh=3)
@@ -117,9 +209,12 @@ def test_workflow_late_trial(tmp_path,monkeypatch,decision):
             nv["experiments"][h]=dict(veto=False,axis=axis,qoi="bulk",addresses="accuracy/bulk/"+axis,
                 source=trial["source"],hypothesis="truncation",alternative="stopping",
                 prediction="bulk falls",falsifier="bulk rises",review="synthetic")
-    if decision in ("no_seed","study_no_seed"):
+    if unseeded:
         del cfg["corrections"]
         nv["experiments"]={}
+        if decision=="sst":
+            cfg["response_schemes"]={"omega/scheme":dict(case="omega.cas.h5",qoi="bulk",
+                source="synthetic SST specific dissipation transport")}
         if decision=="study_no_seed":
             cfg["parameter_learning"]="study-v3"
             doc.update(study={"intent":"test"},construction={"intent":"test"})
@@ -151,6 +246,16 @@ def test_workflow_late_trial(tmp_path,monkeypatch,decision):
     offered=[]
     def consult(payload,until,**kwargs):
         calls.append(payload["role"])
+        if decision=="sst_empty":
+            diagnosis=payload["diagnosis"]
+            assert diagnosis["execution_authorized"] is False
+            follow=diagnosis["numerical_followup"]
+            assert not follow["registered"]
+            assert follow["scheme_diagnostic"]["parent"]["orders"]=={"k/scheme":0,"omega/scheme":0}
+            assert follow["scheme_diagnostic"]["diagnostic_only"] is True
+            assert follow["scheme_diagnostic"]["contrasts"]=={"k/scheme":[0,1],"omega/scheme":[0,1]}
+            assert not diagnosis["untried"][seed]["eligible_for_review"]
+            return dict.fromkeys(kwargs["schema"]["required"],"test signed transport response")
         if decision=="siblings":
             options=payload["options"]
             assert set(options)==({second} if rows else {seed,second})
@@ -196,6 +301,8 @@ def test_workflow_late_trial(tmp_path,monkeypatch,decision):
             child_row["scheme_trial"]=record
         child_row.update(saved(root/f"child{len(rows)}",root/wf.read(path)["case"]))
         child_row["readback"]=base["readback"]
+        if decision=="sst":
+            child_row["readback"]=dict(base["readback"],pid=43)
         if decision in JOINT:
             child_row["readback"]=dict(base["readback"],raw=dict(base["readback"]["raw"],bulk=135-len(rows)))
         rows.append(child_row)
@@ -210,14 +317,14 @@ def test_workflow_late_trial(tmp_path,monkeypatch,decision):
         token=m.managed_job.binding.set(owner)
         out=dict(history=[],best=None,new_submissions=0)
         try:
-            if decision in ("no_seed","study_no_seed"):
+            if unseeded or decision=="sst_empty":
                 return improve_case.run(task,True)
             return corrective.run(task,report,root,doc,out,lambda state,**kw:dict(out,state=state,**kw),True)
         finally:
             m.managed_job.binding.reset(token)
     service=m.Service(task,original)
-    if decision in ("no_seed","study_no_seed"):
-        report.update(verdict="REVIEW",submitted=False)
+    if unseeded or decision=="sst_empty":
+        report.update(verdict="REVIEW",submitted=decision=="sst_empty",deadline_ns=end,watch_end_tick=base["watch_end_tick"])
         monkeypatch.setattr(wf,"run",lambda *a,**kw:(report,root))
     monkeypatch.setattr(service,"work",work)
     api=m.create(service)
@@ -225,6 +332,15 @@ def test_workflow_late_trial(tmp_path,monkeypatch,decision):
         asyncio.run(api.call_tool("workflow_run",dict(operation_id="op",enrollment_sha256=original)))
         return service.future.result()
     try:
+        if decision=="sst_empty":
+            build(root/"omega-order.cas.h5",omega=1)
+            for _ in range(2):
+                result=submit()
+                assert result["state"]=="DIAGNOSE" and result["new_submissions"]==0 and not rows
+                assert result["next_review"]["research"]["state"]=="REVIEWED"
+                assert m.sha(task)==original and result["deadline_ns"]==end
+            assert calls==["propose","review"]
+            return
         if decision=="siblings":
             result=submit()
             assert result["state"]=="DIAGNOSE" and result["new_submissions"]==2,result
@@ -281,7 +397,13 @@ def test_workflow_late_trial(tmp_path,monkeypatch,decision):
             return
         assert submit()["state"]=="DIAGNOSE"
         assert not calls and not rows
-        build(root/"k.cas.h5",k=1)
+        if decision=="sst":
+            # No scheme may be inferred from another unregistered late asset.
+            build(root/"k.cas.h5",k=1,omega=0)
+            assert submit()["state"]=="DIAGNOSE" and not calls and not rows
+            stamp=build(root/"omega.cas.h5",omega=1)
+        else:
+            build(root/"k.cas.h5",k=1)
         if decision in ("late","two"):
             if decision=="late":
                 assert submit()["state"]=="HOLD_AGENT_REVIEW" and not rows
@@ -309,9 +431,16 @@ def test_workflow_late_trial(tmp_path,monkeypatch,decision):
                 assert result["verification"]["scheme_receipt"]["orders"][field]==1
                 assert result["verification"]["checks"]["scheme/"+field]["delta"]==0
                 assert rows[0]["deadline_ns"]==end and rows[0]["first_submit_ns"]==first
+                if decision=="sst":
+                    receipt=result["verification"]["scheme_receipt"]
+                    assert field=="omega/scheme" and receipt["input_sha256"]==stamp
+                    assert rows[0]["scheme_trial"]["pair"]["orders"]=={"k/scheme":0,"omega/scheme":0}
+                    assert receipt["orders"]=={"k/scheme":0,"omega/scheme":1} and receipt["reader"]==43
+                    with h5py.File(root/"child0"/fs.PAIR[0],"r") as h:
+                        assert b"(epsilon/scheme 0)" in h["settings/Rampant Variables"][0]
             assert submit()["new_submissions"]==0
             assert calls==["propose","review"]*(2 if decision in ("late","two") else 1)
-        assert len(rows)==dict(ACCEPT=1,late=1,two=2,no_seed=1,study_no_seed=1).get(decision,0)
+        assert len(rows)==dict(ACCEPT=1,late=1,two=2,no_seed=1,study_no_seed=1,sst=1).get(decision,0)
         assert m.sha(task)==original
     finally:
         service.disconnect()
