@@ -489,6 +489,8 @@ def assess(doc,row,events,scores,history=()):
                 probes=result["probe_diagnostics"]=diagnostics(row)
                 if probes["warnings"]:
                     native=result["native"]
+                    if not native["warnings"]:
+                        gaps.append("review native warnings")
                     native["warnings"]=[*native["warnings"],*probes["warnings"]]
                     native["needs_review"]=True
             result["wall_gaps"]=rng_native.applicability(rb["quantities"],params)
@@ -513,18 +515,16 @@ def assess(doc,row,events,scores,history=()):
             checks["wall/validity"]=dict(status=UNKNOWN if result["wall_gaps"] else "OBSERVED",
                 basis=plan["wall_model"],missing=result["wall_gaps"])
             gaps.extend(result["wall_gaps"])
-        # A missing report namespace cannot certify a check or supply a comparison
-        # sample. Keep the independent pairs available to read-only diagnosis.
+        # Preserve the independent pairs without certifying a check from an unbound
+        # report. Continue identifying gaps and distinct numerical experiments.
         if row["solver"]=="comsol" and not text_fields(plan,"dataset","solution","version"):
             for key,spec in plan.get("signals",{}).items():
                 try:
                     read(key,spec["unit"])
                 except ERRORS as exc:
                     gaps.append("unverified signal "+key+": "+str(exc))
-            if not any(c.get("role")=="input" for c in plan.get("conditions",{}).values()):
-                gaps.append("verify a prescribed setting, reviewed recipe and actual field")
-            result["next_action"]="Check saved fields and source definitions first. "+gaps[0]
-            return result
+            def read(key,unit):
+                raise ValueError("unbound dataset, solution or version for "+key)
         if uses_held_out(doc):
             from .rng_closure import held_out, implementation
             from .clinic_approval import sha

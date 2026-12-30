@@ -31,7 +31,7 @@ def test_unbound_namespace_preserves_only_matching_observations():
     del plan["dataset"]
     before = digest(doc)
     result = review(doc, row, events)
-    assert result["status"] == nv.UNKNOWN and "sample" not in result
+    assert result["status"] == nv.UNKNOWN and not result["sample"]["comparable"]
     assert result["observations"]["wall"]["missing_context"] == ["dataset"]
     assert result["observations"]["wall"]["reopened"] == 90 and digest(doc) == before
     plan["signals"]["wall"]["solution"] = "other"
@@ -60,7 +60,8 @@ def test_closed_rng_probe_diagnosis_preserves_failures(tmp_path):
     row.update(folder=str(tmp_path), input_sha256=sha256(source).hexdigest(), ready=dict(folder=str(native)))
     row["readback"] = dict(folder=str(native), quantities={k:dict(computed=1., reopened=1.) for k in plan["signals"]})
     result = review(doc, row, events)
-    assert result["status"] == nv.UNKNOWN and "sample" not in result
+    assert result["status"] == nv.UNKNOWN and not result["sample"]["comparable"]
+    assert result["gaps"].count("review native warnings") == 1
     assert result["paper_scores"]["bulk"]["status"] == "FAIL" and result["termination"] == "SOLVER_RETURNED"
     assert result["native"]["warnings"] and not result["native"]["native_converged_reported"]
     assert result["missing_context"] == ["dataset","solution","version","solver_criterion"]
