@@ -36,7 +36,7 @@ pathlib.Path(stage+'.txt').write_text('tree')
     assert result["state"]=="UNSOLVED_TREE_REOPENED"
 
 
-@pytest.mark.parametrize("controls",[False,True,"reverted","lost","lost_pid","first","personal","held-out","no-reference","wall-veto","wall-trial"])
+@pytest.mark.parametrize("controls",[False,True,"reverted","lost","lost_pid","first","personal","held-out","no-reference","wall-veto","wall-trial","wall-probes"])
 def test_fyp_managed(tmp_path,monkeypatch,request,controls):
     parent=tmp_path/"round"
     parent.mkdir()
@@ -103,7 +103,7 @@ temp="115" if "(10[W/(m^2*K)])*(T-300[K])" in source else "131" if "9500[W/m^2]"
             assert ctx["history"][-1]["decision"]=="REVERT"
         return dict(diagnosis="missing mechanism",next_check="balance",trials=[proposal])
     monkeypatch.setattr(research_agent,"consult",decide)
-    if controls in ("personal","held-out","no-reference","wall-veto","wall-trial"):
+    if controls in ("personal","held-out","no-reference","wall-veto","wall-trial","wall-probes"):
         import json
         from pathlib import Path
         from scripts import managed_queue
@@ -124,23 +124,44 @@ temp="115" if "(10[W/(m^2*K)])*(T-300[K])" in source else "131" if "9500[W/m^2]"
             if controls=="no-reference":
                 routes["comsol-equations"].pop("benchmark")
                 t.doc["numerical_verification"].pop("held_out")
-        if controls in ("wall-veto","wall-trial"):
+        if controls in ("wall-veto","wall-trial","wall-probes"):
             from server import rng_native
             from test_rng_native import reviewed
             from test_rng_research import channel,reply
-            for key in ("revision","controls","ordinary_recovery"):
-                t.doc.pop(key,None)
+            t.doc.pop("controls")
+            if controls!="wall-probes":
+                t.doc.pop("revision")
+                t.doc.pop("ordinary_recovery")
             routes["comsol-equations"]=routes["sst"].copy()
             params=channel()
-            trial=controls=="wall-trial"
+            trial=controls!="wall-veto"
             plan=t.doc["numerical_verification"]=reviewed(veto=not trial)
             if trial:
                 params.update(wallLaw="composite",epsilonInlet="upstream-flux")
                 plan["wall_model"].update(method="rng-composite",attached_high_re=False)
+            if controls=="wall-probes":
+                from test_rng_probes import PREVIOUS
+                params=PREVIOUS
+                plan.update(regime="steady incompressible heat transfer",equations=["mass","energy"],
+                            conditions=dict(body=dict(role="response",unit="Pa",observed="pressBody")))
+                # The synthetic JVM and its independent reader agree. Only a diagnostic probe fails.
+                values={k:0 if k in ("backIn","backOut") else 1 for k in rng_native.signals(params)}
+                csv="quantity,computed,reopened\n"+"".join(f"{k},{v},{v}\n" for k,v in values.items())
+                tsv="".join(f"{k}\t{v}\n" for k,v in values.items())
+                cmd[-2]=cmd[-2].split('pathlib.Path("results.csv")')[0]+f"""
+pathlib.Path("results.csv").write_text({csv!r})
+pathlib.Path("progress.log").write_text('Warning: 无法计算探针“rngWallStrainminimum”。\\n',encoding='utf8')
+pathlib.Path("rng-extrema.txt").write_text('% sweep rngWallStrainminimum (1/s)\\n1 NaN\\n')
+print("P2S REOPENED "+key,flush=True)
+"""
+                cmd[-1]=READER.replace(r"mean_temperature_K\t300\n",repr(tsv)[1:-1])
+                t.doc["metrics"]=dict(bulk=dict(key="pressBody",definition="body",unit="Pa",source="fixture"))
             plan["signals"]=rng_native.signals(params)
             t.recipe.write_text(rng_native.render(params))
             def consult(payload,end,**kw):
                 calls.append(payload)
+                if controls=="wall-probes":
+                    return dict.fromkeys(kw["schema"]["required"],"inspect saved fields only")
                 return reply()
             monkeypatch.setattr(research_agent,"consult",consult)
         t.doc["rng_routes"]=routes
@@ -173,6 +194,43 @@ temp="115" if "(10[W/(m^2*K)])*(T-300[K])" in source else "131" if "9500[W/m^2]"
         queued=asyncio.run(api.call_tool("workflow_run",args))
         assert json.loads(queued[0].text)["state"]=="QUEUED_ONLY"
         result=service.future.result()
+        if controls=="wall-probes":
+            assert result["state"]=="BLOCKED_REDIAGNOSE",result
+            row,=m.campaign.ledger_rows(t.task)
+            assert row["state"]=="CLOSED" and row["submissions"]==1
+            assert not result["scientific_pass"] and not result["case_complete"]
+            assert [c["role"] for c in calls]==["propose","review"]
+            for c in calls:
+                packet=c["diagnosis"]
+                assert packet["mode"]=="READ_ONLY" and packet["execution_authorized"] is False
+                verification=packet["verification"]
+                assert verification["status"]=="NEEDS_EVIDENCE"
+                body=verification["observations"]["pressBody"]
+                assert body["reopened"]==1 and "dataset" in body["missing_context"]
+                probes=verification["probe_diagnostics"]
+                assert probes["warnings"] and probes["outer"]["nonfinite"]=={"rngWallStrainminimum":1}
+                assert verification["native"]["warnings"] and verification["termination"]=="SOLVER_RETURNED"
+                saved=packet["numerical_followup"]["saved_rng"]
+                assert saved["execution_authorized"] is False and saved["asset"]==row["input_sha256"]
+                assert saved["mph_sha256"]==row["readback"]["mph_sha256"]
+                assert probes["sha256"]==saved["supplemental_logs"]
+                for field in ("terminal_sha256","independent_sha256","independent_pid","first_submit_ns","deadline_ns"):
+                    assert saved[field]==row[field]
+            service.disconnect()
+            resumed=m.Service(file,key)
+            request.addfinalizer(resumed.close)
+            api=m.create(resumed)
+            asyncio.run(api.call_tool("workflow_run",args))
+            assert resumed.future.result()["state"]=="BLOCKED_REDIAGNOSE"
+            assert m.campaign.ledger_rows(t.task)==[row] and len(calls)==2
+            assert m.sha(file)==key and m.sha(t.task)==case["task_sha256"]
+            # Alter only the synthetic fixture after the review. Cached conclusions cannot bypass audit.
+            reader=Path(row["ready"]["folder"])/"independent.tsv"
+            reader.write_text(reader.read_text().replace("pressBody\t1","pressBody\t2"))
+            asyncio.run(api.call_tool("workflow_run",args))
+            assert resumed.future.result()["state"]=="HOLD_RECONCILE"
+            assert m.campaign.ledger_rows(t.task)==[row] and len(calls)==2
+            return
         if controls=="wall-veto":
             assert result["state"]=="HOLD_PREPARATION" and not result["case_complete"],result
             proposal=result["native"]["correction"]

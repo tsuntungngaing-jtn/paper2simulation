@@ -76,16 +76,23 @@ def read_from(plan,row,observed):
         spec=plan["signals"][key]
         require(text_fields(spec,"source","selection","window","unit","expression") and spec["unit"]==unit,
                 "missing selection, time window or unit mismatch: "+key)
+        missing=[]
         for field in ("dataset","solution","version"):
-            require(spec.get(field,plan[field])==plan[field],"signal belongs to a different "+field)
+            if row["solver"]=="comsol" and not text_fields(plan,field):
+                missing.append(field)
+            else:
+                require(spec.get(field,plan[field])==plan[field],"signal belongs to a different "+field)
         rb=row["readback"]
         if row["solver"]=="comsol":
             from .comsol_java import consistent
             pair=rb["quantities"][key]
             require(pair.get("unit",unit)==unit,"native unit mismatch")
             value=si.number(pair["reopened"])
-            observed[key]=dict(spec,computed=si.number(pair["computed"]),reopened=value)
-            require(consistent(observed[key]["computed"],value),"inconsistent independently reopened signal")
+            computed=si.number(pair["computed"])
+            require(consistent(computed,value),"inconsistent independently reopened signal")
+            observed[key]=dict(spec,computed=computed,reopened=value)
+            if missing:
+                observed[key]["missing_context"]=missing
         elif row["solver"]=="fluent":
             if "native_report" in spec:
                 # Fluent flux reports can be positive INTO the control volume.
@@ -395,8 +402,10 @@ def assess(doc,row,events,scores,history=()):
             gaps.append("missing original terminal, Job or plan digest")
         if row["solver"]=="comsol" and not row.get("independent_sha256"):
             gaps.append("independent reader receipt missing")
-        if not text_fields(plan,"regime","review","dataset","solution","version","solver_criterion"):
+        context=("regime","review","dataset","solution","version","solver_criterion")
+        if not text_fields(plan,*context):
             gaps.append("bind regime, source version, independent review, solution, dataset and solver criterion")
+            result["missing_context"]=[key for key in context if not text_fields(plan,key)]
         if result["native"]["warnings"]:
             gaps.append("review native warnings")
         result["context"]={k:plan.get(k) for k in ("regime","review","dataset","solution","version")}
@@ -475,6 +484,13 @@ def assess(doc,row,events,scores,history=()):
                 params=rng_native.check_scope(doc,recipe,read=read)
             except OSError as exc:
                 raise ValueError("missing native wall recipe") from exc
+            if {"flow_seed","log_transport","flow_search"}.intersection(params):
+                from .rng_observations import diagnostics
+                probes=result["probe_diagnostics"]=diagnostics(row)
+                if probes["warnings"]:
+                    native=result["native"]
+                    native["warnings"]=[*native["warnings"],*probes["warnings"]]
+                    native["needs_review"]=True
             result["wall_gaps"]=rng_native.applicability(rb["quantities"],params)
             if "first_flow" in params or "flow_search" in params:
                 from .rng_newton import flow_readback
@@ -497,6 +513,18 @@ def assess(doc,row,events,scores,history=()):
             checks["wall/validity"]=dict(status=UNKNOWN if result["wall_gaps"] else "OBSERVED",
                 basis=plan["wall_model"],missing=result["wall_gaps"])
             gaps.extend(result["wall_gaps"])
+        # A missing report namespace cannot certify a check or supply a comparison
+        # sample. Keep the independent pairs available to read-only diagnosis.
+        if row["solver"]=="comsol" and not text_fields(plan,"dataset","solution","version"):
+            for key,spec in plan.get("signals",{}).items():
+                try:
+                    read(key,spec["unit"])
+                except ERRORS as exc:
+                    gaps.append("unverified signal "+key+": "+str(exc))
+            if not any(c.get("role")=="input" for c in plan.get("conditions",{}).values()):
+                gaps.append("verify a prescribed setting, reviewed recipe and actual field")
+            result["next_action"]="Check saved fields and source definitions first. "+gaps[0]
+            return result
         if uses_held_out(doc):
             from .rng_closure import held_out, implementation
             from .clinic_approval import sha

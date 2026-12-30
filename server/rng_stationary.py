@@ -273,6 +273,40 @@ _DIAGNOSTICS = r"""
 """
 
 
+# COMSOL 6.3 GeomInfo.getUpDown() gives the two adjacent domains per
+# boundary (0 = void). At a boundary integration point dom is the face ID.
+# Move the whole velocity-gradient expression into its one fluid domain.
+_FLUID_SIDE = r"""
+    static String fluidProbe(int[][] sides,Set<Integer> fluid,int[] faces,String expr) {
+        if(faces.length==0) return null;
+        StringJoiner onUp=new StringJoiner("||");
+        int count=0;
+        for(int face:faces) {
+            int up=sides[0][face-1], down=sides[1][face-1];
+            boolean a=up>0 && fluid.contains(up), b=down>0 && fluid.contains(down);
+            if(a==b) return null; // never report extrema over only a subset of the faces
+            if(a) { onUp.add("dom=="+face); count++; }
+        }
+        if(count==0) return "down("+expr+")";
+        if(count==faces.length) return "up("+expr+")";
+        return "if("+onUp+",up("+expr+"),down("+expr+"))";
+    }
+"""
+
+_PROBE_EXPR = r"""                    String value=pair[1];
+                    if(!domain && ("Strain".equals(pair[0]) || "Production".equals(pair[0])
+                            || "Correction".equals(pair[0]))) {
+                        value=fluidProbe(comp.geom("geom1").getUpDown(),ids(comp.selection("rngFluid").entities()),
+                            comp.selection(region).entities(),value);
+                        if(value==null) {
+                            System.err.println("RNG probe UNKNOWN "+tag+" ambiguous fluid side");
+                            continue;
+                        }
+                        System.err.println("RNG probe "+tag+" "+value);
+                    }
+"""
+
+
 def augment(source, params):
     if "subiterations" in params and params.get("stationary") != "extend":
         raise ValueError("observed limit requires an RNG extension")
@@ -306,7 +340,14 @@ def augment(source, params):
             if type(bound) not in (int,float) or not 0<bound<=1:
                 raise ValueError("invalid measured flow ceiling")
             change=_FLOW_SEARCH.replace("/*MAX*/",str(float(bound)))
-        block=block.replace(anchor,change+_DIAGNOSTICS+anchor)
+        diagnostics=_DIAGNOSTICS
+        if params.get("probe_side")=="fluid":
+            # Keep previously reviewed, signed recipes byte-identical.
+            block=_FLUID_SIDE+block
+            create='                    comp.probe().create('
+            diagnostics=diagnostics.replace(create,_PROBE_EXPR+create).replace(
+                'probe.set("expr",pair[1]);','probe.set("expr",value);')
+        block=block.replace(anchor,change+diagnostics+anchor)
     if "first_flow" in params:
         d=params["first_flow"]
         if (params["stationary"]!="backtracking" or type(d) not in (int,float)

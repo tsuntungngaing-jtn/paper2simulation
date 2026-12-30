@@ -235,8 +235,10 @@ def _flow_seed(source, variables, post):
 
 def render(params):
     controls={"wallLaw","epsilonInlet","postProbe","stationary","subiterations","newton_cap",
-              "first_flow","flow_seed","log_transport","flow_search"}
+              "first_flow","flow_seed","log_transport","flow_search","probe_side"}
     if (not isinstance(params,dict) or set(params)-controls!=set(UNITS)
+            or ("probe_side" in params and (params["probe_side"]!="fluid"
+                or not {"flow_seed","log_transport","flow_search"}.intersection(params)))
             or ("flow_seed" in params and params["flow_seed"]!="inlet")
             or ("log_transport" in params and params["log_transport"]!="specific")
             or (("flow_seed" in params or "log_transport" in params or "flow_search" in params)

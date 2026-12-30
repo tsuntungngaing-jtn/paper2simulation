@@ -256,6 +256,12 @@ def dispatch(packet,doc,*,proposal=None,save_proposal=None):
                      "independent numerical mechanism, predict the response and specify a falsifier. "
                      "Distinguish implementation, solver, spatial, boundary and extraction errors. "
                      "Never infer a physical fit or permission from missing numerical evidence.")
+            if packet["numerical_followup"].get("saved_rng"):
+                prompt+=(" Review saved_rng against verification.observations and probe_diagnostics. "
+                         "Distinguish outer probe warnings from a failed residual. Check measurement planes, "
+                         "control volumes and power normalization before inferring a model error. Specify a "
+                         "single-factor numerical contrast, what stays fixed, expected effects on the reopened "
+                         "quantities and what would refute it. Respect prior vetoes and the original deadline.")
         if "saved_fields" in packet:
             prompt+=(" Reassess the original gaps against saved_fields by Job, zone, normal, branch and unit. "
                      "Separate observed values from missing acceptance criteria. Compare the actual meshes "
@@ -344,6 +350,11 @@ def attach(folder,doc,report,out,execute):
     if series or cfg.get("visual_review") is True:
         packet["discovery"]=out.get("research_summary")
     if execute and packet["remaining_s"]>0 and out.get("history") and managed_job.binding.get():
+        if "numerical_followup" in packet and "probe_diagnostics" in packet.get("verification",{}):
+            from .rng_observations import saved as saved_rng
+            supplement=saved_rng(folder,doc,report,out["history"][-1])
+            if supplement:
+                packet["numerical_followup"]["saved_rng"]=supplement
         from .saved_face_review import collect
         saved=collect(folder,doc,report,out["history"])
         if saved:
