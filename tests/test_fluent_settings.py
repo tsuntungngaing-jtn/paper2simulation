@@ -39,6 +39,111 @@ MASS="""(39 (19 mass-flow-inlet feed 1)(
 INLET="setup.json boundaries.mass_flow_inlet.feed."
 
 
+def write_settings_case(path,text,offset):
+    h5py=pytest.importorskip("h5py")
+    with h5py.File(path,"w") as f:
+        f["settings/Version"]=[b"24.2"]
+        f["settings/Solver"]=[b"ANSYS_FLUENT"]
+        f["settings/Thread Variables"]=[text.replace("(39 (19 ",f"(39 ({19+offset} ").encode()]
+        f["settings/Rampant Variables"]=[b"(temperature/solve? #t)"]
+        f["meshes/1/faces/zoneTopology/name"]=[b"feed;drain;hot"]
+        f["meshes/1/faces/zoneTopology/id"]=[19+offset,23,42]
+
+
+def limit_pair(root,axis="solver",fault=None):
+    """Independent synthetic CAS files, with the same BCs on different zone IDs."""
+    from types import SimpleNamespace
+    fields=dict(rate=("mass_flow_inlet.feed.momentum.mass_flow_rate","kg/s",.0012),
+                total=("mass_flow_inlet.feed.thermal.total_temperature","K",309),
+                pressure=("pressure_outlet.drain.momentum.gauge_pressure","Pa",101),
+                flux=("wall.hot.thermal.heat_flux","W/m^2",24000))
+    builds={}
+    pins={}
+    for i,label in enumerate(("original","change")):
+        path=root/(label+".cas.h5")
+        text=MASS+THREADS[THREADS.index("(39 (23 "):]
+        if i and fault=="inactive": text=text.replace("flow-spec . 0","flow-spec . 1")
+        if i and fault=="native": text=text.replace("constant . 101","constant . 102")
+        write_settings_case(path,text,i)
+        h=cas.fr._hash(path)
+        data=dict(case_sha=h,boundaries={})
+        slots={}
+        source=label+"/settings.json"
+        for key,(field,unit,value) in fields.items():
+            slots[key]=dict(locator=source+" boundaries."+field,value=value,unit=unit)
+            branch=data["boundaries"]
+            for part in field.split("."): branch=branch.setdefault(part,{})
+            branch.update(option="value",value=value,unit=unit)
+        if i and fault=="case": data["case_sha"]=next(iter(builds))
+        if i and fault=="reading": branch["value"]=23999
+        if i and fault=="units": branch["unit"]="W"
+        if i and fault=="mode": branch["option"]="profile"
+        if i and fault=="bool": branch["value"]=True
+        if i and fault=="missing-key": branch.pop("value")
+        if i and fault=="slot-unit": slots["flux"]["unit"]="W"
+        if i and fault=="field": slots["flux"]["locator"]=source+" boundaries.wall.other.thermal.heat_flux"
+        if i and fault=="frozen": slots["flux"]["value"]=23999
+        if i and fault=="escape": slots["rate"]["locator"]="change/../"+slots["rate"]["locator"]
+        file=root/source
+        file.parent.mkdir()
+        file.write_text(wf.encode(data))
+        grid=dict(native=h,setup_digest=cas.fr._hash(file))
+        if fault=="profile": pins[source]=grid.pop("setup_digest")
+        if i and fault=="unpinned": grid.pop("setup_digest")
+        if i and fault=="conflicting": pins[source]="f"*64
+        if i and fault=="grid": grid["native"]=next(iter(builds))
+        if i and fault=="missing": file.unlink()
+        if (i and fault=="drift") or (not i and fault=="base"): file.write_bytes(file.read_bytes()+b" ")
+        if (i and fault=="cas") or (not i and fault=="parent"): path.write_bytes(b"other")
+        builds[h]=dict(fixed="fixed physics",mesh="grid" if axis=="solver" else label,
+                       settings=slots,discretization=grid)
+    base,h=builds
+    item=dict(parent_sha256=base,sha256=h,case=path.name,source="synthetic fixture",
+              domain="numerics",origin="NEW_FROM_PAPER")
+    proposal=dict(hypothesis="iteration instability",alternative="spatial error",prediction="converge",
+        falsifier="limit again",review="reviewed",source=item["source"],axis=axis,
+        qoi="bulk",addresses="accuracy/bulk/contrast",veto=False)
+    plan=dict(builds=builds,experiments={h:proposal},veto=False,
+              conditions={k:dict(role="input",unit=v[1]) for k,v in fields.items()},
+              accuracy=dict(bulk=dict(contrast=dict(axis=axis,series=[base,h]))))
+    doc=dict(numerical_verification=plan,metrics=dict(bulk={}),improvement=dict(
+        corrections=[item],research_agent=True,trial_policy="response-v1"))
+    owner=SimpleNamespace(root=root,asset_hash=base,cfg=dict(artifacts=pins),task=root/"task.json",
+                          plan=dict(solver="fluent",version="24.2",case="original.cas.h5"))
+    owner.task.write_text(wf.encode(doc))
+    events=dict(job_key=["host","paper","case","op","fluent",1,2,base],termination="LIMIT_UNCONFIRMED",
+        iteration_source="session-v1",reopen_iterations="MEASURED_ZERO",save="VERIFIED",reopen="VERIFIED")
+    history=[dict(asset=base,events=events,decision="INVALID",reason=events["termination"],
+        verification=dict(asset=base,status=nv.UNKNOWN,reopen="VERIFIED",checks={},termination=events["termination"]))]
+    return owner,doc,history,h
+
+
+@pytest.mark.parametrize("fault",[None,"profile","inactive","native","case","reading","units","mode",
+    "bool","missing-key","slot-unit","field","frozen","escape","unpinned","conflicting","grid","missing","drift","base","cas",
+    "parent","owner","task","veto","no-binding"])
+def test_separate_limit_sources(tmp_path,fault):
+    from server import managed_job,next_review
+    owner,doc,history,h=limit_pair(tmp_path.resolve(),fault=fault)
+    if fault=="owner": owner.asset_hash=h
+    if fault=="task": owner.task.write_text("{}")
+    pin=wf.digest([doc,history])
+    token=managed_job.binding.set(None if fault=="no-binding" else owner)
+    try:
+        record=next_review.untried(doc,history,{h:{}} if fault=="veto" else {})[h]
+        assert record["eligible_for_review"] is (fault in (None,"profile"))
+        assert not record["diagnostic_only"]
+        if fault!="veto":
+            pins={}
+            item,=doc["improvement"]["corrections"]
+            assert nv.permitted(doc["numerical_verification"],h,item,history[-1]["verification"],
+                history=history,prepared_metrics=doc["metrics"],input_pins=pins)==record["eligible_for_review"]
+            paths=[owner.root/label/"settings.json" for label in ("original","change")]
+            assert pins==({h:{p:cas.fr._hash(p) for p in paths}} if record["eligible_for_review"] else {})
+        assert wf.digest([doc,history])==pin
+    finally:
+        managed_job.binding.reset(token)
+
+
 @pytest.mark.parametrize("field,unit,key,value",[
     ("momentum.mass_flow_rate","kg/s","mass-flow",.0012),
     ("thermal.total_temperature","K","t0",309)])

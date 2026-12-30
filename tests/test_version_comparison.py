@@ -109,6 +109,10 @@ class Compare(unittest.TestCase):
         (d/"paper.txt").write_text("Synthetic P008 drawing and table")
         asset = self.asset = d/("new.cas.h5" if self.fluent else "recipe.java")
         asset.write_bytes(b"fresh paper build "+exp.encode())
+        self.locators=self._testMethodName.endswith("_initial_limit_locators")
+        if self.locators:
+            from test_fluent_settings import THREADS,write_settings_case
+            write_settings_case(asset,THREADS,0)
         key = dict(paper="paper",case_id="P008",operation_id="p008")
         plan = dict(key,experiment_id=exp,recipe=asset.name,origin="NEW_FROM_PAPER",
                     case_sha256=local.fr._hash(asset),root="fixture-root")
@@ -314,6 +318,9 @@ class Compare(unittest.TestCase):
         self.managed_comparison("stream-limit",expired_first=True)
 
     def test_numerical_external_initial_limit(self):
+        self.initial_limit("ACCEPT")
+
+    def test_numerical_external_initial_limit_locators(self):
         self.initial_limit("ACCEPT")
 
     def test_numerical_external_initial_limit_mixed(self):
@@ -601,6 +608,9 @@ class Compare(unittest.TestCase):
         for index,point in enumerate((0.2,0.8,0.6) if mixed else (0.2,0.8)):
             candidate=self.folder/f"candidate{index}.cas.h5"
             candidate.write_bytes((b"new",b"other",b"slot")[index])
+            if self.locators:
+                from test_fluent_settings import THREADS,write_settings_case
+                write_settings_case(candidate,THREADS,index+1)
             pool.append(dict(point={"r":point},case=candidate.name,sha256=local.fr._hash(candidate),
                              source="fixture",origin="NEW_FROM_PAPER",parent_sha256=local.fr._hash(self.asset)))
         if verify:
@@ -625,6 +635,15 @@ class Compare(unittest.TestCase):
                     hypothesis="iteration instability",alternative="spatial error",source="solver sensitivity",
                     prediction="native convergence",falsifier="limit reached again")
                 p["accuracy"]["bulk"]["iteration"]=dict(axis="solver",series=[parent,stamp],definition="mean")
+                if self.locators:
+                    for label,h in (("parent",parent),("solver",stamp)):
+                        path=self.folder/label/"settings.json"
+                        path.parent.mkdir()
+                        path.write_text(json.dumps(dict(case_sha=h,boundaries=dict(velocity_inlet=dict(
+                            feed=dict(thermal=dict(temperature=dict(option="value",value=90))))))))
+                        build=p["builds"][h]
+                        build["discretization"]=dict(native=h,setup_digest=local.fr._hash(path))
+                        build["settings"]["cold"]["locator"]=label+"/settings.json boundaries.velocity_inlet.feed.thermal.temperature"
                 if mixed:
                     from test_numerical_verification import criterion
                     p["equations"].append("momentum")
@@ -724,6 +743,8 @@ else:
             if verify=="initial-limit":
                 script=script.replace('limited=Path("current.cas.h5").read_bytes()==b"new"',
                                       'limited=Path("current.cas.h5").read_bytes()!=b"new"')
+                if self.locators:
+                    script=script.replace('b"new"',f'Path({str(self.folder/pool[0]["case"])!r}).read_bytes()')
             if mixed:
                 script=script.replace('limited=Path("current.cas.h5").read_bytes()==b"new"',
                                       'limited=Path("current.cas.h5").read_bytes() not in (b"other",b"slot")')

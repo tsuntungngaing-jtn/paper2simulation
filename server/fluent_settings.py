@@ -79,6 +79,82 @@ def read_case(path,stamp):
     return threads,zones,energy
 
 
+def _setting_source(owner,build,asset,path):
+    """Read the frozen build's own settings file, never a sibling's report."""
+    from hashlib import sha256
+    from . import science_workflow as wf
+    from .native_artifact import checked_file
+    relative=Path(path)
+    if relative.anchor or ".." in relative.parts or ":" in path:
+        raise ValueError("nonlocal settings locator")
+    pins=[v for k,v in owner.cfg["artifacts"].items() if Path(k)==relative]
+    grid=build.get("discretization",{})
+    if grid.get("native",asset)!=asset:
+        raise ValueError("different build asset")
+    if "setup_digest" in grid:
+        pins.append(grid["setup_digest"])
+    if not pins or len(set(pins))!=1:
+        raise ValueError("missing or conflicting settings digest")
+    raw=checked_file(owner.root/relative,".json",pins[0]).read_bytes()
+    if sha256(raw).hexdigest()!=pins[0]:
+        raise ValueError("changed settings source")
+    data=wf.decode(raw.decode("utf-8-sig"))
+    if data.get("case_sha",asset)!=asset:
+        raise ValueError("different settings asset")
+    return data,pins[0]
+
+
+def same_inputs(plan,item,input_pins=None):
+    """Resolve distinct file locators against both frozen Fluent inputs after a limit."""
+    from . import managed_job, science_workflow as wf
+    from .native_artifact import checked_file
+    parent,child=item["parent_sha256"],item["sha256"]
+    inputs={k:v for k,v in plan.get("conditions",{}).items() if v.get("role")=="input"}
+    a,b=(plan["builds"][h].get("settings",{}) for h in (parent,child))
+    if all(a.get(k) and a[k]==b.get(k) for k in inputs):
+        return True
+    owner=managed_job.binding.get()
+    if (not owner or owner.asset_hash!=parent or owner.plan["solver"]!="fluent"
+            or owner.plan["version"]!="24.2"):
+        return False
+    doc=wf.read(owner.task)
+    if wf.digest(plan)!=wf.digest(doc["numerical_verification"]) or item not in doc["improvement"]["corrections"]:
+        return False
+    for name in inputs:
+        _,field=a[name]["locator"].rsplit(" ",1)
+        if (dict(a[name],locator=b[name]["locator"])!=b[name]
+                or b[name]["locator"].rsplit(" ",1)[-1]!=field):
+            return False
+    verified={}
+    for asset,case,slots in ((parent,owner.plan["case"],a),(child,item["case"],b)):
+        path=owner.root/case
+        if not path.is_relative_to(owner.root):
+            return False
+        threads,zones,energy=read_case(checked_file(path,".cas.h5",asset),asset)
+        sources={}
+        for name,spec in inputs.items():
+            slot=slots[name]
+            source,field=slot["locator"].rsplit(" ",1)
+            if source not in sources:
+                sources[source],pin=_setting_source(owner,plan["builds"][asset],asset,source)
+                verified[owner.root/source]=pin
+            observed=sources[source]
+            for key in field.split("."):
+                observed=observed[key]
+            unit=spec["unit"]
+            if isinstance(observed,dict):
+                if observed.get("option","value")!="value" or observed.get("unit",unit)!=unit:
+                    return False
+                observed=observed["value"]
+            actual=constant(threads,zones,field,unit,energy)
+            if (slot["unit"]!=unit or not (wf.number(observed)==wf.number(slot["value"])
+                    ==wf.number(actual["reopened"]))):
+                return False
+    if input_pins is not None:
+        input_pins[child]=verified
+    return True
+
+
 def study_build(plan,row):
     """Use frozen locators only. Read compiled values from this revision's own CAS."""
     asset=row["input_sha256"]

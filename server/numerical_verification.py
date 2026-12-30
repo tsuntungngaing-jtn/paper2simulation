@@ -760,7 +760,7 @@ def _limit_history(plan,history,qoi):
     return True
 
 
-def _initial_limit_option(plan,stamp,item,proposal,history):
+def _initial_limit_option(plan,stamp,item,proposal,history,input_pins=None):
     """Review an independent numerical question without inventing a parent response."""
     axis=proposal["axis"]
     qoi=proposal.get("qoi")
@@ -784,15 +784,14 @@ def _initial_limit_option(plan,stamp,item,proposal,history):
     if (not a.get("fixed") or a["fixed"]!=b.get("fixed") or not a.get("mesh") or not b.get("mesh")
             or (a["mesh"]!=b["mesh"])!=mesh_change):
         return False
-    for name,condition in plan.get("conditions",{}).items():
-        if condition.get("role")=="input":
-            left=a.get("settings",{}).get(name)
-            if not left or left!=b.get("settings",{}).get(name):
-                return False
-    return True
+    from .fluent_settings import same_inputs
+    try:
+        return same_inputs(plan,item,input_pins)
+    except ERRORS+(OSError,ImportError,RuntimeError):
+        return False
 
 
-def permitted(plan,stamp,item,verification,*,history=(),prepared_metrics=()):
+def permitted(plan,stamp,item,verification,*,history=(),prepared_metrics=(),input_pins=None):
     """An untrusted trial cannot license a fit. Use separately reviewed, frozen experiments."""
     if not verification:
         return not (history and plan)
@@ -814,7 +813,7 @@ def permitted(plan,stamp,item,verification,*,history=(),prepared_metrics=()):
             return False
         if independent:
             return (proposal.get("qoi") in prepared_metrics
-                    and _initial_limit_option(plan,stamp,item,proposal,history))
+                    and _initial_limit_option(plan,stamp,item,proposal,history,input_pins))
         address=proposal["addresses"].split("/",2)
         series=()
         if len(address)==3 and address[0]=="accuracy":

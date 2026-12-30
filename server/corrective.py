@@ -373,9 +373,10 @@ def run(path, report, folder, doc, out, finish, execute):
         if error=="EXTRACTION_REVIEW" or (trial["events"].get("checkpoint_diagnostic") or {}).get("invalid"):
             issues.insert(0,"metric")
         guard = (path,wf.digest(doc),binding,list(seen))
+        input_pins={}
         available={h:entry for h,entry in pool.items() if h not in seen and h not in vetoes
                    and permitted(verification_plan,h,entry[1],trial.get("verification"),history=out["history"],
-                                 prepared_metrics=doc["metrics"] if initial_limit else ())}
+                                 prepared_metrics=doc["metrics"] if initial_limit else (),input_pins=input_pins)}
         def supplement():
             from .fluent_scheme import propose
             require(report["binding"].get("trial_policy_sha256")==wf.digest(cfg)
@@ -860,9 +861,16 @@ def run(path, report, folder, doc, out, finish, execute):
         finish("REQUESTED")
         if managed_job.remaining(end)<=budget:
             return finish("INSUFFICIENT_TIME")
-        from contextlib import nullcontext
+        from contextlib import ExitStack
         from .windows_job import lock_input
-        with lock_input(root/item["case"]) if extra else nullcontext():
+        from .native_artifact import checked_file
+        with ExitStack() as locks:
+            if extra or target in input_pins:
+                locks.enter_context(lock_input(root/item["case"]))
+            # Keep the exact sources used for this numerical review through release.
+            for source,pin in input_pins.get(target,{}).items():
+                locks.enter_context(lock_input(checked_file(source,".json",pin)))
+                require(local.fr._hash(source)==pin,"changed prepared settings")
             receipt = case_revision.run(sibling,True,task,
                 correction=guard,contract=contract)
         out["new_submissions"] += receipt["new_submissions"]
