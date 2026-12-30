@@ -86,6 +86,70 @@ def test_invalid_probe_table_is_not_zero(text):
         rng_observations.extrema(text)
 
 
+@pytest.mark.parametrize("fault", ["none","pin","job","model","reader","task","clock","review","recipe","manifest"])
+def test_closed_archive_requires_original_review_and_reader(tmp_path, fault):
+    from types import SimpleNamespace
+    from zipfile import ZipFile
+    from test_rng_fields import evidence
+    from server import science_workflow as wf
+    from server.revision_assets import record_path
+    params, quantities, bindings, fields, probes, settings = evidence()
+    def encode(data):
+        return wf.encode(data).encode()
+    recipe = rng_native.render(params).encode()
+    (tmp_path/"NativeRecipe.java").write_bytes(recipe)
+    asset = sha256(recipe).hexdigest()
+    task = tmp_path/"task.json"
+    doc = dict(original="test")
+    task.write_bytes(encode(doc))
+    reader = b"123\n" + b"".join((k+"\t"+str(v["computed"])+"\n").encode() for k,v in quantities.items())
+    row = dict(operation_id="OP", terminal_sha256="terminal", input_sha256=asset, plan_sha256="plan",
+               job_root_pid=99, independent_pid=123, independent_sha256=sha256(reader).hexdigest(),
+               submissions=1, exit_code=0, active_at_close=0, first_submit_ns=10, deadline_ns=14400000000010,
+               finished_ns=200)
+    saved = dict(owner="owner", experiment="test", mph_sha256="model", asset=asset,
+                 independent_sha256=row["independent_sha256"],execution_authorized=False)
+    packet = dict(mode="READ_ONLY",execution_authorized=False,numerical_followup=dict(saved_rng=saved))
+    key = wf.digest(packet)
+    answer = dict(state="REVIEWED", reviews=[dict(role=r) for r in ("propose","review")])
+    records = {}
+    for part, value in (("",dict(packet,remaining_s=100)),("answer-",answer)):
+        name = "next-review-"+part+key+".json"
+        record_path(tmp_path/name).write_bytes(encode(value))
+        records[name] = wf.digest(value)
+    ref = dict(row,review_key=key,answer=answer,record_hashes=records,enrollment_sha256="owner",
+               task_sha256=wf.digest(doc),experiment="test",mph_sha256="model")
+    archive = tmp_path/"review.zip"
+    owner = SimpleNamespace(folder=tmp_path,task=task)
+    if fault=="job": ref["job_root_pid"]+=1
+    if fault=="model": ref["mph_sha256"]="different"
+    if fault=="task": ref["task_sha256"]="other"
+    if fault=="clock": ref["deadline_ns"]+=1
+    if fault=="review": records[name]="different"
+    if fault=="reader": reader+=b"x"
+    if fault=="recipe": (tmp_path/"NativeRecipe.java").write_bytes(recipe+b" ")
+    row.update(folder=str(tmp_path),readback=dict(quantities=quantities))
+    def ingest(comment):
+        files={"bindings.json":encode(bindings),"review-receipt.json":encode(ref),"fields.json":encode(fields),
+               "individual-probes.json":encode(probes),"settings.json":encode(settings),"independent.tsv":reader}
+        with ZipFile(archive,"w") as z:
+            for n,v in files.items():
+                z.writestr(n,v)
+            z.writestr("SHA256SUMS","\n".join(sha256(v).hexdigest()+"  "+n for n,v in files.items()))
+            z.comment=comment
+        owner.rng_fields=[str(archive),"bad" if fault=="pin" else sha256(archive.read_bytes()).hexdigest()]
+        return rng_observations.field_evidence(owner,doc,row,saved,packet)
+    if fault=="manifest":
+        fields["field98"]=fields.pop("field99")
+    if fault!="none":
+        with pytest.raises(ValueError):
+            ingest(b"")
+    else:
+        item=ingest(b"")
+        assert item==ingest(b"different packaging") and not item["execution_authorized"]
+        assert item["observations"]["context"]["solution"]=="sol7" and item["prior_review"]==key
+
+
 @pytest.mark.parametrize("radius", [0, .00075])
 def test_only_boundary_gradient_diagnostics_change(radius):
     base = dict(PREVIOUS, postR=radius)

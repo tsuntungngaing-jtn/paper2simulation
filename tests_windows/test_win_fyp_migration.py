@@ -140,12 +140,15 @@ temp="115" if "(10[W/(m^2*K)])*(T-300[K])" in source else "131" if "9500[W/m^2]"
                 params.update(wallLaw="composite",epsilonInlet="upstream-flux")
                 plan["wall_model"].update(method="rng-composite",attached_high_re=False)
             if controls=="wall-probes":
-                from test_rng_probes import PREVIOUS
-                params=PREVIOUS
+                from test_rng_fields import evidence
+                params,q,nodes,measurements,extrema,settings=evidence()
                 plan.update(regime="steady incompressible heat transfer",equations=["mass","energy"],
                             conditions=dict(body=dict(role="response",unit="Pa",observed="pressBody")))
                 # The synthetic JVM and its independent reader agree. Only a diagnostic probe fails.
-                values={k:0 if k in ("backIn","backOut") else 1 for k in rng_native.signals(params)}
+                cmd[4]=script[:script.index("sys.argv[2]=")]+script[script.index("original=subprocess.Popen"):]
+                values={k:v["reopened"] for k,v in q.items()}
+                for name in ("backIn","backOut"):
+                    values[name]=nodes["further"]["direct"][name]=0
                 csv="quantity,computed,reopened\n"+"".join(f"{k},{v},{v}\n" for k,v in values.items())
                 tsv="".join(f"{k}\t{v}\n" for k,v in values.items())
                 cmd[-2]=cmd[-2].split('pathlib.Path("results.csv")')[0]+f"""
@@ -206,7 +209,7 @@ print("P2S REOPENED "+key,flush=True)
                 verification=packet["verification"]
                 assert verification["status"]=="NEEDS_EVIDENCE"
                 body=verification["observations"]["pressBody"]
-                assert body["reopened"]==1 and "dataset" in body["missing_context"]
+                assert body["reopened"]==values["pressBody"] and "dataset" in body["missing_context"]
                 probes=verification["probe_diagnostics"]
                 assert probes["warnings"] and probes["outer"]["nonfinite"]=={"rngWallStrainminimum":1}
                 assert verification["native"]["warnings"] and verification["termination"]=="SOLVER_RETURNED"
@@ -217,19 +220,63 @@ print("P2S REOPENED "+key,flush=True)
                 for field in ("terminal_sha256","independent_sha256","independent_pid","first_submit_ns","deadline_ns"):
                     assert saved[field]==row[field]
             service.disconnect()
-            resumed=m.Service(file,key)
-            request.addfinalizer(resumed.close)
-            api=m.create(resumed)
-            asyncio.run(api.call_tool("workflow_run",args))
-            assert resumed.future.result()["state"]=="BLOCKED_REDIAGNOSE"
-            assert m.campaign.ledger_rows(t.task)==[row] and len(calls)==2
-            assert m.sha(file)==key and m.sha(t.task)==case["task_sha256"]
-            # Alter only the synthetic fixture after the review. Cached conclusions cannot bypass audit.
+            def reconnect(fields=None,expected="BLOCKED_REDIAGNOSE"):
+                resumed=m.Service(file,key,rng_fields=fields)
+                try:
+                    asyncio.run(m.create(resumed).call_tool("workflow_run",args))
+                    answer=resumed.future.result()
+                    assert answer["state"]==expected,answer
+                    assert m.campaign.ledger_rows(t.task)==[row]
+                    assert m.sha(file)==key and m.sha(t.task)==case["task_sha256"]
+                finally:
+                    resumed.disconnect()
+            reconnect()
+            assert len(calls)==2
+            # Reuse the real immutable request, answer and independent reader in the synthetic job.
+            from server.revision_assets import record_path
+            from hashlib import sha256
+            from zipfile import ZipFile
+            archive=tmp_path/"fields.zip"
+            folder=root/".paper2simu-science"/m.wf.digest(saved["identity"][:2])[:24]
+            answer_file,=folder.glob("next-review-answer-*.json")
+            review=answer_file.stem.removeprefix("next-review-answer-")
+            records=[record_path(p) for p in (answer_file,folder/("next-review-"+review+".json"))]
+            ref={k:row[k] for k in ("operation_id","terminal_sha256","input_sha256","plan_sha256",
+                 "job_root_pid","independent_pid","independent_sha256","submissions","exit_code","active_at_close",
+                 "first_submit_ns","deadline_ns","finished_ns")}
+            ref.update(review_key=review,answer=m.wf.read(records[0]),task_sha256=m.sha(t.task),
+                       enrollment_sha256=key,experiment=saved["experiment"],mph_sha256=saved["mph_sha256"],
+                       record_hashes={p.name:m.sha(p) for p in records})
+            for prefix in ("field","adj"):
+                measurements[prefix+str(row["job_root_pid"])]=measurements.pop(prefix+"99")
+            files={name+".json":m.wf.encode(v).encode() for name,v in (
+                ("bindings",nodes),("fields",measurements),("individual-probes",extrema),
+                ("settings",settings),("review-receipt",ref))}
             reader=Path(row["ready"]["folder"])/"independent.tsv"
-            reader.write_text(reader.read_text().replace("pressBody\t1","pressBody\t2"))
-            asyncio.run(api.call_tool("workflow_run",args))
-            assert resumed.future.result()["state"]=="HOLD_RECONCILE"
-            assert m.campaign.ledger_rows(t.task)==[row] and len(calls)==2
+            files["independent.tsv"]=reader.read_bytes()
+            with ZipFile(archive,"w") as z:
+                for name,data in files.items():
+                    z.writestr(name,data)
+                z.writestr("SHA256SUMS","".join(sha256(v).hexdigest()+"  "+k+"\n" for k,v in files.items()))
+            pin=[str(archive),m.sha(archive)]
+            reconnect(pin)
+            assert [c["role"] for c in calls[2:]]==["propose","review"]
+            for c in calls[2:]:
+                packet=c["diagnosis"]
+                supplement=packet["numerical_followup"]["saved_rng"]
+                assert supplement["field_evidence"]["observations"]["balance"]["body"]["dp_pa"]==4
+                assert supplement["field_evidence"]["prior_review"]==review
+                assert packet["mode"]=="READ_ONLY" and packet["execution_authorized"] is False
+                assert supplement["execution_authorized"] is False
+                assert packet["verification"]["status"]=="NEEDS_EVIDENCE"
+                assert supplement["deadline_ns"]==row["deadline_ns"]
+            reconnect(pin)
+            reconnect()
+            assert len(calls)==4
+            # Alter only the synthetic fixture after the review. Cached conclusions cannot bypass audit.
+            reader.write_text(reader.read_text().replace("pressBody\t0","pressBody\t2"))
+            reconnect(pin,"HOLD_RECONCILE")
+            assert len(calls)==4
             return
         if controls=="wall-veto":
             assert result["state"]=="HOLD_PREPARATION" and not result["case_complete"],result

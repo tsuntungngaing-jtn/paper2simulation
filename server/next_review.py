@@ -262,6 +262,11 @@ def dispatch(packet,doc,*,proposal=None,save_proposal=None):
                          "control volumes and power normalization before inferring a model error. Specify a "
                          "single-factor numerical contrast, what stays fixed, expected effects on the reopened "
                          "quantities and what would refute it. Respect prior vetoes and the original deadline.")
+                if "field_evidence" in packet["numerical_followup"]["saved_rng"]:
+                    prompt+=(" Compare the additional final-field observations with the original gaps. "
+                             "Separate body and extension balances, interface jump and power normalization. "
+                             "Do not infer earlier iterates, a frozen criterion, independent discrete convergence "
+                             "or permission to run from this supplement.")
             if "scheme_diagnostic" in packet["numerical_followup"]:
                 prompt+=(" Compare the measured parent transport orders to the observed trial responses. "
                          "If justified, specify one untested single-equation contrast, fixed mesh, target, "
@@ -359,7 +364,7 @@ def attach(folder,doc,report,out,execute):
     if execute and packet["remaining_s"]>0 and out.get("history") and managed_job.binding.get():
         if "numerical_followup" in packet and "probe_diagnostics" in packet.get("verification",{}):
             from .rng_observations import saved as saved_rng
-            supplement=saved_rng(folder,doc,report,out["history"][-1])
+            supplement=saved_rng(folder,doc,report,out["history"][-1],packet)
             if supplement:
                 packet["numerical_followup"]["saved_rng"]=supplement
         from .saved_face_review import collect

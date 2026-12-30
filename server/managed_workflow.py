@@ -459,6 +459,8 @@ def run(owner):
                 return dict(state="EXPIRED",deadline_ns=rows[0]["deadline_ns"])
             if counter["state"]!="MEASURED_ZERO":
                 return counter_diagnosis(rows[0],counter)
+        if getattr(owner,"rng_fields",None):
+            require(rows and all(r["state"]=="CLOSED" for r in rows),"saved RNG review needs a closed solution")
         if "comparison_fyp_sha256" in owner.cfg and not rows:
             from .version_comparison import compare
             receipt=compare(task,doc,owner.plan,True)
@@ -511,6 +513,18 @@ def run(owner):
         owner.checked_parent=base
         if expired(base):
             return dict(result,state="EXPIRED")
+        if getattr(owner,"rng_fields",None):
+            # The explicit evidence entry returns before any stop drill, claim or correction.
+            from .next_review import attach, sealed_history
+            _,verified,history,best,_=sealed_history(task)
+            require(verified==current and history[-1].get("verification",{}).get("probe_diagnostics"),
+                    "unbound RNG observations")
+            follow=dict(state="DIAGNOSE",history=history,best=best,new_submissions=0,
+                        verification=history[-1]["verification"])
+            attach(owner.folder,doc,report,follow,True)
+            require("field_evidence" in follow.get("next_review",{}).get("numerical_followup",{}).get("saved_rng",{}),
+                    "no field evidence attached to this review")
+            return dict(result,state="DIAGNOSE",correction=follow)
         if report["verdict"]=="PAIR_PENDING" and owner.cfg.get("peer_task"):
             from .paired_nu import compare
             tasks=[task, Path(owner.cfg["peer_task"])]
@@ -582,7 +596,10 @@ def run(owner):
 
 
 class Service:
-    def __init__(self,file,key,*,enable_stop=False,rng_recovery=None,rng_first=None,rng_evidence=None):
+    def __init__(self,file,key,*,enable_stop=False,rng_recovery=None,rng_first=None,rng_evidence=None,rng_fields=None):
+        require(rng_fields is None or (len(rng_fields)==2 and not (rng_first or rng_recovery or rng_evidence)),
+                "saved fields cannot authorize a first trial or retry")
+        self.rng_fields=tuple(rng_fields) if rng_fields is not None else None
         require(not rng_first or not rng_recovery,"first trial and recovery are mutually exclusive")
         require(not rng_evidence or rng_recovery,"RNG evidence requires the bound recovery")
         self.rng_evidence=rng_evidence
@@ -691,7 +708,7 @@ class Service:
             control=prior["control"]
             if control["case_complete"]:
                 return progress.status(owner)
-            if (control["step"] in ("HOLD_EVIDENCE","HOLD_BUDGET")
+            if (not self.rng_fields and control["step"] in ("HOLD_EVIDENCE","HOLD_BUDGET")
                     and control["deadline_ns"] and time.time_ns()<control["deadline_ns"]
                     and (not comparison or prior.get("evidence_key")==progress.evidence_key(owner.task))):
                 return progress.status(owner)
@@ -739,6 +756,11 @@ class Service:
             with enrolled(self.file,self.key,operation) as owner, standalone.exclusive(), ExitStack() as locks:
                 owner.closed=self.closed
                 owner.cancel=self.cancel
+                if self.rng_fields:
+                    rows=campaign.ledger_rows(owner.task)
+                    require(rows and rows[-1]["solver"]=="comsol" and all(r["state"]=="CLOSED" for r in rows),
+                            "saved RNG review requires a closed original")
+                    owner.rng_fields=self.rng_fields
                 if self.rng_recovery is not None:
                     rows=campaign.ledger_rows(owner.task)
                     require(rows and rows[0]["state"]=="FAILED" and rows[0]["solver"]=="comsol"
