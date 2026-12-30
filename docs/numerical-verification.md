@@ -13,6 +13,18 @@ Prepare `numerical_verification` from the paper, governing equations, boundary c
 * Declare local requirements in `required_observations`. For mass systems, `flow.branches` names distinct observations. The flags `parallel, prescribed_split, uniform_inlet, backflow, pressure_drop` select additional checks. Supply profile, transverse, forward/reverse and pressure observations where applicable. Record pressure type and averaging. Aggregate throughput cannot validate the split. Specify observed response roles only where the paper prescribes no target.
 * For each criterion supply `method_source, applicability, limitations, qoi_reason, next_check`. Separately freeze `budget` with `kind, source, derivation, scope, target, unit, absolute, comparison, review`. Match the regime and full check path. Use a verified paper requirement, applicable standard, analytic bound, propagated requirement or reviewed accuracy need. The method citation alone cannot determine a tolerance. Review source locators, units and applicability independently. Neither arbitrary text nor a paper scoring threshold justifies an allowance.
 
+### Saved Fluent face measurements
+
+For a new steady, single-phase Fluent 24.2 case, a condition can refer to a frozen signal such as
+
+```json
+{"source":"fluent_saved_face","selection":"feed","normal":"inward","window":"steady","unit":"m/s","expression":"profile"}
+```
+
+Use the actual CAS zone in place of `feed`. Set the condition's `observed` to the signal key. The condition name matches its expression. Use `realization` for a prescribed profile or transverse speed, with the source value and an independently justified budget. Without a budget the measurement remains available for diagnosis. Use `response` only for unconstrained outputs.
+
+The normal specifies forward flow, inward for inlets and outward for outlets. The `forward_flux` and `reverse_flux` measurements are unsigned magnitudes of the two parts of the discrete flux in kg/s. The `profile` and `transverse` measurements are area-weighted RMS normal-speed fluctuation and tangential speed in m/s. For `per_branch_flux` use a distinct condition named in `flow.branches` for each independently identified single-opening zone. Its value is forward minus reverse in kg/s. Multiple openings in a single zone remain separate diagnostics. Port connectivity, momentum closure and numerical error bounds need their own evidence.
+
 ## Choosing evidence
 
 | Check and basis | Scope and calculation | Limits and next action |

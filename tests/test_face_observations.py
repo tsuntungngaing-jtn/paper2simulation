@@ -91,6 +91,66 @@ def test_partial_field_keeps_discrete_observations(tmp_path):
     assert "profile" not in result and "transverse" not in result
 
 
+def test_frozen_face_conditions_do_not_reuse_net_or_aggregate_ports(tmp_path):
+    from server import numerical_verification as nv
+    from test_numerical_verification import criterion
+    obs=reconstruct(pair(tmp_path))
+    plan=dict(version="fixture",dataset="saved",solution="final",signals={},conditions={},
+              flow=dict(branches=["branch"],uniform_inlet=True))
+    observed={}
+    reads=[]
+    read=nv.read_from(plan,dict(solver="fluent",readback={"raw":[{"forward_flux":[999]}]}),
+                      observed,saved_faces=lambda:reads.append(True) or obs)
+    def check(key,unit,**options):
+        name="branch" if key=="per_branch_flux" else key
+        plan["signals"][key]=dict(dict(source="fluent_saved_face",expression=key,selection="feed",
+                                       normal="inward",unit=unit,window="steady"),**options)
+        spec=plan["conditions"][name]=criterion("condition/"+name,unit,0,
+            role="realization",observed=key,paper=0)
+        out={}
+        nv.condition(out,spec,read,{},name,"fluent")
+        return out
+    for key in ("forward_flux","reverse_flux","profile","transverse"):
+        out=check(key,obs[key]["unit"])
+        assert out["actual"]==obs[key]["by_zone"]["feed"]
+        assert observed[key]["zone_id"]==40
+        assert out["status"]==(nv.CONFLICT if out["actual"] else nv.SUPPORTED)
+    assert reads==[True]
+    with pytest.raises(ValueError,match="single identified branch"):
+        check("per_branch_flux","kg/s")
+    # A named single opening only, never the sum across unrelated ports.
+    obs["per_branch_flux"]["by_zone"]["feed"]=[3.]
+    obs["zones"]["feed"]["ports"]=obs["zones"]["feed"]["ports"][:1]
+    assert check("per_branch_flux","kg/s")["actual"]==3.
+    for field in (dict(normal="outward"),dict(selection="drain"),dict(selection="absent"),
+                  dict(window="transient"),dict(expression="reverse_flux"),dict(factor="space")):
+        with pytest.raises(ValueError):
+            check("forward_flux","kg/s",**field)
+    with pytest.raises(ValueError):
+        check("profile","kg/s")
+    with pytest.raises(ValueError,match="inlet measurement"):
+        check("profile","m/s",selection="drain",normal="outward")
+    plan["conditions"]["transverse"]["role"]="response"
+    with pytest.raises(ValueError,match="prescribed inlet"):
+        read("transverse","m/s",face_condition="transverse")
+    del obs["reverse_flux"]
+    with pytest.raises(ValueError):
+        check("reverse_flux","kg/s")
+    with pytest.raises(ValueError):
+        read("transverse","m/s")  # Cannot use a condition as a balance or numerical axis.
+
+
+def test_no_momentum_terms_triggers_the_existing_momentum_diagnosis():
+    from server.next_review import brief
+    for gap in ("missing momentum balance","balance/momentum: missing pressure","missing energy balance"):
+        packet=brief({},{"verification":{"gaps":[gap]}},{"state":"DIAGNOSE"})
+        assert any(v["axis"]=="momentum" for v in packet["checks"])==("momentum" in gap)
+        assert packet["execution_authorized"] is False
+    packet=brief({},{"verification":{"gaps":["accuracy/q/local: incomplete factor inventory"]}},
+                 {"state":"DIAGNOSE"})
+    assert any(v["axis"]=="discretization" for v in packet["checks"])
+
+
 @pytest.mark.parametrize("fault",["sign","hole","repeat","zone","overlap","bad index","interior","duplicate",
                                   "units","external","multiphase","result.cas.h5","result.dat.h5"])
 def test_reject_unsafe_readback(tmp_path,fault):

@@ -62,12 +62,14 @@ def flux_signals(plan):
     return dict(plan,signals=signals)
 
 
-def read_from(plan,row,observed):
+def read_from(plan,row,observed,*,saved_faces=None):
     settings={}
+    faces=None
     if row["solver"]=="fluent" and row.get("input_sha256"):
         from .fluent_settings import bind
         settings=bind(plan,row,observed)
-    def read(key,unit):
+    def read(key,unit,*,face_condition=None):
+        nonlocal faces
         if row["solver"]=="fluent" and key.startswith("setting_"):
             if settings.get(key) is None:
                 raise ValueError(key+": "+observed.get(key,{}).get("missing","no bound CAS setting"))
@@ -80,6 +82,7 @@ def read_from(plan,row,observed):
             require(spec.get(field,plan[field])==plan[field],"signal belongs to a different "+field)
         rb=row["readback"]
         if row["solver"]=="comsol":
+            require(spec["source"]!="fluent_saved_face","expected a Fluent saved face")
             from .comsol_java import consistent
             pair=rb["quantities"][key]
             require(pair.get("unit",unit)==unit,"native unit mismatch")
@@ -87,7 +90,21 @@ def read_from(plan,row,observed):
             observed[key]=dict(spec,computed=si.number(pair["computed"]),reopened=value)
             require(consistent(observed[key]["computed"],value),"inconsistent independently reopened signal")
         elif row["solver"]=="fluent":
-            if "native_report" in spec:
+            if spec["source"]=="fluent_saved_face":
+                from .saved_face_review import scalar as face_value
+                targets=[name for name,c in plan["conditions"].items() if c.get("observed")==key]
+                require(saved_faces and face_condition and targets==[face_condition] and "native_report" not in spec
+                        and plan["conditions"][face_condition]["role"] in ("realization","response")
+                        and "factor" not in spec, "ambiguous saved face condition")
+                flow=plan.get("flow",{})
+                if flow.get("uniform_inlet") and face_condition in ("profile","transverse"):
+                    require(plan["conditions"][face_condition]["role"]=="realization",
+                            "verify the prescribed inlet profile")
+                if faces is None:
+                    faces=saved_faces()
+                value=si.number(face_value(faces,spec,face_condition,flow))
+                observed[key]=dict(spec,reopened=value,zone_id=faces["zones"][spec["selection"]]["id"])
+            elif "native_report" in spec:
                 # Fluent flux reports can be positive INTO the control volume.
                 # Bind the original selection explicitly. Never infer sign from
                 # an inlet/outlet name, the measured value, or a target.
@@ -135,7 +152,8 @@ def condition(out,spec,read,build,name,solver=None):
     else:
         if role=="input" or solver=="fluent":
             require(not str(spec.get("observed","")).startswith("setting_"),"setting reused as measured response")
-        actual=read(spec["observed"],out["unit"])
+        actual=(read(spec["observed"],out["unit"],face_condition=name) if solver=="fluent"
+                else read(spec["observed"],out["unit"]))
     out["actual"]=actual
     if role=="response":
         out["status"]="OBSERVED"
@@ -329,6 +347,7 @@ def requirements(doc):
 def assess(doc,row,events,scores,history=()):
     """Recompute each decision from this sealed trial and its same-case predecessors."""
     from .fluent_reopen import effective
+    original=row
     row=effective(row)
     plan=doc.get("numerical_verification") or {}
     result=dict(status=UNKNOWN,asset=row.get("input_sha256"),observations={},checks={},gaps=[],
@@ -389,7 +408,13 @@ def assess(doc,row,events,scores,history=()):
                     plan,result["scheme_receipt"]=reopened(plan,row)
                 except (ImportError,OSError,RuntimeError) as exc:
                     raise ValueError("unavailable scheme evidence") from exc
-        read=read_from(plan,row,result["observations"])
+        def saved_faces():
+            from .saved_face_review import measured
+            try:
+                return measured(doc,original,events,result["binding"])
+            except (ImportError,OSError,RuntimeError) as exc:
+                raise ValueError("unavailable verified saved faces") from exc
+        read=read_from(plan,row,result["observations"],saved_faces=saved_faces)
         build=plan.get("builds",{}).get(asset,{})
         result["build"]=build
         inventory=result["inventory"]=requirements(doc)

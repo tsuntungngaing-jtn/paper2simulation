@@ -49,6 +49,19 @@ def packet_for(task):
             if k.startswith("setting_")},conditions={k:v for k,v in t["verification"]["checks"].items()
             if k.startswith("condition/")}) for r,t in zip(rows,history,strict=True)])
     packet["untried"]=next_review.untried(doc,history,vetoes)
+    # Historical conditions stay frozen. Show any separately measured zone data
+    # alongside those gaps, never as a replacement for a criterion or CAS setting.
+    from .saved_face_review import FIELDS, measured
+    for item,row,trial in zip(packet["trials"],rows,history,strict=True):
+        missing=[k for k in sorted(FIELDS) if k not in plan.get("conditions",{})
+                 and "condition/"+k in item["conditions"]]
+        if not missing or item["decision"]=="INVALID" or not item["binding"]:
+            continue
+        try:
+            obs=measured(doc,row,trial["events"],item["binding"])
+            item["saved_fields"]={k:obs[k] for k in (*missing,"zones","sign","gaps") if k in obs}
+        except (ValueError,KeyError,TypeError,ImportError,OSError,RuntimeError) as exc:
+            item["saved_fields"]={"gaps":["unavailable verified saved faces: "+type(exc).__name__]}
     return packet,doc,rows
 
 

@@ -98,11 +98,16 @@ def brief(doc,report,out):
     verification=last.get("verification") or report.get("verification") or {}
     for gap in verification.get("gaps",[]):
         check("numerics",gap,"Independent reopened evidence resolves this specific gap under the frozen budget.")
-    if any(gap.startswith("balance/") and "momentum" in gap.lower() for gap in verification.get("gaps",[])):
+    if any(gap=="missing momentum balance" or (gap.startswith("balance/") and "momentum" in gap.lower())
+           for gap in verification.get("gaps",[])):
         check("momentum","Recover the velocity vector and signed momentum flux on every control surface. "
               "Include static pressure, viscous and applicable turbulent traction once, wall reactions, "
               "sources and storage. Record missing components and the face normals.",
               "A partial flux or an outlet pressure setting cannot establish momentum closure.")
+    if any(gap.endswith(": incomplete factor inventory") for gap in verification.get("gaps",[])):
+        check("discretization","Compare the effective factor on each saved asset in the named series. "
+              "Identify missing local mesh scales or solver settings and other simultaneous changes.",
+              "Global cell counts or a change of scheme cannot isolate local spacing or bound total error.")
     text=str(doc.get("metrics",{})).casefold()
     if re.search(r"pressure|delta_p|\bdp\b|压降|压差|darcy|friction|摩擦",text):
         check("flow","Compare signed inlet flux with whole-device flow times the documented domain fraction. Check symmetry before scaling.",
@@ -358,6 +363,14 @@ def attach(folder,doc,report,out,execute):
             latest=saved["jobs"][-1]
             observed=sorted(set(saved["required"]).difference(latest["unobserved"]))
             if observed and latest["asset"]==out["history"][-1]["asset"]:
+                # Preserve the old verification and prior outcome. Direct the reviewer
+                # to what is missing now, without treating a measured port as a branch.
+                for check in packet["checks"]:
+                    prefix="missing local condition or branch: "
+                    name=check["action"].removeprefix(prefix)
+                    if check["action"].startswith(prefix) and name in observed:
+                        check["action"]=name+": measured by zone, frozen condition absent"
+                        check["falsifier"]="A measured value cannot establish an undeclared criterion."
                 packet["checks"].insert(0,dict(axis="saved_faces",
                     action="Review measured "+", ".join(observed)+" against frozen definitions. "
                            "Keep missing criteria and unresolved surfaces open.",

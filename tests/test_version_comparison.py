@@ -258,6 +258,9 @@ class Compare(unittest.TestCase):
                 self.assertEqual([t["actual_iterations"] for t in evidence["trials"]],[3,3])
                 if faces and len(calls)>4:
                     fields=evidence["saved_fields"]
+                    self.assertIn("momentum",{c["axis"] for c in evidence["checks"]})
+                    self.assertFalse(any(c["action"]=="missing local condition or branch: forward_flux"
+                                         for c in evidence["checks"]))
                     for index,(job,trial) in enumerate(zip(fields["jobs"],evidence["trials"],strict=True)):
                         self.assertEqual(job["asset"],trial["asset"])
                         self.assertEqual(job["terminal_sha256"],trial["binding"]["terminal"])
@@ -644,7 +647,14 @@ class Compare(unittest.TestCase):
                         falsifier="power imbalance persists")
             if verify in ("diagnostic","saved-faces"):
                 if verify=="saved-faces":
-                    p["required_observations"]=["forward_flux","reverse_flux"]
+                    from test_numerical_verification import criterion
+                    p["equations"].append("momentum")
+                    p["required_observations"]=["forward_flux","reverse_flux","profile"]
+                    p["signals"]["spread"]=dict(source="fluent_saved_face",expression="profile",
+                        window="steady",selection="feed",normal="inward",unit="m/s")
+                    p["conditions"]["profile"]=criterion("condition/profile","m/s",0,
+                        role="realization",observed="spread",paper=0)
+                    p["conditions"]["profile"].pop("budget")
                 cfg.update(research_agent=True,max_revisions="until_deadline")
                 p["conditions"]["cold"].pop("budget")
                 cfg["corrections"][0]["domain"]="material"
@@ -979,6 +989,10 @@ if sys.argv[2]=="counter-reopen":
                     calls=launch.call_count
                     old_review=result["case"]["next_review"]
                     self.assertNotIn("saved_fields",old_review)
+                    profile=old_review["verification"]["checks"]["condition/profile"]
+                    self.assertIn("actual",profile)
+                    self.assertEqual(profile["status"],"NEEDS_EVIDENCE")
+                    self.assertIn("numerical error budget",profile["missing"])
                     service.disconnect()
                     # Re-enter the unchanged enrollment. A competing owner must
                     # never be able to publish evidence or advance the queue.
@@ -1000,6 +1014,21 @@ if sys.argv[2]=="counter-reopen":
                     self.assertEqual(sealed["owner"],key)
                     self.assertFalse(sealed["execution_authorized"])
                     self.assertEqual(sealed["jobs"],fields["jobs"])
+                    from server import setting_review, saved_face_review, round_events
+                    snapshot=setting_review.packet_for(self.task)[0]
+                    self.assertFalse(snapshot["execution_authorized"])
+                    for item,job in zip(snapshot["trials"],fields["jobs"],strict=True):
+                        self.assertEqual(item["terminal"],job["terminal_sha256"])
+                        self.assertEqual(item["saved_fields"]["forward_flux"],job["observations"]["forward_flux"])
+                        self.assertEqual(item["conditions"]["condition/forward_flux"]["status"],"NEEDS_EVIDENCE")
+                        self.assertEqual(item["conditions"]["condition/profile"]["actual"],
+                                         job["observations"]["profile"]["by_zone"]["feed"])
+                    first=snapshot["trials"][0]["binding"]
+                    second=snapshot["trials"][1]["binding"]
+                    for field in ("terminal","readback","verification","job","checkpoint"):
+                        with self.subTest(field=field),self.assertRaises(ValueError):
+                            saved_face_review.measured(wf.read(self.task),rows[0],round_events.describe(rows[0]),
+                                                       {**first,field:second[field] if field!="verification" else "0"*64})
                     for job,row in zip(fields["jobs"],rows,strict=True):
                         self.assertEqual(job["terminal_sha256"],row["terminal_sha256"])
                         self.assertEqual(job["saved"],row["saved"])

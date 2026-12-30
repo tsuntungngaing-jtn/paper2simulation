@@ -1,4 +1,4 @@
-"""Read-only observations for a managed rediagnosis. Never a scoring or release input."""
+"""Verified Fluent face observations. No paper scores or release authority."""
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -13,21 +13,25 @@ FIELDS = {"forward_flux", "reverse_flux", "per_branch_flux", "profile", "transve
 
 def _read(owner, base, row, trial, plan_hash):
     """Authenticate the actual completed pair, including any separate counter receipt."""
+    return _verified(owner.root, owner.key, row, trial, plan_hash, lambda: owner.check(row, base))
+
+
+def _verified(root, owner_key, row, trial, plan_hash, audit):
     from . import face_observations
     folder = Path(row["folder"])
-    require(folder.resolve(strict=True) == folder and folder.parent == owner.root / ".paper2simu-local",
+    require(folder.resolve(strict=True) == folder and folder.parent == root / ".paper2simu-local",
             "foreign saved field directory")
     with ExitStack() as locks:
         for name in ("result.cas.h5", "result.dat.h5"):
             path = folder / name
             require(path.resolve(strict=True) == path, "indirect saved field")
             locks.enter_context(lock_input(path))
-        owner.check(row, base)
+        audit()
         view = fluent_reopen.effective(row)
         reader = view["readback"]
         events = round_events.describe(row)
         binding = trial["verification"]["binding"]
-        require(row["workflow_owner"] == owner.key and row["input_sha256"] == trial["asset"]
+        require(row["workflow_owner"] == owner_key and row["input_sha256"] == trial["asset"]
                 and events["job_key"] == binding["job"] == trial["events"]["job_key"]
                 and events["termination"] == "CONVERGED" and events["save"] == events["reopen"] == "VERIFIED"
                 and binding["terminal"] == row["terminal_sha256"] and binding["checkpoint"] == row["saved"]
@@ -47,6 +51,59 @@ def _read(owner, base, row, trial, plan_hash):
             # Do not turn an unsupported dataset into an observation, or abandon other Jobs.
             item["observations"] = {"gaps": [str(exc) if isinstance(exc, ValueError) else type(exc).__name__]}
         return item
+
+
+def measured(doc, row, events, binding):
+    """Re-derive only from this sealed Job. Never take measurements from an exported review."""
+    import sqlite3
+    from . import improve_case, local_cases
+    from .clinic_approval import sha
+    from .managed_workflow import Enrollment, audit
+    root = Path(row["folder"]).parent.parent
+    pin = root / ".paper2simu-science" / wf.digest(binding["identity"][:2])[:24] / "submitted.json"
+    try:
+        base, revisions = improve_case.history(root, row)
+    except sqlite3.Error as exc:
+        raise ValueError("unavailable saved face ledger") from exc
+    require(base and base.get("workflow_owner") and doc.get("analysis_type") != "transient"
+            and sha(pin) == base["science_snapshot_sha256"]
+            and binding["verification"] == wf.read(pin)["verification_sha256"] == wf.digest(doc["numerical_verification"]),
+            "unbound saved face plan")
+    # Status calls decorate the ledger row. Audit the actual terminal, never the decoration.
+    matches = [r for r in [base,*revisions] if r.get("terminal_sha256") == binding["terminal"]]
+    require(len(matches)==1 and all(row.get(k)==v for k,v in matches[0].items()),
+            "different saved face terminal")
+    row = matches[0]
+    require(local_cases.identity(row)==local_cases.identity(base)==local_cases.identity(doc)
+            and (row is base or row["revision_of"]==base["input_sha256"])
+            and row["first_submit_ns"]==base["first_submit_ns"] and row["deadline_ns"]==base["deadline_ns"],
+            "different saved face case")
+    trial = dict(asset=binding["job"][-1], events=events, verification=dict(binding=binding))
+    owner = managed_job.binding.get()
+    if isinstance(owner, Enrollment):
+        return _read(owner,base,row,trial,binding["verification"])["observations"]
+    return _verified(root, base["workflow_owner"], row, trial, binding["verification"],
+                     lambda: audit(row, root))["observations"]
+
+
+def scalar(obs, spec, condition, flow):
+    """One declared steady boundary and sign convention. Never collapse a list of ports."""
+    key, zone = spec["expression"], spec["selection"]
+    require(key in FIELDS and spec["window"] == "steady" and zone in obs.get("zones", {}),
+            "unknown saved face measurement, window or zone")
+    boundary = obs["zones"][zone]
+    forward = "inward" if boundary["kind"].endswith("inlet") else "outward"
+    require(spec.get("normal") == forward and obs.get(key, {}).get("unit") == spec["unit"],
+            "missing saved field or wrong direction or unit")
+    value = obs[key]["by_zone"][zone]
+    if key == "per_branch_flux":
+        require(condition in flow.get("branches",()) and len(value)==len(boundary["ports"])==1,
+                "need a single identified branch per zone")
+        return value[0]
+    if key in ("profile","transverse") and flow.get("uniform_inlet"):
+        require(forward=="inward", "uniform inlet requires an inlet measurement")
+    require(condition == key, "different saved face condition")
+    return value
 
 
 def collect(folder, doc, report, history):
