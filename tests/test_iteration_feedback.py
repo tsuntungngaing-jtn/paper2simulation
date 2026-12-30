@@ -33,7 +33,7 @@ def test_continue_after_invalid_midpoint_from_last_good_coordinate():
     assert method=="untried_interval"
 
 
-def test_extended_then_backtracked_then_longer_backtracking():
+def test_extended_then_backtracked_then_initial_field_at_same_cap():
     p=dict(parameters(),stationary="extend",subiterations=2)
     measured=rng_newton.trace((LOG+"\nRNG Newton joint tol maxsubiter=4\n").encode(),TABLE.encode(),p)
     q,_=rng_newton.experiment(p,measured)
@@ -41,13 +41,14 @@ def test_extended_then_backtracked_then_longer_backtracking():
     log=LOG.replace("] hnlin","] bcktrack")+"\nRNG backtracking joint fullest onevery tol maxsubiter=4\n"
     trace=rng_newton.trace(log.encode(),TABLE.encode(),q)
     r,_=rng_newton.experiment(q,trace)
-    assert r["newton_cap"]==8
+    assert r==dict(q,flow_seed="inlet")
     source=rng_native.render(r)
-    assert 'block.set("maxsubiter",8)' in source and rng_native.verify(source)==r
+    assert 'block.set("maxsubiter",' not in source and rng_native.verify(source)==r
     assert rng_native.signals(p)==rng_native.signals(r)
+    legacy=dict(q,newton_cap=8)
+    assert rng_native.verify(rng_native.render(legacy))==legacy
     with pytest.raises(ValueError):
-        rng_newton.trace(log.encode(),TABLE.encode(),r)
-    with pytest.raises(ValueError):
-        rng_newton.experiment(q,dict(trace,rises=[1,0]))
+        rng_newton.trace(log.encode(),TABLE.encode(),legacy)
+    assert rng_newton.experiment(q,dict(trace,rises=[1,0]))[0]==r
     with pytest.raises(ValueError):
         rng_newton.trace(log.replace("maxsubiter=4","maxsubiter=5").encode(),TABLE.encode(),q)

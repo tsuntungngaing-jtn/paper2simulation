@@ -149,9 +149,9 @@ _BACKTRACK = _TEMPLATE.replace("/*RNG_NEWTON*/", r"""            block.set("subd
         }""")
 
 
-# 6.3 Tables 6-66 (SegregatedStep) and 2-111 (probes). niterCMP counts
-# outer iterations. A stored expression is not evidence of effective damping.
-_FLOW = r"""
+# Retain the old recipe bytes for evidence replay only. Table 6-66 documents
+# subdamp as a real value, not as a per-iteration callback.
+_FLOW_GROUP = r"""
         SolverFeature flow=null;
         for(String tag:seg.feature().tags()) {
             var step=seg.feature(tag);
@@ -162,7 +162,8 @@ _FLOW = r"""
             require(flow==null && group.equals(Set.of("u","p")),"ambiguous flow group");
             flow=step;
         }
-        require(flow!=null && "const".equals(flow.getString("subdtech")) &&
+"""
+_FLOW = _FLOW_GROUP + r"""        require(flow!=null && "const".equals(flow.getString("subdtech")) &&
             "iter".equals(flow.getString("subtermconst")) && flow.getInt("subiter")==1,
             "expected one constant flow step");
         String schedule="if(niterCMP==1,/*TRIAL*/,/*ORIGINAL*/)";
@@ -199,6 +200,79 @@ _FLOW = r"""
 """
 
 
+_FLOW_SEARCH = _FLOW_GROUP + r"""        require(flow!=null && "iter".equals(flow.getString("subtermconst"))
+                && flow.getInt("subiter")==1,"expected one flow step");
+        if(configure) {
+            require("const".equals(flow.getString("subdtech")) &&
+                flow.getDouble("subdamp")==/*MAX*/,"parent flow step differs");
+            flow.set("subdtech","bcktrack");
+            flow.set("subbackmethod","fullest");
+            flow.set("subbacktrackonce",true);
+            flow.set("submaxdamp",/*MAX*/);
+            flow.set("subjtech","onevery");
+        } else {
+            require("bcktrack".equals(flow.getString("subdtech")) &&
+                "fullest".equals(flow.getString("subbackmethod")) && flow.getBoolean("subbacktrackonce") &&
+                "onevery".equals(flow.getString("subjtech")) && flow.getDouble("submaxdamp")==/*MAX*/ &&
+                flow.getDouble("submindamp")<=/*MAX*/,"flow backtracking controls changed");
+            System.err.println("RNG flow search "+flow.tag()+" max="+flow.getDouble("submaxdamp")
+                +" min="+flow.getDouble("submindamp"));
+        }
+"""
+
+_DIAGNOSTICS = r"""
+        if(!configure) {
+            System.err.println("RNG stopping "+block.tag()+" subtermonres="+block.getString("subtermonres")
+                +" subntolfact="+block.getDouble("subntolfact")+" subreserrfact="+block.getDouble("subreserrfact")
+                +" segterm="+seg.getString("segterm")+" control="+stat.getString("control")
+                +" stol="+stat.getDouble("stol"));
+            var study=m.study(STUDY).feature("stat");
+            if(study.hasProperty("usestol")) {
+                boolean custom=study.getBoolean("usestol");
+                System.err.println("RNG study usestol="+custom);
+                if(custom) System.err.println("RNG study stol="+study.getDouble("stol"));
+            }
+            for(String key:new String[]{"control","initmethod","initsol"})
+                if(vars.hasProperty(key)) System.err.println("RNG variables "+key+"="+vars.getString(key));
+            for(String tag:seg.feature().tags()) {
+                var step=seg.feature(tag);
+                if(step.isActive() && "SegregatedStep".equals(step.getType())
+                        && "const".equals(step.getString("subdtech")))
+                    System.err.println("RNG constant "+tag+" subdamp="+step.getDouble("subdamp"));
+            }
+        } else {
+            // Segregated probes sample outer states. They cannot identify rejected line-search trials.
+            var file=Path.of("rng-extrema.txt").toAbsolutePath();
+            require(!Files.exists(file),"existing RNG probe data");
+            m.result().table().create("rngExtrema","Table");
+            var table=m.result().table("rngExtrema");
+            table.set("storetable","inmodelandonfile");
+            table.set("filename",file.toString());
+            String[][] expr={{"Speed","sqrt(u^2+v^2+w^2)"},{"Strain","sqrt(abs(rngS2))"},
+                {"Q","rngQ"},{"Z","rngZ"},{"NutLog","2*rngQ-rngZ"},{"SinkLog","2*rngZ-rngQ"},
+                {"K","rngK"},{"E","rngE"},{"Production","rngG"},{"Mu","rngMuEff"},{"Correction","rngR"}};
+            for(String region:new String[]{"rngFluid","rngInlet","rngWall"}) {
+                boolean domain=region.equals("rngFluid");
+                for(String[] pair:expr) for(String kind:new String[]{"minimum","maximum"}) {
+                    String tag=region+pair[0]+kind;
+                    var comp=m.component("comp1");
+                    comp.probe().create(tag,domain?"Domain":"Boundary");
+                    var probe=comp.probe(tag);
+                    probe.selection().named(region);
+                    probe.set("type",kind);
+                    probe.set("points","integration");
+                    probe.set("expr",pair[1]);
+                    probe.set("descractive","on");
+                    probe.set("descr",tag);
+                    probe.set("table","rngExtrema");
+                    probe.genResult(seq.tag());
+                }
+            }
+            seg.set("probesel","all");
+        }
+"""
+
+
 def augment(source, params):
     if "subiterations" in params and params.get("stationary") != "extend":
         raise ValueError("observed limit requires an RNG extension")
@@ -224,6 +298,15 @@ def augment(source, params):
         block=block.replace('String method=block.getString("subbackmethod");',
             'require("tol".equals(mode) && block.getInt("maxsubiter")=='+str(cap)+',"cap changed");\n'
             '            String method=block.getString("subbackmethod");')
+    if "flow_seed" in params or "log_transport" in params or "flow_search" in params:
+        anchor="        if(configure) stationary(m,false);"
+        change=""
+        if "flow_search" in params:
+            bound=params["flow_search"]
+            if type(bound) not in (int,float) or not 0<bound<=1:
+                raise ValueError("invalid measured flow ceiling")
+            change=_FLOW_SEARCH.replace("/*MAX*/",str(float(bound)))
+        block=block.replace(anchor,change+_DIAGNOSTICS+anchor)
     if "first_flow" in params:
         d=params["first_flow"]
         if (params["stationary"]!="backtracking" or type(d) not in (int,float)

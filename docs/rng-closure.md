@@ -277,6 +277,49 @@ Report the unverified closure separately from the conditional paper score.
 Check supported native RNG routes in parallel. Missing evidence alone
 cannot establish native availability or SST eligibility.
 
+## Stationary recovery
+
+Keep the published recipe and the failed terminal. An unsuccessful solve has no paper score.
+In the [6.3 stationary solver](https://doc.comsol.com/6.3/doc/com.comsol.help.comsol/comsol_ref_solver.36.118.html),
+automatically damped Newton checks convergence at full damping. For a tolerance-controlled
+[segregated step](https://doc.comsol.com/6.3/doc/com.comsol.help.comsol/comsol_api_solver.51.42.html)
+using `auto`, compare the smaller of the solution estimate and the residual estimate times
+the active residual factor with the effective tolerance. Read the controlling study or solver,
+the tolerance factor and the actual log. A manual scale of one denotes a natural-log unit.
+An inner step ending does not prove outer convergence.
+
+For an independently reviewed new numerical trial, start from the exact physical parameters.
+The following changes are separable. A failed trial returns to diagnosis on the original
+clock. Keep the last verified settings for comparison and never relaunch a failed asset.
+
+* `stationary="backtracking"` with `flow_seed="inlet"` tests weak initial advection before
+  the first flow update. Only the [velocity guess](https://doc.comsol.com/6.3/doc/com.comsol.help.cfd/cfd_ug_fluidflow_single.06.029.html)
+  changes. For a straight channel use the prescribed inlet. For a through-post use
+  ψ = U Y F(t), with centered X,Y, t = X²+Y², a the post radius and b the inscribed
+  support radius. On a² ≤ t < b² use F = 1 − (a²/t)((b²−t)/(b²−a²))³ and outside use F = 1.
+  The curl (ψ_y,−ψ_x,0) is solenoidal, tangent to the post and preserves section flow.
+  Check the initialization source and interpolated field before attributing a response.
+* `log_transport="specific"` changes numerical weighting. With a = a₀ exp(q), divide the
+  continuous transport equation by a. The right hand side in coefficient form is
+  S/a + D|∇q|² − u·∇q with diffusion D. The inlet condition becomes
+  D∂ₙZ = u(εin/ε − 1). The production and destruction rates follow the incompressible
+  [Foundation v12 equations](https://cpp.openfoam.org/v12/RNGkEpsilon_8C_source.html).
+  Use only in the positive domain. Recheck the original physical fluxes, finite positive
+  reconstructed fields and independent balances because finite-element weighting changes.
+* For repeated pre-row nonfinite residuals after one measured constant flow step,
+  `flow_search` specifies that measured upper bound. Use native full-estimate backtracking
+  with a fresh Jacobian and one flow update per sweep. Check the actual damping column.
+  If the first update is unchanged the smaller-step hypothesis remains untested.
+  The older `first_flow` expression is retained for historical verification. The API
+  documents a real `subdamp` and gives no guarantee of dynamic reevaluation.
+
+After any change, a finite next joint row tests only the immediate failure. Repeating
+the failure with the change effective refutes its sufficiency. Inspect `rng-extrema.txt`
+for integration-point extrema in the fluid, inlet and walls. These outer samples do not
+identify rejected trials, exact failure locations or the first nonfinite expression.
+Missing samples remain unknown. Preserve all vetoes and require the usual independent
+review of the exact changed expressions before a managed revision.
+
 ## Matching surfaces and power scope
 
 Use `python -m server.scientific_readback INPUT_JSON` to calculate diagnostics.

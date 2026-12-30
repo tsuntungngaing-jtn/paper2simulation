@@ -476,12 +476,15 @@ def assess(doc,row,events,scores,history=()):
             except OSError as exc:
                 raise ValueError("missing native wall recipe") from exc
             result["wall_gaps"]=rng_native.applicability(rb["quantities"],params)
-            if "first_flow" in params:
+            if "first_flow" in params or "flow_search" in params:
                 from .rng_newton import flow_readback
                 try:
-                    result["flow_update"]=flow_readback(row,params["first_flow"])
+                    search="flow_search" in params
+                    result["flow_update"]=flow_readback(row,params["flow_search" if search else "first_flow"],
+                                                       search=search)
                     if not result["flow_update"]["matched"]:
-                        gaps.append("actual flow damping differs from the reviewed first-only change")
+                        gaps.append("actual flow damping exceeds the reviewed ceiling" if search else
+                                    "actual flow damping differs from the reviewed first-only change")
                 except (ValueError,KeyError,OSError,TypeError) as exc:
                     gaps.append("unverified flow damping: "+str(exc))
             if "postProbe" in params:

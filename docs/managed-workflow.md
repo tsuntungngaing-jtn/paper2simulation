@@ -88,8 +88,9 @@ against the pinned register and regenerates the joint Q/Z recipe. An explicit
 denial, a different parent or recipe, and signed R4 work cannot use this path.
 The same managed Job rules apply to assembly and Newton corrections.
 For a Newton failure after an extension, inspect the active limit and both
-estimates in the new log. Recovery can switch to backtracking and subsequently
-increase its limit when both estimates contract. Each follow-up uses the latest
+estimates in the new log. Recovery can switch to backtracking. Further
+backtracking failures lead to [controlled numerical contrasts](rng-closure.md#stationary-recovery)
+without repeated cap increases. Each follow-up uses the latest
 failed Job and its own review. Reconnect using the first recovery arguments.
 The service replays the intervening decisions before submitting any new work.
 

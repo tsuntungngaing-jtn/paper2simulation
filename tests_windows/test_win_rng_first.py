@@ -432,9 +432,9 @@ def test_rng_comparison_recovery(tmp_path, monkeypatch, request, mode):
             reviews.append(payload)
             if payload["evidence"]["newton"].get("kind")=="nonfinite_residual":
                 return dict(reply(), verdict="MATCH" if payload.get("supplements") else "HOLD",
-                            reason="Check the velocity and pressure step before testing its first update.",
+                            reason="Check the initial flow field and first velocity update.",
                             falsifier="A nonfinite residual recurs before the next joint step.",
-                            next_check="Compare first and later velocity and pressure damping.")
+                            next_check="Compare initial velocity and outer estimates without changing damping.")
             return dict(reply(), verdict=verdict, reason="inspect the decreasing joint Newton estimates")
         return reply()
 
@@ -452,8 +452,8 @@ def test_rng_comparison_recovery(tmp_path, monkeypatch, request, mode):
                 from test_rng_nonfinite import LOG, PROGRESS
                 log, progress = LOG, PROGRESS
             if len(launches)==4:
-                log = log.split("Stationary Solver")[0] + "RNG flow ss5 subdamp=if(niterCMP==1,0.25,0.5)\n"
-                progress = progress.replace("1.6 0.5 1.6", "1.6 0.25 1.6") + (
+                log = log.split("Stationary Solver")[0] + "RNG initial velocity setting [rngSpeed, 0, 0]\n"
+                progress = progress + (
                     "1 0.03 0.002 1 0.03 6 3 3 0 0\nVelocity u, Pressure p\n"
                     "Iter SolEst Damping Stepsize #Res #Jac #Sol LinErr LinRes\n1 0.1 0.5 0.1 4 2 2 0 0\n")
             worker = worker.replace('if mode=="failure": sys.exit(9)',
@@ -530,13 +530,16 @@ def test_rng_comparison_recovery(tmp_path, monkeypatch, request, mode):
             status, held=invoke(grant)
             diagnosis=status["diagnosis"]
             assert diagnosis["evidence"]["newton"]["kind"]=="nonfinite_residual"
-            expected=rng_native.render(dict(params,stationary="backtracking",first_flow=0.5)).encode()
+            expected=rng_native.render(dict(params,stationary="backtracking",flow_seed="inlet")).encode()
             assert diagnosis["candidate"]==reviews[-1]["candidate"]==sha256(expected).hexdigest()
+            assert reviews[-1]["numerical_change"]=={"flow_seed":"inlet"}
+            assert 'String[] seed={"rngSpeed","0","0"};' in reviews[-1]["equations_and_controls"]
             assert len(launches)==len(reviews)==3 and not held["scientific_pass"]
             def revisit(_, rng_evidence=None):
                 return invoke(grant, rng_evidence)
             _revisit_hold(revisit,pair.task,{},rows,launches,reviews,
-                          text="The last active group is const u,p with one reported update at damping 0.5.")
+                          text="The inlet initial field is tangent to the channel and preserves mass flux. "
+                               "The last active group is const u,p with one reported update at damping 0.5.")
             child=m.campaign.ledger_rows(pair.task)[-1]
             assert child["workflow_owner"]==pin and child["revision_of"]==asset
             assert child["comparison_repair"]["original_archive"]==m.sha(pair.archive)

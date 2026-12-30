@@ -149,34 +149,68 @@ def test_reject_missing_invalid_or_misplaced_step(progress):
         read(progress=progress)
 
 
-def test_first_flow_only_preserves_backtracking_and_review_scope():
+def test_seed_preserves_backtracking_and_review_scope():
     base=dict(parameters(),stationary="backtracking",newton_cap=20)
     old=rng_native.render(base)
     assert "subdamp" not in old and "rngExtrema" not in old
     observed=read(progress=PROGRESS.replace("0.5","0.32"))
     change,design=experiment(base,observed)
-    assert change==dict(base,first_flow=.32)
+    assert change==dict(base,flow_seed="inlet")
     assert design["falsifier"] and design["alternative"] and design["next_check"]
     assert rng_native.signals(change)==rng_native.signals(base)
     java=rng_native.render(change)
     assert rng_native.verify(java)==change
-    assert 'if(niterCMP==1,0.16,0.32)' in java and 'flow.getDouble("subdamp")==0.32' in java
-    assert java.count('flow.set(')==1 and 'flow.getInt("subiter")==1' in java
-    assert 'flow.getString("subdamp")' in java
+    assert 'niterCMP' not in java and 'flow.set(' not in java
+    assert 'initial.set("u",seed)' in java and 'initial.getStringArray("u")' in java
+    assert 'subreserrfact' in java and 'stat.getString("control")' in java
     assert '2*rngQ-rngZ' in java and '2*rngZ-rngQ' in java and 'sqrt(abs(rngS2))' in java
-    assert 'probe.selection().named("rngFluid")' in java and 'probe.genResult(' in java
+    assert '"rngFluid","rngInlet","rngWall"' in java and 'probe.genResult(' in java
     assert [s for s in java.splitlines() if 'block.set(' in s]==[s for s in old.splitlines() if 'block.set(' in s]
     assert rng_recovery.prompt(dict(evidence=dict(newton=observed)))==rng_recovery.RESIDUAL_REVIEW
     assert rng_recovery.prompt(dict(evidence=dict(newton=dict(steps=7))))==rng_recovery.NEWTON_REVIEW
+    # The legacy expression is readable for historical evidence, never a new proposal.
+    legacy=dict(base,first_flow=.32)
+    assert 'if(niterCMP==1,0.16,0.32)' in rng_native.render(legacy)
     with pytest.raises(ValueError):
-        experiment(change,observed)
-    with pytest.raises(ValueError):
-        experiment(change,dict(decreases=[2,2],rises=[0,0],steps=20))
+        experiment(legacy,observed)
+    specific=experiment(change,observed)[0]
+    assert specific==dict(change,log_transport="specific")
+    limit=dict(decreases=[2,2],rises=[0,0],steps=20)
+    assert experiment(change,limit)[0]==specific
+    with pytest.raises(ValueError,match="untried"):
+        experiment(specific,limit)
+    search=experiment(specific,observed)[0]
+    assert search==dict(specific,flow_search=.32)
+    java=rng_native.render(search)
+    assert 'flow.set("submaxdamp",0.32)' in java and 'flow.set("subdamp"' not in java
+    assert 'flow.getBoolean("subbacktrackonce")' in java
+    with pytest.raises(ValueError,match="untried"):
+        experiment(search,observed)
     for invalid in (0,-1,True,2,float("nan"),"0.5"):
         with pytest.raises(ValueError):
             rng_native.render(dict(base,first_flow=invalid))
     with pytest.raises(ValueError):
         rng_native.render(dict(parameters(),stationary="coupled",first_flow=.5))
+
+
+def test_flow_search_reads_damping_after_residual_and_retains_negative_evidence(tmp_path):
+    folder=tmp_path.resolve()/"native"
+    folder.mkdir()
+    row=dict(folder=str(folder.parent),ready=dict(folder=str(folder)))
+    log=LOG.replace("comp1_u] const","comp1_u] bcktrack")
+    progress=PROGRESS.replace("Iter SolEst Damping","Iter SolEst ResEst Damping").replace(
+        "1 1.6 0.5 1.6","1 1.6 0.07 0.4 1.6")
+    assert read(log,progress,flow_search=.5)["damping"]==.4
+    with pytest.raises(ValueError):
+        read(log,progress,flow_search=.3)
+    with pytest.raises(ValueError):
+        read(LOG,progress,flow_search=.5)
+    first=progress.split("Segregated solver iteration 2")[0]
+    for d in (.4,.5,.6):
+        (folder/"progress.log").write_text(first.replace("0.4 1.6",f"{d} 1.6"),encoding="utf8")
+        result=flow_readback(row,.5,search=True)
+        assert result["damping"]==[d] and result["first_reduced"]==(d<.5)
+        assert result["matched"]==(d<=.5)
 
 
 def test_effective_damping_needs_actual_flow_rows(tmp_path):

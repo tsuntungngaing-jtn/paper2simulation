@@ -63,10 +63,13 @@ def _progress(lines):
             and not re.search(r"\(comp1\.\w+\)\s*[:：]",s)]
 
 
-def _flow_rows(header,lines):
+def _flow_rows(header,lines,*,search=False):
     """COMSOL prints group vectors and a separate CFL scalar after the flow table."""
     end=next((i for i,s in enumerate(lines) if GROUP_SUMMARY.fullmatch(s)),len(lines))
-    rows=_rows(lines[:end],flow=True,header=header)
+    with_residual=bool(search and HEADER.match(header))
+    rows=_rows(lines[:end],flow=not with_residual,header=header)
+    if with_residual:
+        rows=[r[:1]+r[2:] for r in rows]  # Damping follows ResEst in this table.
     # Keep rejecting another step, a new table or stray numeric data after the boundary.
     for i in range(end+1,len(lines)):
         s=lines[i]
@@ -80,7 +83,7 @@ def _flow_rows(header,lines):
     return rows
 
 
-def flow_readback(row,original):
+def flow_readback(row,original,*,search=False):
     """Check the printed damping for every flow sweep, including restoration."""
     from hashlib import sha256
     from pathlib import Path
@@ -95,11 +98,15 @@ def flow_readback(row,original):
     for (begin,n),end in zip(sweeps,[i for i,_ in sweeps[1:]]+[len(lines)]):
         indices=[i for i in range(begin,end) if FLOW.fullmatch(lines[i])]
         require(n==len(updates)+1 and len(indices)==1 and indices[0]+2<end
-                and FLOW_HEADER.match(lines[indices[0]+1]),"missing or ambiguous flow sweep")
+                and (FLOW_HEADER.match(lines[indices[0]+1]) or search and HEADER.match(lines[indices[0]+1])),
+                "missing or ambiguous flow sweep")
         i=indices[0]+1
-        steps=_flow_rows(lines[i],lines[i+1:end])
+        steps=_flow_rows(lines[i],lines[i+1:end],search=search)
         require(len(steps)==1,"different number of flow updates")
         updates.append(steps[0][1])
+    if search:
+        return dict(progress=sha256(raw).hexdigest(),damping=updates,ceiling=original,
+                    matched=all(u<=original for u in updates),first_reduced=updates[0]<original)
     return dict(progress=sha256(raw).hexdigest(),damping=updates,
                 matched=updates==[original/2]+[original]*(len(updates)-1))
 
@@ -107,10 +114,11 @@ def flow_readback(row,original):
 def _nonfinite(text,lines,group,params):
     """A complete first Q/Z sweep, one flow update, then a residual failure before row one."""
     # Use the active step order after regrouping, not the original independent Q and Z steps.
+    search="flow_search" in params
     steps=re.findall(r"RNG step (\S+) \[([^\]]+)\] (\S+)",text)
     require(len(steps)>=2 and steps[-2][0]==group and steps[-2][2]=="bcktrack"
             and _members(steps[-2][1])==["rngQ","rngZ"]
-            and steps[-1][0]!=group and steps[-1][2]=="const"
+            and steps[-1][0]!=group and steps[-1][2]==("bcktrack" if search else "const")
             and _members(steps[-1][1])==["p","u"],
             "unbound pressure and velocity step")
     limits=re.findall(r"RNG backtracking (\S+) fullest onevery tol maxsubiter=(\d+)\b",text)
@@ -136,16 +144,18 @@ def _nonfinite(text,lines,group,params):
     sweeps=[(i,int(m[1])) for i,s in enumerate(data) if (m:=OUTER.fullmatch(s))]
     require([n for _,n in sweeps]==[1,2],"need adjacent first and second outer iterations")
     first,second=(i for i,_ in sweeps)
-    qz=[i for i,s in enumerate(data) if HEADER.match(s)]
+    qz=[i for i,s in enumerate(data) if HEADER.match(s) and not (search and i and FLOW.fullmatch(data[i-1]))]
     require(len(qz)==2 and first<qz[0]<second<qz[1]
             and all(re.fullmatch(PDE,data[i-1],re.I) for i in qz),"unbound Q/Z sweeps")
     flow=[i for i,s in enumerate(data) if FLOW.fullmatch(s)]
     require(len(flow)==1 and qz[0]<flow[0]<second-1
-            and FLOW_HEADER.match(data[flow[0]+1]),
+            and (FLOW_HEADER.match(data[flow[0]+1]) or search and HEADER.match(data[flow[0]+1])),
             "unbound flow update")
     rows=_rows(data[qz[0]+1:flow[0]],header=data[qz[0]])
-    update=_flow_rows(data[flow[0]+1],data[flow[0]+2:second])
+    update=_flow_rows(data[flow[0]+1],data[flow[0]+2:second],search=search)
     require(0<len(rows)<cap and len(update)==1,"missing or ambiguous pre-failure updates")
+    if search:
+        require(update[0][1]<=params["flow_search"],"measured flow damping exceeds ceiling")
     require(not _rows(data[qz[1]+1:]),"failure after a reported Q/Z update")
     return dict(kind="nonfinite_residual",group=group,flow_group=steps[-1][0],cap=cap,
                 steps=len(rows),first=rows[0],last=rows[-1],flow_step=update[0],damping=update[0][1],
@@ -197,23 +207,63 @@ def trace(native,progress,params=None):
                 jacobian_each_step=all(b[5]==a[5]+1 for a,b in pairs))
 
 
+class NoContrast(ValueError):
+    """The trace was identified but it does not justify another automatic change."""
+    def __init__(self,message,observed):
+        super().__init__(message)
+        self.evidence=observed
+
+
+def _contrast(params,observed):
+    residual=observed.get("kind")=="nonfinite_residual"
+    if residual:
+        require(0<observed["damping"]<=1 and observed["failed_rows"]==0,
+                "no measured first flow update")
+    if "flow_seed" not in params:
+        change=dict(flow_seed="inlet")
+        hypothesis=("If the first joint block sees too little through-flow, dissipation can dominate "
+                    "before the first velocity update. The default initial field was not measured.")
+        action=("Initialize velocity from the prescribed inlet. Use a divergence-free streamfunction "
+                "tangent to a through-post where present. Check init1, initialization source and actual flow steps.")
+    elif "log_transport" not in params:
+        change=dict(log_transport="specific")
+        hypothesis=("Weighting both diffusion and advection by exp(Q) or exp(Z) may make a log equation "
+                    "ill-conditioned. The failed trace does not establish exponential overflow.")
+        action=("Divide each positive-scalar strong equation by its transported field. Include D times "
+                "squared log gradient and transform the inlet flux. Compare discrete balances since weak "
+                "weighting changes. Keep the velocity seed.")
+    elif residual and "flow_search" not in params:
+        d=observed["damping"]
+        change=dict(flow_search=d)
+        hypothesis="A single fixed flow step may overshoot after the joint sweep."
+        action=(f"Use native full-estimate backtracking on u,p with the observed {d:g} as maximum "
+                "and one update per sweep. Rebuild its Jacobian each time. Preserve joint controls.")
+        return dict(params,**change),dict(hypothesis=hypothesis,intervention=action,
+            prediction="A smaller first measured flow step permits a finite second joint sweep.",
+            alternative="A local log gradient or boundary trace can remain singular even with a smaller flow step.",
+            falsifier="The same failure after a confirmed reduction contradicts sufficiency. "
+                      "No measured reduction gives no contrast.",
+            next_check="Check the flow step in every sweep and outer extrema. No fixed or scheduled replacement.")
+    else:
+        raise NoContrast("no untried supported contrast: inspect outer probes, inlet and wall traces "
+                         "and the first invalid trial before revising the coupling", observed)
+    return dict(params,**change),dict(
+        hypothesis=hypothesis,intervention=action+" Retain group order, damping, caps, scales and tolerances.",
+        prediction=("The second joint sweep prints a finite first Newton row." if residual else
+                    "The active joint sweep exits by tolerance within the unchanged cap."),
+        alternative="An incompatible wall or inlet trace, insufficient local resolution or a rejected trial.",
+        falsifier=("Another pre-row nonfinite residual at the same stage contradicts sufficiency." if residual else
+                   "The same joint group reaches its measured limit again."),
+        next_check="Read effective controls and progress. Compare strain, production, Q, Z, 2Q-Z, 2Z-Q and "
+                   "viscosity across outer samples. Unobserved inner trials remain unknown. Revert a failed "
+                   "change without scoring it or replaying an old solve.")
+
+
 def experiment(params,observed):
     require("first_flow" not in params,"inspect first flow damping, extrema and residuals before any further change")
     if observed.get("kind")=="nonfinite_residual":
-        d=observed["damping"]
-        require(params.get("stationary")=="backtracking" and 0<d/2<d<=1,
-                "no measured first flow update")
-        return dict(params,first_flow=d),dict(
-            hypothesis="The first velocity/pressure increment may make the next joint residual or a trial step nonfinite.",
-            intervention=f"Test the midpoint between no update and the measured {d:g} flow step "
-                         f"({d/2:g} on sweep one only). Restore {d:g} thereafter. Keep Q/Z, caps, "
-                         "termination, scales, inlet and wall laws unchanged. Read the solver setting and actual steps.",
-            prediction="The second Q/Z sweep reports a finite first Newton row under the same stopping criterion.",
-            alternative="A boundary inconsistency, a rejected internal trial or earlier field growth could give the same error.",
-            falsifier="The same pre-row residual failure after the confirmed smaller flow update contradicts this prediction. "
-                      "An unsupported control or missing trace is inconclusive.",
-            next_check="Check the first and subsequent flow damping in progress.log. Compare available outer extrema of "
-                       "strain rate, Q, Z, 2Q-Z and 2Z-Q. No inference about an unrecorded trial or overflow.")
+        require(params.get("stationary")=="backtracking","expected joint backtracking")
+        return _contrast(params,observed)
     # No target, fitted material, numerical pass threshold or change of tolerance.
     # One equal observation interval tests whether the measured decay persists.
     contracting=all(observed["decreases"]) and not any(observed["rises"])
@@ -224,13 +274,7 @@ def experiment(params,observed):
         intervention="Use backtracking Newton with full estimation and a fresh Jacobian for Q/Z. Read back the native cap and unchanged tolerance."
         prediction="The inner block finishes and the outer solve resumes. Compare estimates at common steps, not unequal final limits."
     elif params.get("stationary")=="backtracking":
-        require(contracting,"backtracking stalled; review coupling and initial state")
-        n=observed["steps"]
-        require(0<n<=2147483647//2,"Newton limit outside native range")
-        change=dict(stationary="backtracking",newton_cap=2*n)
-        hypothesis="Both estimates contracted under backtracking, but the measured limit interrupted the iteration."
-        intervention=f"Extend the measured backtracking limit from {n} to {2*n} with the same stopping test."
-        prediction="Both estimates continue to fall and the next outer sweep starts."
+        return _contrast(params,observed)
     elif contracting:
         n=observed["steps"]
         change=dict(stationary="extend",subiterations=n)

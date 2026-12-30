@@ -36,6 +36,41 @@ def transport(field, scale, source):
             "f": f"({source}/{scale}-exp({field})*({advection}))/1[m^2/s]"}
 
 
+def specific_variables():
+    """Rates in the incompressible limit of Foundation v12 RNGkEpsilon.C, lines 276–338.
+
+    Keep log arguments dimensionless. A reciprocal branch evaluates R without
+    forming a large eta or eta cubed. At zero strain both G and R*G have zero
+    velocity derivative. Neither a floor nor a frozen Jacobian is needed.
+    """
+    return dict(
+        rngS2="(2/3)*((d(u,x)-d(v,y))^2+(d(v,y)-d(w,z))^2+(d(w,z)-d(u,x))^2)"
+              "+(d(u,y)+d(v,x))^2+(d(u,z)+d(w,x))^2+(d(v,z)+d(w,y))^2",
+        rngLogTime="log(rngK0/1[m^2/s^2])-log(rngE0/1[m^2/s^3])+rngQ-rngZ",
+        rngNut="exp(log(0.0845)+log(rngK0/1[m^2/s^2])+rngQ+rngLogTime)*1[m^2/s]",
+        rngLogEta="if(rngS2>0,rngLogTime+0.5*log(rngS2*1[s^2]),0)",
+        rngEtaSmall="if(rngLogEta>0,exp(-rngLogEta),exp(rngLogEta))",
+        rngR="if(rngS2>0,if(rngLogEta>0,rngEtaSmall*(rngEtaSmall-1/4.38)/(rngEtaSmall^3+0.012),"
+             "rngEtaSmall*(1-rngEtaSmall/4.38)/(1+0.012*rngEtaSmall^3)),0)",
+        rngRateG="if(rngS2>0,exp(log(0.0845)+rngLogTime+log(rngS2*1[s^2]))/1[s],0[1/s])",
+        rngRateE="exp(-rngLogTime)/1[s]")
+
+
+def specific_transport(field):
+    """Divide the strong equation by the positive transported quantity a=a0*exp(q).
+
+    div(D grad(a))/a = div(D grad(q)) + D |grad(q)|² even for variable D.
+    This changes the discrete weighting. Normalize the flux boundary too.
+    """
+    if field not in ("rngQ", "rngZ"):
+        raise ValueError("unknown RNG log field")
+    source = "rngRateG-rngRateE" if field == "rngQ" else "(1.42-rngR)*rngRateG-1.68*rngRateE"
+    gradient = "+".join(f"d({field},{x})^2" for x in "xyz")
+    advection = "+".join(f"{v}*d({field},{x})" for v, x in zip("uvw", "xyz"))
+    return {"da": "0", "c": "rngD/1[m^2/s]",
+            "f": f"({source}+rngD*({gradient})-({advection}))/1[m^2/s]"}
+
+
 def blocks(thermal):
     common = ['{', 'var rngC=m.component("comp1");']
     build = common + ['rngC.variable().create("rngVars");',

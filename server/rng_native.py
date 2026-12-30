@@ -1,6 +1,7 @@
 """Closed, numeric-only 3D matching-surface recipe for the managed Java worker."""
 from pathlib import Path
 import json
+import math
 import re
 from .scientific_readback import number
 from .rng_closure import BULK, MODEL, transport
@@ -200,8 +201,46 @@ def _log_variables(variables,composite):
                        "rngOuterLog+log(1+exp(rngViscLog-rngOuterLog))),rngViscLog)")
 
 
+def _flow_seed(source, variables, post):
+    """Initial guess only. The inlet, pressure datum and traction remain in physics()."""
+    velocity=["rngSpeed","0","0"]
+    if post:
+        # Streamfunction U Y F(t), t=X²+Y², restricted to the fluid t>=a².
+        # F(a²)=0 and F=1 with two continuous derivatives outside the
+        # inscribed circle. Extend a²/t linearly inside the solid in case
+        # the initializer evaluates a point off the selected fluid domain.
+        variables.update(
+            rngSeedX="x-postX",rngSeedY="y-spanW/2",
+            rngSeedT="rngSeedX^2+rngSeedY^2",
+            rngSeedB="min(spanW/2,min(postX,bodyL-postX))^2",
+            rngSeedH="(rngSeedB-rngSeedT)/(rngSeedB-postR^2)",
+            rngSeedA="if(rngSeedT>=postR^2,postR^2/rngSeedT,2-rngSeedT/postR^2)",
+            rngSeedF="if(rngSeedT<rngSeedB,1-rngSeedA*rngSeedH^3,1)",
+            rngSeedFt="if(rngSeedT<rngSeedB,rngSeedH^2*(rngSeedH*"
+                      "if(rngSeedT>=postR^2,rngSeedA/rngSeedT,1/postR^2)"
+                      "+3*rngSeedA/(rngSeedB-postR^2)),0[1/m^2])")
+        velocity=["rngSpeed*(rngSeedF+2*rngSeedY^2*rngSeedFt)",
+                  "-2*rngSpeed*rngSeedX*rngSeedY*rngSeedFt","0"]
+    anchor='        var spf=c.physics("spf");'
+    if source.count(anchor)!=1:
+        raise ValueError("missing RNG flow initialization point")
+    return source.replace(anchor,anchor+'''
+        var initial=spf.feature("init1");
+        String[] seed={'''+','.join(map(json.dumps,velocity))+'''};
+        if(build) initial.set("u",seed);
+        require(initial.isActive() && Arrays.equals(seed,initial.getStringArray("u")),
+                "RNG initial velocity changed");
+        System.err.println("RNG initial velocity setting "+Arrays.toString(seed));''')
+
+
 def render(params):
-    if (not isinstance(params,dict) or set(params)-{"wallLaw","epsilonInlet","postProbe","stationary","subiterations","newton_cap","first_flow"}!=set(UNITS)
+    controls={"wallLaw","epsilonInlet","postProbe","stationary","subiterations","newton_cap",
+              "first_flow","flow_seed","log_transport","flow_search"}
+    if (not isinstance(params,dict) or set(params)-controls!=set(UNITS)
+            or ("flow_seed" in params and params["flow_seed"]!="inlet")
+            or ("log_transport" in params and params["log_transport"]!="specific")
+            or (("flow_seed" in params or "log_transport" in params or "flow_search" in params)
+                and ("first_flow" in params or params.get("stationary")!="backtracking"))
             or ("first_flow" in params and params.get("stationary")!="backtracking")
             or ("newton_cap" in params and params.get("stationary")!="backtracking")
             or ("subiterations" in params and params.get("stationary")!="extend")):
@@ -216,9 +255,12 @@ def render(params):
         raise ValueError("invalid channel, heater, post, matching distance or mesh bounds")
     def table(rows):
         return ",\n        ".join("{"+",".join(json.dumps(v) for v in row)+"}" for row in rows)
+    specific="log_transport" in p
+    if specific:
+        from .rng_closure import specific_transport, specific_variables
     eqs=[]
     for tag,field,scale,source in (("rngk","rngQ","rngK0","rngSk"),("rnge","rngZ","rngE0","rngSe")):
-        eq=transport(field,scale,source)
+        eq=specific_transport(field) if specific else transport(field,scale,source)
         eqs.append((tag,field,eq["c"],eq["f"]))
     eqs.extend([("heatf","rngFluidRise","rngKeff/1[W/(m*K)]",
                  "-rngRho*rngCp*(u*d(rngFluidRise,x)+v*d(rngFluidRise,y)+w*d(rngFluidRise,z))/1[W/(m*K)]"),
@@ -231,6 +273,9 @@ def render(params):
         # Outward D*d_n(epsilon) = (-u.n)*(epsilon_feed-epsilon).
         # The PDE transports log(epsilon/E0) with c=D*epsilon/E0/(1 m²/s).
         inlet='"FluxBoundary","rngInlet","g","u*(rngEin-rngE)/rngE0/1[m^2/s]"'
+        if specific:
+            # D*d_n Z = u*(epsilon_feed/epsilon - 1), n=-x.
+            inlet='"FluxBoundary","rngInlet","g","u*(exp(log(rngEin/rngE0)-rngZ)-1)/1[m^2/s]"'
     source=source.replace("/*EPS_INLET*/",inlet)
     variables=VARIABLES.copy()
     if "wallLaw" in p:
@@ -255,6 +300,15 @@ def render(params):
     if "stationary" in p:
         from . import rng_eta, rng_stationary
         _log_variables(variables,"wallLaw" in p)
+        if specific:
+            for unused in ("rngEta","rngSk","rngSe"):
+                variables.pop(unused)
+            variables.update(specific_variables())
+            if "wallLaw" in p:
+                # Divide first to avoid the quartic intermediate at large y+.
+                variables["rngGamma"]="0.001*(rngYp/(1+rngYp))*rngYp^3"
+        if "flow_seed" in p:
+            source=_flow_seed(source,variables,p["postR"]>0)
         source=rng_eta.augment(source).replace("log(rngEw/rngE0)","rngWallLog")
     post=p["postR"]>0
     source=source.replace("/*POST_GROUPS*/",',"rngPost","rngFlat"' if post else "")
@@ -320,6 +374,15 @@ def check_scope(doc,asset,*,read=None):
 def applicability(values,params=None):
     """Branch inequalities are model domain constraints, not numerical error tolerances."""
     gaps=[]
+    if params and "log_transport" in params:
+        # A finite specific rate can coexist with a non-representable physical field.
+        for field,scale in (("logK","rngK0"),("logEpsilon","rngE0")):
+            try:
+                lo,hi=(number(values[field+end]["reopened"]) for end in ("Min","Max"))
+                if not 0 < params[scale]*math.exp(lo) <= params[scale]*math.exp(hi) < math.inf:
+                    raise ValueError
+            except (KeyError,ValueError,OverflowError,TypeError):
+                gaps.append("unverified finite positive reconstructed field: "+field)
     branches=("minDragCoefficient","epsWallMin") if params and "wallLaw" in params else (
         "upMin","momentumBranch","heatBranch")
     for key in (*branches,"minStress","minResistance"):
