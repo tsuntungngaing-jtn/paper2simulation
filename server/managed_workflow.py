@@ -15,7 +15,22 @@ from .managed_job import require
 from .windows_job import lock_input
 
 
-def runtime_identity(route="managed"):
+def _runtime_bytes(value):
+    """Marshal v2 omits reference-count-dependent sharing flags (CPython marshal.c, w_ref)."""
+    import marshal, types
+    if isinstance(value, types.CodeType):
+        value=value.replace(co_consts=tuple(map(_runtime_bytes,value.co_consts)))
+    elif isinstance(value, slice):
+        # Python 3.14 emits slice constants, which v2 cannot write. Keep their type distinct.
+        return b"S"+_runtime_bytes((value.start,value.stop,value.step))
+    elif isinstance(value, tuple):
+        value=tuple(map(_runtime_bytes,value))
+    elif isinstance(value, frozenset):
+        return b"F"+marshal.dumps(tuple(sorted(map(_runtime_bytes,value))),2)
+    return b"M"+marshal.dumps(value,2)
+
+
+def runtime_identity(route="managed", *, legacy=False):
     """Report code actually loaded here. Do not infer a Git revision from a working directory."""
     import hashlib, marshal, sys
     from . import __version__, rng_closure, rng_native, rng_inspect, numerical_verification, rng_recovery, rng_first
@@ -25,9 +40,12 @@ def runtime_identity(route="managed"):
                rng_newton.trace,rng_newton.experiment,rng_stationary.augment,
                rng_recovery.followup,rng_recovery.amendment,rng_recovery.verify,rng_recovery.review_attempt,
                assumption_search.observe,assumption_search.propose]
+    # The previous encoding is available to offline callers for historical comparisons only.
+    encode=marshal.dumps if legacy else _runtime_bytes
     return dict(route=route,package=__version__,python=sys.version.split()[0],pid=os.getpid(),
+        **({} if legacy else dict(code_sha256_algorithm="sha256-marshal2-tagged-constants-v1")),
         template_sha256=sha(rng_native.TEMPLATE),
-        code_sha256={f.__module__+"."+f.__qualname__:hashlib.sha256(marshal.dumps(f.__code__)).hexdigest()
+        code_sha256={f.__module__+"."+f.__qualname__:hashlib.sha256(encode(f.__code__)).hexdigest()
                      for f in functions},
         capabilities=(["inspect_unsolved"] if route=="inspection" else
                       ["workflow_run","native_recipe","independent_read","rng_reference"]),

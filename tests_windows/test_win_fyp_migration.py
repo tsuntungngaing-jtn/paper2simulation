@@ -223,9 +223,19 @@ print("P2S REOPENED "+key,flush=True)
             def reconnect(fields=None,expected="BLOCKED_REDIAGNOSE"):
                 resumed=m.Service(file,key,rng_fields=fields)
                 try:
-                    asyncio.run(m.create(resumed).call_tool("workflow_run",args))
+                    client=m.create(resumed)
+                    def runtime():
+                        status=asyncio.run(client.call_tool("workflow_status",dict(args,include_runtime=True)))
+                        return json.loads(status[0].text)["runtime"]
+                    before=runtime()
+                    asyncio.run(client.call_tool("workflow_run",args))
                     answer=resumed.future.result()
                     assert answer["state"]==expected,answer
+                    if expected=="BLOCKED_REDIAGNOSE":
+                        from server import numerical_verification
+                        held=(rng_native.render.__code__.co_consts,numerical_verification.assess.__code__.co_consts)
+                        assert runtime()==before
+                        del held
                     assert m.campaign.ledger_rows(t.task)==[row]
                     assert m.sha(file)==key and m.sha(t.task)==case["task_sha256"]
                 finally:

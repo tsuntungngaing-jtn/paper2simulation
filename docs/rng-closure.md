@@ -125,7 +125,11 @@ For a reviewed study, freeze the generated source and use the normal
 managed profile and `workflow_run`. Query `workflow_status` with
 `include_runtime=true` for the running process's package, PID, loaded
 function digests and on-disk template digest. Compare using the same
-interpreter and checkout path. These digests alone cannot attest a Git commit
+interpreter, checkout path and `code_sha256_algorithm`. Unlabelled receipts used
+the interpreter's default marshal format, which can vary with live references.
+For offline diagnosis only, `runtime_identity(legacy=True)` reproduces that
+encoding on the current objects. Keep historical receipts unchanged.
+These digests alone cannot attest a Git commit
 or a vendor session. Use `signals()` for native report definitions.
 Under `numerical_verification.wall_model`, record `method` as
 `rng-equilibrium`, reviewed `matching_surface`, `regime_basis`,

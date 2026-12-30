@@ -298,3 +298,35 @@ def test_inspection_mcp_reports_actual_process_without_study(tmp_path):
     assert status["pid"]==os.getpid() and status["native_execution"]=="NOT_PROBED"
     assert status["capabilities"]==["inspect_unsolved"]
     assert "server.rng_native.render" in status["code_sha256"]
+
+
+def test_loaded_code_survives_read_only_references_and_detects_replacement(monkeypatch):
+    import hashlib, marshal
+    from server import numerical_verification as nv
+    initial=managed.runtime_identity()
+    assert initial["code_sha256_algorithm"]=="sha256-marshal2-tagged-constants-v1"
+    for f in (wall.render,nv.assess):
+        name=f.__module__+"."+f.__qualname__
+        code=f.__code__
+        held=code.co_consts
+        assert managed.runtime_identity()==initial
+        legacy=managed.runtime_identity(legacy=True)
+        assert "code_sha256_algorithm" not in legacy
+        assert legacy["code_sha256"][name]==hashlib.sha256(marshal.dumps(code)).hexdigest()
+        del held
+        assert managed.runtime_identity()==initial
+        with monkeypatch.context() as patch:
+            patch.setattr(f,"__code__",code.replace(co_consts=code.co_consts+("different",)))
+            assert managed.runtime_identity()["code_sha256"][name]!=initial["code_sha256"][name]
+        assert managed.runtime_identity()==initial
+
+
+def test_runtime_constants_keep_nested_code_types_and_slice_bounds():
+    encode=managed._runtime_bytes
+    assert encode(slice(None,2))!=encode((None,2,None))
+    assert encode(slice(1,2))!=encode(slice(1,3))
+    assert encode(frozenset((1,2)))==encode(frozenset((2,1)))!=encode((1,2))
+    def source(body):
+        return compile("def inner(x): return "+body,"same.py","exec")
+    assert encode(source("x+1"))!=encode(source("x+2"))
+    assert encode(source("x+1"))!=encode(source("x-1"))
