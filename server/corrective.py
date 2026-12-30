@@ -914,6 +914,12 @@ def run(path, report, folder, doc, out, finish, execute):
         options = [(item["domain"] not in issues, i, h) for h,(i,item,_) in eligible.items() if h not in seen]
         if not options and not extra:
             if needs_verification:
+                if (execute and seeded and not schemes and cfg.get("research_agent") is True
+                        and plan.get("solver")=="fluent" and plan.get("version")=="24.2"):
+                    from .fluent_scheme import diagnostic
+                    evidence=diagnostic(base,out["history"][0])
+                    if evidence:
+                        out["scheme_diagnostic"]=evidence
                 return finish("DIAGNOSE",reason=trial["verification"]["next_action"])
             return finish("EXHAUSTED")
         if resume_study:

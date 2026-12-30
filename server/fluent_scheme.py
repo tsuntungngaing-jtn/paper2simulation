@@ -7,8 +7,22 @@ import time
 from . import fluent_settings as cas, managed_job, prepared_review, science_workflow as wf
 from .numerical_verification import require, text_fields
 
-FIELDS=("k/scheme","epsilon/scheme")
+FIELDS=("k/scheme","epsilon/scheme","omega/scheme")
 PAIR=("result.cas.h5","result.dat.h5")
+
+
+def active_fields(config):
+    """case-config selects the transport pair. Inactive RP settings often coexist."""
+    def flag(name):
+        token="(rp-"+name+"?"
+        if token not in config:
+            return None
+        require(config.count(token)==1,"ambiguous turbulence flag")
+        return cas.unique(re.findall(re.escape(token)+r"\s+\.\s+(#[tf])\)",config))
+    ke,kw=flag("ke"),flag("kw")
+    require(flag("turb")=="#t" and (ke=="#t") != (kw=="#t"),
+            "inactive or ambiguous turbulence transport")
+    return ("k/scheme","omega/scheme" if kw=="#t" else "epsilon/scheme")
 
 
 def snapshot(path,stamp,*,pinned=False):
@@ -20,19 +34,19 @@ def snapshot(path,stamp,*,pinned=False):
         parts=[]
         for key in sorted(group.attrs):
             value=group.attrs[key]
-            require(not value.dtype.hasobject,"unsupported variable-length attribute")
+            require(hasattr(value,"dtype") and not value.dtype.hasobject,"unsupported variable-length attribute")
             parts.append((key,value.dtype.str,value.shape,sha256(value.tobytes()).hexdigest()))
         if isinstance(group,h5py.Dataset):
             require(not group.is_virtual and not group.external and not group.dtype.hasobject,
                     "indirect scheme dataset")
             if group.name=="/settings/Rampant Variables":
                 text=cas.unique(group[:]).decode("utf8")
-                config=cas.unique([s for s in text.splitlines() if s.startswith("(case-config ")])
-                require("(rp-ke? . #t)" in config and "(rp-turb? . #t)" in config,"inactive k-epsilon")
-                for field in FIELDS:
+                config=cas.unique([s for s in text.splitlines() if re.match(r"\s*\(\s*case-config\s",s)])
+                for field in active_fields(config):
                     pattern=r"(?m)^\("+re.escape(field)+r" ([01])\)$"
                     values[field]=int(cas.unique(re.findall(pattern,text)))
-                    require(text.count("\n("+field+" ")==1,"ambiguous scheme")
+                    require(len(re.findall(r"(?m)^[ \t]*\([ \t]*"+re.escape(field)+r"(?=\s|\))",text))==1,
+                            "ambiguous scheme")
                     text=re.sub(pattern,"("+field+" <order>)",text)
                 # Only for an exact pre-pinned CAS, tolerate regenerated session metadata.
                 if pinned:
@@ -52,10 +66,18 @@ def snapshot(path,stamp,*,pinned=False):
         signature=fingerprint(file)
         require(cas.unique(file["settings/Version"][:])==b"24.2" and
                 cas.unique(file["settings/Solver"][:])==b"ANSYS_FLUENT" and
-                "meshes/1" in file and "settings/Thread Variables" in file and len(values)==len(FIELDS),
+                "meshes/1" in file and "settings/Thread Variables" in file and len(values)==2,
                 "unverified Fluent scheme format")
     require(cas.fr._hash(path)==stamp,"changed scheme asset")
     return signature,values
+
+
+def draft_slots(path,stamp,*,qoi,source):
+    """Draft response_schemes for an unfrozen task. No CAS editing or grants."""
+    require(text_fields(dict(qoi=qoi,source=source),"qoi","source"),"missing scheme target or source")
+    _,orders=snapshot(path,stamp)
+    return {field:dict(case=field.split("/")[0]+"-order.cas.h5",qoi=qoi,source=source)
+            for field,order in orders.items() if order==0}
 
 
 def pair(row):
@@ -74,6 +96,30 @@ def pair(row):
                 terminal=row["terminal_sha256"],reader=row["readback"]["pid"])
 
 
+def diagnostic(base,trial):
+    """Read the common parent only. No unregistered assets enter the candidate pool."""
+    from .fluent_reopen import effective
+    owner=managed_job.binding.get()
+    row=effective(base)
+    check=trial.get("verification") or {}
+    binding=check.get("binding") or {}
+    reader=row.get("readback") or {}
+    if (not owner or not row.get("workflow_owner") or row["workflow_owner"]!=getattr(owner,"key",None)
+            or not row.get("terminal_sha256") or getattr(owner,"parent",None)!=row["terminal_sha256"]
+            or trial.get("decision")=="INVALID" or check.get("termination")!="CONVERGED"
+            or check.get("reopen")!="VERIFIED" or check.get("asset")!=row["input_sha256"]
+            or binding.get("terminal")!=row["terminal_sha256"] or binding.get("checkpoint")!=row.get("saved")
+            or binding.get("readback")!=wf.digest(reader) or reader.get("iteration_evidence")!="MEASURED_ZERO"
+            or reader.get("additional_iterations")!=0):
+        return
+    try:
+        evidence=pair(row)
+    except (ImportError,KeyError,OSError,RuntimeError,TypeError,ValueError):
+        return  # Optional diagnosis cannot block a separate saved-field review.
+    return dict(parent=evidence,diagnostic_only=True,
+                contrasts={field:[0,1] for field,current in evidence["orders"].items() if current==0})
+
+
 def candidate(root,doc,plan,base,field):
     spec=doc["improvement"]["response_schemes"][field]
     require(field in FIELDS and text_fields(spec,"case","source","qoi") and spec["qoi"] in doc["metrics"]
@@ -86,7 +132,7 @@ def candidate(root,doc,plan,base,field):
     require(not pinned or spec["sha256"]==stamp,"changed frozen scheme")
     before,initial=snapshot(root/plan["case"],base["input_sha256"],pinned=pinned)
     after,orders=snapshot(path,stamp,pinned=pinned)
-    require(before==after and initial[field]==0 and orders=={**initial,field:1},
+    require(before==after and initial.get(field)==0 and orders=={**initial,field:1},
             "not an isolated first to second order scheme change")
     item=dict(case=name,sha256=stamp,parent_sha256=base["input_sha256"],origin="NEW_FROM_PAPER",
               domain="numerics",source=spec["source"])

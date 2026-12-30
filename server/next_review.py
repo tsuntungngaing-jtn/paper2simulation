@@ -262,6 +262,11 @@ def dispatch(packet,doc,*,proposal=None,save_proposal=None):
                          "control volumes and power normalization before inferring a model error. Specify a "
                          "single-factor numerical contrast, what stays fixed, expected effects on the reopened "
                          "quantities and what would refute it. Respect prior vetoes and the original deadline.")
+            if "scheme_diagnostic" in packet["numerical_followup"]:
+                prompt+=(" Compare the measured parent transport orders to the observed trial responses. "
+                         "If justified, specify one untested single-equation contrast, fixed mesh, target, "
+                         "prediction and falsifier. These unregistered contrasts are diagnostic only. "
+                         "Use NONE for a new idea when asked for an asset. Do not relabel a vetoed trial.")
         if "saved_fields" in packet:
             prompt+=(" Reassess the original gaps against saved_fields by Job, zone, normal, branch and unit. "
                      "Separate observed values from missing acceptance criteria. Compare the actual meshes "
@@ -344,6 +349,8 @@ def attach(folder,doc,report,out,execute):
         packet["numerical_followup"]=dict(previous_plan=out.get("trial_basis"),
             progress=out.get("verification_progress",[]),excluded=out.get("scheme_exclusions",{}),
             registered=cfg.get("response_schemes",{}))
+        if out.get("scheme_diagnostic"):
+            packet["numerical_followup"]["scheme_diagnostic"]=out["scheme_diagnostic"]
     series=cfg.get("series_review") is True and hasattr(managed_job.binding.get(),"series_evidence")
     if series:
         packet["prior_cases"]=managed_job.binding.get().series_evidence
