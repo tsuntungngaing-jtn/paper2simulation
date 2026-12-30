@@ -25,9 +25,15 @@ def compile_task(path, policy=None):
         folder=path.parent/".paper2simu-science"/wf.digest(list(local_cases.identity(doc)[:2]))[:24]
         if (folder/"submitted.json").exists() and not wf.read(folder/"submitted.json").get("trial_policy_sha256"):
             return path
-        if doc.get("ordinary_recovery") and doc.get("improvement",{}).get("trial_policy")==VERSION:
+        configured=doc.get("improvement",{}).get("trial_policy")==VERSION
+        # A preselected response policy can still lack its authorized task binding.
+        if configured and "revision" not in doc and doc.get("autonomy",{}).get("authorized") is True:
+            if ((folder/"submitted.json").exists() or (path.parent/".paper2simu-local"/"cases.sqlite3").exists()
+                    or (path.parent.parent/"fyp.json").exists()):
+                return path
+        elif doc.get("ordinary_recovery") and configured:
             return path
-        if doc.get("improvement") and not doc.get("autonomy",{}).get("trial_policy") and not doc.get("trial_policy"):
+        elif doc.get("improvement") and not doc.get("autonomy",{}).get("trial_policy") and not doc.get("trial_policy"):
             return path
     if not adaptive and not policy and not doc.get("prepared_study") and doc.get("improvement") and not doc.get("controls"):
         return path

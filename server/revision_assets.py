@@ -2,7 +2,10 @@
 
 import hashlib
 import math
+import os
+from pathlib import Path
 import re
+from tempfile import NamedTemporaryFile
 
 from . import local_cases
 from .science_workflow import encode
@@ -63,8 +66,32 @@ def cases(root, config, bounds, parent):
     return result
 
 
+def record_path(path):
+    """Use extended Win32 I/O for long absolute names, never change ledger identities."""
+    if os.name != "nt" or not path.is_absolute():
+        return path
+    name = str(path)
+    # MAX_PATH includes the NUL. Verbatim paths do not normalize '..'.
+    if (name.startswith(("\\\\?\\", "\\\\.\\")) or ".." in path.parts
+            or len(name.encode("utf-16-le", "surrogatepass")) < 260 * 2):
+        return path
+    return Path("\\\\?\\UNC\\" + name[2:] if name.startswith("\\\\") else "\\\\?\\" + name)
+
+
 def immutable(path, data):
+    path = record_path(path)
     try:
+        if os.name == "nt" and str(path).startswith("\\\\?\\"):
+            # Windows rename publishes a closed file without replacing a prior verdict.
+            tmp = NamedTemporaryFile(dir=path.parent, delete=False)
+            try:
+                with tmp:
+                    tmp.write(data)
+                os.rename(tmp.name, path)
+            except BaseException:
+                Path(tmp.name).unlink(missing_ok=True)
+                raise
+            return
         with path.open("xb") as f:
             f.write(data)
     except FileExistsError:

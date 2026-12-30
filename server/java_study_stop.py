@@ -110,7 +110,7 @@ def ensure(path):
     path = Path(path).resolve(strict=True)
     root = path.parent
     doc = read(path)
-    req = doc["revision"]
+    req = managed_job.revision(doc)
     env = os.environ
     if (req.get("authorized") is not True or req.get("stop_receipt") != "stop-drill/stop.json"
             or env.get("PAPER2SIMU_EXECUTION_PROFILE") == lc.STRICT
@@ -131,10 +131,15 @@ def ensure(path):
         if recovery:
             for child in children:
                 managed_job.binding.get().check(child,base)
-        if (not base or base["state"]!="CLOSED" or base["submissions"] != 1 or (children and not recovery)
-                or base["active_at_close"] != 0 or base["exit_code"] != 0
+        clean = base and base["state"] == "CLOSED" and base["exit_code"] == 0
+        if base and base["state"] == "FAILED" and managed_job.binding.get() is not None:
+            # check_drill already bound this owner's authorization, parent and clocks.
+            from .rng_recovery import eligible
+            clean = eligible(base)
+        if (not clean or base["submissions"] != 1 or (children and not recovery)
+                or base["active_at_close"] != 0
                 or base["plan_sha256"] != lc.fr.content_digest(plan)
-                or base["input_sha256"] != lc.fr._hash(root/plan["recipe"])
+                or base["input_sha256"] != lc.fr._hash(lc.selected_asset(root,plan))
                 or base["deadline_ns"]-base["first_submit_ns"] != lc.FOUR_HOURS_NS):
             raise ValueError("no matching clean Java baseline")
         limit = min(time.time_ns()+120*10**9, base["deadline_ns"])
@@ -206,13 +211,19 @@ def verify_recovery_stop(ref,proof,base):
             or read(folder/"ready.json")!=row["ready"]
             or read(folder/"release.json")!=dict(operation_id=row["operation_id"],deadline_ns=row["deadline_ns"])):
         raise ValueError("changed drill evidence")
-    expected=dict({key:base[key] for key in KEYS},recovery_clock=clock)
-    if (not clock or ref.resolve()!=ref or proof.get("recovery_clock")!=clock
+    expected={key:base[key] for key in KEYS}
+    if clock:
+        expected["recovery_clock"]=clock
+    elif not getattr(owner,"rng_grant",None):
+        raise ValueError("unverified reboot stop")
+    earliest=clock["utc_ns"] if clock else base["finished_ns"]
+    ceiling=managed_job.ceiling(base)
+    if (ref.resolve()!=ref or proof.get("recovery_clock")!=clock
             or start!=dict(expected,fixture=proof["job_id"],started=start["started"])
-            or not clock["utc_ns"]<=start["started"]<=row["release_published_ns"]<=row["stop_requested_ns"]<clock["deadline_ns"]
+            or not earliest<=start["started"]<=row["release_published_ns"]<=row["stop_requested_ns"]<base["deadline_ns"]
             or row["operation_id"]!=proof["job_id"] or row["folder"]!=str(folder)
-            or row["watch_end_tick"]!=clock["end_tick"] or row!=proof["fixture"]
-            or row["guard"]["state"]!="DEADLINE" or row["guard"]["end_tick"]>clock["end_tick"]
+            or row["watch_end_tick"]!=ceiling or row!=proof["fixture"]
+            or row["guard"]["state"]!="DEADLINE" or row["guard"]["end_tick"]>ceiling
             or read(folder/"observed-stop.json")!={k:v for k,v in proof.items() if k not in ("log","log_sha256")}
             or _observe(folder,row)!=(proof["iteration"],proof["progress_sha256"])):
-        raise ValueError("unverified reboot stop")
+        raise ValueError("unverified reboot stop" if clock else "unverified RNG recovery stop")

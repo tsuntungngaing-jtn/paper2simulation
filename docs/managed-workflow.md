@@ -38,7 +38,7 @@ Never substitute copied evidence for a production owner.
 
 For a new approved series set improvement.series_review to true with response-v1,
 physics-discovery-v1 and until_deadline. Keep the original grant, fixed_fields, source and
-stop-drill requirements. The agent receives earlier completed case observations for diagnosis,
+applicable stop controls. The agent receives earlier completed case observations for diagnosis,
 including failed points when available. Verify comparable definitions before interpreting trends.
 For friction, compare four stations, extension losses, pressure type and weighting, geometry,
 hydraulic diameter, reference velocity, length, Re and flow regime. Preserve Darcy versus Fanning.
@@ -48,8 +48,8 @@ and direct_reproduction_pass separately from scientific_pass and workflow_comple
 
 ## Before release
 
-1. Use the ordinary campaign to prepare the task and plan. For authorized optimization confirm the **compiled** task has `revision.authorized=true`, its reason, `revision.stop_receipt`, and `improvement.trial_policy=response-v1`. Check the original metric scope, units and source, permitted changes, bounds, hypothesis, falsifier and budget. Do not retrofit an old snapshot or grant missing permissions.
-2. Complete the normal built-input checkpoint. Keep R4 on when required. Resolve independent review and signed BUILD before enrollment. Keep each case in its own directory. Do not enroll strict or coordinated operations.
+1. Use the ordinary campaign to prepare the task and plan. For authorized optimization confirm the **compiled** task has `revision.authorized=true`, its reason and `improvement.trial_policy=response-v1`. Check the original metric scope, units and source, permitted changes, bounds, hypothesis, falsifier and budget. Do not retrofit an old snapshot or grant missing permissions.
+2. Prepare the model, native recipe or case and independent review before generating its profile. Use signed BUILD only where the existing contract requires it. Keep R4 on when required. Keep each case in its own directory. Do not enroll strict or coordinated operations.
 3. From the reviewed checkout, use the host interpreter to prepare a proposed JSON file **outside** the task directory. Use only the printed digest from a successful command. Review the file, dependencies, recipe, solver installation, account, original ledger and service code before host registration. Keep profiles local.
 
 ```text
@@ -58,9 +58,56 @@ python -m server.managed_workflow MEMBER_TASK NEW_PROFILE --peer OTHER_MEMBER_TA
 python -m server.managed_workflow TASK_JSON NEW_PROFILE --original PRIOR_S09_PROFILE
 ```
 
-Choose one form per profile. The last form requires the exact prior profile, original artifact roots and a matching sealed parent. It can only resume. An older S09-only registration cannot authorize this service. Obtain host approval for the continuation. Preserve the same operator, solver, parent and absolute clock. Missing or ambiguous ledger evidence requires reconciliation.
+Choose one form per profile. The last form requires the exact prior profile, original artifact roots and a matching sealed parent. It can only resume. An older S09-only registration cannot authorize this service. Use the existing host grant when it covers continuation. Preserve the same operator, solver, parent and absolute clock. Missing or ambiguous ledger evidence requires reconciliation.
+
+Ordinary managed COMSOL and Fluent corrections reuse the verified parent Job
+on the same boot. The child gets a fresh watchdog before release. The service
+records `stop_control=managed-job-watchdog` and does not create a drill receipt
+or start a disposable process. This includes FYP and version comparisons using
+the same owner. Repeating profile preparation with identical inputs reuses the
+existing file. Changed input or scope never overwrites it. A standalone CLI
+case needs no Managed profile. Preserve the existing stop evidence requirements
+for standalone cases, signed R4 runs, legacy owners and reboot recovery.
 
 Add `--drill` only when a disposable independent stop test is authorized on the original route and needed. The standard path is `stop-drill/stop.json`. A clean parent exit of 0 never substitutes for observed stop exit 124. A different missing receipt path requires review. R4 requires separate signatures for SOLVE, STOP_DRILL and REVISION as applicable.
+
+For a new authorized response task, run `campaign.compile_task` before freezing the
+selection and use its returned task. The policy name alone grants no authority.
+
+For a failed first-managed COMSOL RNG assembly or Newton solve with a
+persisted first-trial binding, use recovery even if the frozen task already
+contains `revision.authorized=true`. The terminal and repair identify the
+transition from the first trial. The original revision terms still apply.
+When the task omitted `revision`, the host can bind existing correction
+authority as before. Leave the frozen task intact and start the same
+`scripts/managed_stdio.py` with
+`--rng-recovery FAILED_TERMINAL_SHA256 REPAIR_SHA256 AUTHORIZATION_REF`.
+Use the original FYP authorization reference only when its scope covers this
+numerical repair and the frozen response policy. The host checks the reference
+against the pinned register and regenerates the joint Q/Z recipe. An explicit
+denial, a different parent or recipe, and signed R4 work cannot use this path.
+The same managed Job rules apply to assembly and Newton corrections.
+For a Newton failure after an extension, inspect the active limit and both
+estimates in the new log. Recovery can switch to backtracking. Further
+backtracking failures lead to [controlled numerical contrasts](rng-closure.md#stationary-recovery)
+without repeated cap increases. Each follow-up uses the latest
+failed Job and its own review. Reconnect using the first recovery arguments.
+The service replays the intervening decisions before submitting any new work.
+
+For Fluent, a measured iteration limit with a verified restart can lead to
+another extension under the response policy. Check the new termination reason
+after each run. A numerical retry alone supplies no evidence of a better fit.
+For scored trials use feedback to identify the worst remaining target and
+compare absolute errors. Preserve the incumbent after regression.
+
+A separately authorized, never-submitted experiment can start with a reviewed
+stationary=extend recipe. A single user decision that explicitly covers the
+round and that exact first candidate can be cited in both reference fields.
+A round-only reference does not authorize a new candidate. Set subiterations to the observed original limit,
+not the desired doubled limit. This does not reopen an expired Job.
+The original terminal, review, applicable stop controls and absolute deadline are checked
+on release. Reconnect with identical arguments and use the original
+`workflow_run` identity. No MCP caller can supply or change these host options.
 
 ## Register and operate
 
@@ -275,9 +322,21 @@ evidence keeps the point pending. The next selected experiment retains its own g
 
 ## Personal research workstations
 
-The host can register new ordinary FYP selections with `governance` set to `personal-v1`.
-Review the selection digest and user authorization scope. Pass `--personal` when preparing
-each corresponding server.managed_workflow profile and register the exact output pins.
+For an already authorized ordinary `personal-v1` selection of fresh `first-managed-v1` cases,
+the Skill prepares the profiles in frozen order on the assigned host. Use the existing grant
+and frozen selection digest. Generate a separate local directory for each round.
+
+```text
+python -m server.fyp_managed SELECTION_JSON FROZEN_SHA256 --profiles NEW_HOST_DIRECTORY
+```
+
+This records missing built-input checkpoints from prepared assets and emits a JSON list of
+file and SHA256 pairs for the existing managed queue. Pass each as `--profile FILE SHA256`.
+Include `--drill` only within the existing stop-test scope. Preparation never submits.
+An identical preparation before first submission reuses the same bytes. Any changed pin
+requires reconciliation. After submission resume with the original pins. Keep the per-case
+`server.managed_workflow --personal` path for a reviewed selection with distinct settings.
+Do not request another user decision for the same scope or wait for a profile to start modeling.
 Use the existing independent physics review, ownership, solver resource checks and hard clocks.
 Ordinary progress, KEEP, REVERT and a next unsubmitted case require no incident decision.
 

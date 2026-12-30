@@ -13,7 +13,7 @@ from test_numerical_verification import fixture, review
 from test_study_critique import STUDY, PRELIMINARY, REVIEW
 
 
-@pytest.mark.parametrize("scenario",["ordinary","prepared","abstain","duplicate","tamper","cap"])
+@pytest.mark.parametrize("scenario",["ordinary","prepared","abstain","duplicate","tamper","cap","repeat_cap"])
 def test_workflow_run_study(tmp_path,monkeypatch,scenario):
     root=tmp_path.resolve()
     task=root/"task.json"
@@ -56,7 +56,7 @@ def test_workflow_run_study(tmp_path,monkeypatch,scenario):
         return science_review.evaluate(doc["metrics"],dict(base,readback={"raw":{"dp":value}}))
     report=dict(queue=[dict(domain="calibration")],binding=binding,submitted=True,verdict="REVIEW",
                 native_events=events,metrics=scores(165),native_state="CLOSED",deadline_ns=end)
-    if scenario=="cap":
+    if scenario in ("cap","repeat_cap"):
         base["returned"]={"iteration_limit":10}
         report.update(metrics=dict(dp=dict(metric,status="NOT_RUN")),
             native_events=dict(events,termination="LIMIT_UNCONFIRMED",actual_iterations=10,
@@ -79,8 +79,10 @@ def test_workflow_run_study(tmp_path,monkeypatch,scenario):
     def materialize(root,folder,doc,report,plan,base,point,contract,note,build):
         assert point==note["trial_plan"]["point"]==note["point"]
         if note["method"]=="NUMERICAL_REBUILD":
-            assert scenario=="cap" and point=={"width":1} and note["iteration_cap"]==20
-            return dict(asset(point),iterations=20)
+            assert scenario in ("cap","repeat_cap") and point=={"width":1}
+            limit=note["iteration_cap"]
+            assert limit in (20,40)
+            return dict(asset(dict(point,cap=limit)),iterations=limit)
         if build:
             assert proposals[-1]==point
         return dict(asset(point),iterations=note["iteration_cap"])
@@ -94,13 +96,18 @@ def test_workflow_run_study(tmp_path,monkeypatch,scenario):
                  correction_contract=contract,plan_sha256=m.lc.fr.content_digest(changed),
                  revision_submit_ns=first+n*10**9,started_ns=first+n*10**9,
                  finished_ns=first+(n+1)*10**9)
+        if scenario=="repeat_cap" and n==1:
+            row["returned"]={"iteration_limit":20}
         if len(correction)==9:
             row["study_decision"]=wf.digest(correction[-1])
         rows.append(row)
         return dict(state="CLOSED",new_submissions=1)
     def assess(doc,row,point):
         n=rows.index(row)
-        if n==0 and scenario=="cap":
+        if n==1 and scenario=="repeat_cap":
+            return dict(asset=row["input_sha256"],events=dict(report["native_events"],actual_iterations=20),
+                        point=point,scores=report["metrics"],submission_ns=row["revision_submit_ns"]),"NATIVE_REVIEW"
+        if n==0 and scenario in ("cap","repeat_cap"):
             return dict(asset=parent,events=report["native_events"],point=point,
                         scores=report["metrics"],submission_ns=first),"NATIVE_REVIEW"
         s=scores([165,171,155,156,149,102][n])
@@ -137,6 +144,14 @@ def test_workflow_run_study(tmp_path,monkeypatch,scenario):
         assert result["state"]=="CONDITIONAL_PASS",result
         assert len(rows)==6 and result["new_submissions"]==5
         assert all(r["first_submit_ns"]==first and r["deadline_ns"]==end for r in rows)
+        if scenario=="repeat_cap":
+            assert [h["decision"] for h in result["history"][:2]]==["INVALID","INVALID"]
+            assert [h["trial_plan"]["proposed_cap"] for h in result["history"][1:3]]==[20,40]
+            assert all(not h.get("residuals") for h in result["history"][:2])
+            assert result["best"]["asset"]==rows[-1]["input_sha256"]
+            before=len(calls)
+            assert submit()["new_submissions"]==0 and len(calls)==before and len(rows)==6
+            return
         expected_calls=2*len(proposals)+int(scenario=="cap")
         assert len(calls)==expected_calls and len(proposals)==(4 if scenario in ("prepared","cap") else 5)
         if scenario=="cap":

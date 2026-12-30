@@ -442,9 +442,22 @@ def compare(path, doc, plan, execute):
             if not prior.get("first_submit_ns") or prior.get("input_sha256") != binding["built_sha256"]:
                 raise ValueError("registration needs reconciliation; no automatic resubmit")
             if repair:
-                if prior.get("workflow_owner")!=owner.key or prior["state"]!="CLOSED":
+                if (prior.get("workflow_owner")!=owner.key or not (prior["state"]=="CLOSED" or
+                        (prior["state"]=="FAILED" and prior["solver"]=="comsol"))):
                     raise ValueError("repair requires the original managed closed baseline")
+                if prior["state"]=="FAILED":
+                    # status=True adds projection fields. Authenticate the original
+                    # terminal, not the projected row, before admitting a repair.
+                    from . import campaign, fyp_legacy
+                    import time
+                    raw=campaign.ledger_rows(path)[0]
+                    owner.check_binding(raw,raw)
+                    if raw["terminal_sha256"]!=prior["terminal_sha256"]:
+                        raise ValueError("changed comparison terminal")
+                    fyp_legacy.terminal(raw,root/".paper2simu-local",None,time.time_ns(),verify_failed=True)
                 owner.comparison_repair=repair
+            if owner is not None and owner.task==path:
+                owner.comparison_selection=snapshot["selection_sha256"]
             return dict(result,state="REPLAY",native_state=prior["state"],
                         first_submit_ns=prior["first_submit_ns"],deadline_ns=prior["deadline_ns"])
         if _ledger(root).exists() or any((root/".paper2simu-science").glob("*/submitted.json")):

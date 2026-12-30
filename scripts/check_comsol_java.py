@@ -20,11 +20,35 @@ def java_environment(root, cores=1):
     return env
 
 
-def tools(root):
+def compiler(root):
+    """Prefer javac. Some installations ship a JRE and the Eclipse batch compiler."""
+    import zipfile
     root = Path(root).resolve(strict=True)
     java = root / 'java' / 'win64' / 'jre' / 'bin'
-    if not (root / 'plugins').is_dir() or not all((java / name).is_file()
-            for name in ('java.exe','javac.exe')):
+    if (java/'javac.exe').is_file():
+        return [java/'javac.exe']
+    candidates = []
+    plugins = root/'plugins'
+    for pattern in ('org.eclipse.jdt.core_*.jar','org.eclipse.jdt.core.compiler.batch_*.jar'):
+        for jar in plugins.glob(pattern):
+            if jar.resolve().parent != plugins:
+                continue
+            with zipfile.ZipFile(jar) as z:
+                if 'org/eclipse/jdt/internal/compiler/batch/Main.class' in z.namelist():
+                    candidates.append(jar)
+    if len(candidates)!=1:
+        raise FileNotFoundError("need javac or one unambiguous bundled Eclipse batch compiler")
+    return [java/'java.exe','-cp',candidates[0],'org.eclipse.jdt.internal.compiler.batch.Main','-11']
+
+
+def tools(root, *, allow_batch=False):
+    root = Path(root).resolve(strict=True)
+    java = root / 'java' / 'win64' / 'jre' / 'bin'
+    if not (root / 'plugins').is_dir() or not (java/'java.exe').is_file():
+        raise FileNotFoundError("trusted Windows COMSOL installation required")
+    if allow_batch:
+        compiler(root)
+    elif not (java/'javac.exe').is_file():
         raise FileNotFoundError("trusted Windows COMSOL installation with bundled JDK required")
     return java
 
@@ -57,17 +81,35 @@ def phase_classpath(root, target):
     return str(target)+os.pathsep+str(path)
 
 
+def compile_sources(root,target,names,*,extra=False):
+    root=Path(root).resolve(strict=True)
+    api=root/'apiplugins'
+    if not api.is_dir():
+        api=root/'plugins'
+    cmd=compiler(root)
+    prefix=str(target)+os.pathsep if extra else ''
+    if len(cmd)==1:
+        cmd.extend(['-cp',prefix+str(api/'*')])
+    else:
+        # ECJ does not expand javac's wildcard. Avoid the Windows command length limit.
+        jars=sorted(api.glob('*.jar' if api.name=='apiplugins' else 'com.comsol*.jar'))
+        if not jars:
+            raise FileNotFoundError("missing COMSOL API jars")
+        with tempfile.NamedTemporaryFile(mode='w',suffix='.args',dir=target,delete=False) as args:
+            args.write('-cp "'+(prefix+os.pathsep.join(map(str,jars))).replace(chr(92),'/')+'"\n')
+        cmd.append('@'+args.name)
+    subprocess.run([*cmd,'-proc:none','-encoding','UTF-8','-d',target,*names],
+                   check=True,cwd=target,env=java_environment(root),timeout=90)
+
+
 def compile_worker(root, target, files, *, standalone=False):
-    java = tools(root)
+    java = tools(root,allow_batch=True)
     cp = str(Path(root).resolve(strict=True) / 'plugins' / '*')
-    api = Path(root).resolve(strict=True) / 'apiplugins'
-    compile_cp = str(api / '*') if api.is_dir() else cp
     names = SOURCES + (("StandaloneComsol.java",) if standalone else ())
     for name in names:
         with (target / name).open('xb') as stream:
             stream.write(files[name])
-    subprocess.run([java/'javac.exe','-proc:none','-encoding','UTF-8','-cp',compile_cp,'-d',target,*names],
-                   check=True, cwd=target, env=java_environment(root), timeout=90)
+    compile_sources(root,target,names)
     return [str(java/'java.exe'), '-cp', str(target)+os.pathsep+cp]
 
 

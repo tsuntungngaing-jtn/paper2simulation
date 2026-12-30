@@ -65,7 +65,8 @@ def test_loop(tmp_path,monkeypatch,request,legacy):
     monkeypatch.setattr(m.lc,"command",lambda mode:cmd)
     m.wf.run(t.task,False,True)
     file=tmp_path/"host.json"
-    key=m.prepare(t.task,file,drill=True)
+    key=m.prepare(t.task,file,drill=bool(legacy))
+    assert m.prepare(t.task,file,drill=bool(legacy))==key
     service=m.Service(file,key,enable_stop=legacy in ("explicit","archive"))
     if legacy in ("close","closed_after_release","explicit","archive"):
         import time
@@ -217,6 +218,8 @@ time.sleep(60)
         service.work("a")
         assert len(m.campaign.ledger_rows(t.task))==3 and len(calls)==4
         return
+    if not legacy:
+        assert not (root/"stop-drill").exists()
     assert result["state"]=="CONDITIONAL_PASS",result
     rows=m.campaign.ledger_rows(t.task)
     if legacy=="reboot":

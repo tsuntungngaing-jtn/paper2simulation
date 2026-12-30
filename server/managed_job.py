@@ -53,6 +53,51 @@ def stop_path(root, ref):
     return root/ref
 
 
+def revision(doc):
+    """Only the original task can use its live, host-bound RNG amendment."""
+    if "revision" in doc:
+        return doc["revision"]
+    owner=binding.get()
+    grant=getattr(owner,"rng_grant",None)
+    if not grant:
+        return {}
+    from . import science_workflow as wf
+    require(grant["owner"]==owner.key and grant["terminal"]==owner.parent
+            and grant["task"]==wf.digest(doc),"CHANGED_RNG_GRANT")
+    return dict(authorized=True,stop_receipt="stop-drill/stop.json",
+                reason="Reviewed RNG numerical recovery "+wf.digest(grant))
+
+
+def guarded_revision(root, base=None):
+    """Reuse a verified, same-boot managed Job. Never manufacture a drill receipt."""
+    owner = binding.get()
+    if (not owner or recovery() or root != getattr(owner, "root", None)
+            or not getattr(owner, "cfg", None) or owner.cfg.get("r4")
+            or owner.cfg.get("action") != "RUN_AND_REVIEW"):
+        return False
+    if base is None:
+        base = getattr(owner, "checked_parent", None)
+    if (not base or not getattr(owner, "parent", None) or not getattr(owner, "boot", None)
+            or base.get("workflow_boot") != owner.boot):
+        return False
+    guard = base.get("guard") or {}
+    receipt = guard.get("receipt") or {}
+    return (base.get("solver") in ("comsol","fluent")
+            and base.get("state") in ("CLOSED","FAILED")
+            and base.get("submissions")==1 and base.get("active_at_close")==0
+            and base.get("workflow_owner")==owner.key and base.get("terminal_sha256")==owner.parent
+            and guard.get("job_root_pid")==base.get("job_root_pid") and bool(base.get("job_root_pid"))
+            and guard.get("state")==receipt.get("reason")=="DISARMED"
+            and guard.get("deadline_ns")==base.get("deadline_ns")
+            and guard.get("end_tick")==base.get("watch_end_tick")
+            and all(guard.get(k) and guard[k]==receipt.get(k) for k in ("pid","token","deadline_ns","end_tick")))
+
+
+def stop_ready(root, req, base):
+    ref = req.get("stop_receipt")
+    return guarded_revision(root,base) or bool(ref and stop_path(root,ref).is_file())
+
+
 def check_drill(task, base):
     """Protect the drill itself, including calls outside the stdio service."""
     owner=binding.get()
@@ -82,15 +127,10 @@ def arm(row, job, guard):
 
 
 def compile_reader(native):
-    from scripts.check_comsol_java import java_environment, tools
+    from scripts.check_comsol_java import compile_sources
     source=native.folder/"source"
-    api=native.root/"apiplugins"
-    if not api.is_dir():
-        api=native.root/"plugins"
-    subprocess.run([tools(native.root)/"javac.exe","-proc:none","-encoding","UTF-8",
-                    "-cp",str(source)+os.pathsep+str(api/"*"),"-d",str(source),
-                    Path(__file__).resolve().parents[1]/"scripts/IndependentRead.java"],
-                   cwd=source,check=True,timeout=90,env=java_environment(native.root))
+    compile_sources(native.root,source,[Path(__file__).resolve().parents[1]/"scripts/IndependentRead.java"],
+                    extra=True)
 
 
 def reopen(native):
@@ -99,7 +139,7 @@ def reopen(native):
     folder=native.folder
     cp=getattr(native,"phase_cp",str(folder/"source")+os.pathsep+str(native.root/"plugins/*"))
     with lock_input(folder/"model.mph"), (folder/"independent.log").open("xb") as log:
-        proc=subprocess.Popen([tools(native.root)/"java.exe","-cp",cp,"IndependentRead"],
+        proc=subprocess.Popen([tools(native.root,allow_batch=True)/"java.exe","-cp",cp,"IndependentRead"],
             cwd=folder,stdin=subprocess.PIPE,stdout=log,stderr=subprocess.STDOUT,
             env=java_environment(native.root),creationflags=subprocess.CREATE_NO_WINDOW)
         try:

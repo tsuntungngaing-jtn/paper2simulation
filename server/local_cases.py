@@ -69,6 +69,14 @@ def selected(path):
     return plans
 
 
+def selected_asset(parent,plan):
+    from .managed_job import binding
+    owner=binding.get()
+    if (hasattr(owner,"rng_first") and parent==owner.root and plan==owner.plan):
+        return owner.rng_asset
+    return parent/plan["recipe" if plan["solver"]=="comsol" else "case"]
+
+
 def stage(parent, folder, plan):
     from .windows_job import lock_input
     if "urf" in plan:
@@ -76,7 +84,7 @@ def stage(parent, folder, plan):
         validate(dict(version=plan.get("version"),solver=plan["solver"],solve=False,urf=plan["urf"]))
     if plan["solver"] == "comsol":
         from .local_research import recipe_files
-        source = parent / plan["recipe"]
+        source = selected_asset(parent,plan)
         target = folder / "NativeRecipe.java"
         target.write_bytes(recipe_files(source)["NativeRecipe.java"])
     elif plan["solver"] == "fluent":
@@ -105,7 +113,12 @@ def stage(parent, folder, plan):
     else:
         raise ValueError("unknown local solver")
     digest = fr._hash(target)
-    if digest != plan.get("case_sha256", digest):
+    if plan["solver"]=="comsol" and source!=parent/plan["recipe"]:
+        # The pinned original digest was checked before staging. The worker needs the actual digest.
+        from .managed_job import binding
+        if digest!=binding.get().asset_hash:
+            raise ValueError("amended recipe digest changed")
+    elif digest != plan.get("case_sha256", digest):
         raise ValueError("staged input changed")
     plan["case_sha256"] = digest
     fr.publish(folder/"plan.json", plan)
@@ -135,7 +148,7 @@ def replay_receipt(parent, plan, row):
     if row["plan_sha256"] != fr.content_digest(plan):
         return dict(result, state="INPUT_CHANGED", previous_state=row["state"])
     if row["state"] == "CLOSED":
-        path = parent / plan["recipe" if plan["solver"] == "comsol" else "case"]
+        path = selected_asset(parent,plan)
         if not path.is_file() or fr._hash(path) != row["input_sha256"]:
             return dict(result, state="INPUT_CHANGED", previous_state=row["state"])
     return result

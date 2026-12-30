@@ -191,10 +191,7 @@ def run(path, execute=False, built=False, *, supplement=None):
                 from .score_binding import preflight, verify_compiled
                 verify_compiled(doc, plan, root)
                 preflight(metrics, plan)
-            asset = (
-                plan_path.parent
-                / plan["recipe" if plan["solver"] == "comsol" else "case"]
-            )
+            asset = local_cases.selected_asset(plan_path.parent,plan)
             ready = asset.is_file() and asset.stat().st_size > 0
             (native,) = local_cases.run(plan_path, status=True)
             fresh_channel=(planning and doc.get("template_type")=="channel" and asset.name=="prepared.cas.h5"
@@ -222,6 +219,21 @@ def run(path, execute=False, built=False, *, supplement=None):
         "metrics": metrics,
         "artifact": artifact,
     }
+    if ready:
+        from .rng_closure import MODEL, implementation, match
+        custom = plan["solver"] == "comsol" and MODEL.encode() in asset.read_bytes()
+        if custom:
+            from . import rng_native
+            if asset.read_text(encoding="utf-8-sig").startswith(rng_native.TAG):
+                binding["rng_wall"]=rng_native.verify(asset.read_text(encoding="utf-8-sig")).get("wallLaw","equilibrium")
+        if "rng_routes" in doc:
+            binding["rng_route"] = match(doc["rng_routes"], plan, asset)
+            binding["rng_sources"] = digest(doc["rng_routes"])
+        elif custom:
+            implementation(asset.read_text(encoding="utf-8-sig"))
+            binding["rng_route"] = "benchmark" if doc.get("rng_benchmark") is True else "comsol-equations"
+        if "rng_route" in binding:
+            conditional.append("closure:" + binding["rng_route"])
     if doc.get("analysis_type")=="transient" and (not plan_path or not plan_path.is_file() or "transient" not in plan):
         raise ValueError("transient study requires a numerical plan")
     if plan_path and plan_path.is_file() and "transient" in plan:
@@ -272,6 +284,12 @@ def run(path, execute=False, built=False, *, supplement=None):
         binding["verification_sha256"]=digest(doc["numerical_verification"])
         binding["verification_inventory"]=requirements(doc)
     build = {k: v for k, v in binding.items() if k != "metrics"}
+    if hasattr(owner,"rng_first"):
+        if built or asset_hash!=owner.asset_hash or asset!=owner.rng_asset:
+            raise ValueError("changed coupled first trial")
+        # build.json remains the frozen parent. submitted.json binds the actual input and its provenance.
+        build["asset_sha256"]=owner.rng_first["original"]
+        binding["rng_first"]=owner.rng_first
     # A new autonomous request still needs an evidence review if the reports
     # were omitted. Do not retrofit already compiled legacy recovery grants.
     if "verification_sha256" not in binding and (
@@ -339,7 +357,24 @@ def run(path, execute=False, built=False, *, supplement=None):
         and not native.get("first_submit_ns")
         and native["state"] in ("NOT_STARTED", "FAILED")
     )
+    wall_review=None
+    if ((built or execute) and "rng_wall" in binding and not changed and not pin.exists()
+            and doc.get("improvement",{}).get("research_agent") is True
+            and not native.get("first_submit_ns") and native["state"]=="NOT_STARTED"
+            and (doc.get("numerical_verification") or {}).get("veto") is True):
+        from .rng_research import propose
+        wall_review=propose(rng_native.verify(asset.read_text(encoding="utf-8-sig")),
+            doc["numerical_verification"].get("review"),folder,consult=execute,task=digest(doc))
+        can_start=False
     if execute and can_start:
+        if "rng_wall" in binding:
+            from .rng_native import check_scope
+            check_scope(doc,asset)
+        if "rng_route" in binding and (doc.get("numerical_verification") or {}).get("veto") is True:
+            raise ValueError("independent numerical veto remains active")
+        if binding.get("rng_route") == "comsol-equations":
+            from .rng_closure import check_release
+            check_release(doc, asset, owner)
         from contextlib import nullcontext
         permit=nullcontext()
         if planning:
@@ -608,6 +643,9 @@ def run(path, execute=False, built=False, *, supplement=None):
         report["next"] = ["仅作事后对比，缺少提交前的指标快照，保留原提交"]
     if verification and verification["gaps"]:
         report["next"].insert(0,verification["next_action"])
+    if wall_review:
+        report["correction"]=wall_review
+        report["next"].insert(0,wall_review["next_check"])
     report["verdict"] = (
         "PASS"
         if passed
@@ -621,6 +659,8 @@ def run(path, execute=False, built=False, *, supplement=None):
         if closed
         else state
     )
+    if passed and "rng_route" in binding:
+        report["verdict"] = "CONDITIONAL_PASS"
     if report["verdict"] == "PAIR_PENDING":
         report["next"] = ["单案不可评分，待两案独立重开后使用 paired_nu 核验"]
     if report["verdict"] == "INPUT_CHANGED":
@@ -681,7 +721,8 @@ def continue_authorized(path, report, execute):
         result=correct(path,True)
         if result:
             return result
-    if doc.get("ordinary_recovery") and report["native_state"]=="CLOSED":
+    guarded=managed_job.guarded_revision(path.parent)
+    if not guarded and doc.get("ordinary_recovery") and report["native_state"]=="CLOSED":
         plan,=local_cases.selected(path.parent/doc["plan"])
         ref=managed_job.stop_path(path.parent,doc["revision"]["stop_receipt"])
         if not ref.is_file() and not doc.get("improvement",{}).get("max_revisions")==0:
@@ -690,12 +731,12 @@ def continue_authorized(path, report, execute):
             else:
                 from .study_stop import ensure
             ensure(path)
-    elif doc.get("study") and report["native_state"]=="CLOSED":
+    elif not guarded and doc.get("study") and report["native_state"]=="CLOSED":
         from .study_stop import ensure
         ensure(path)
     from .improve_case import run as improve
     result = improve(path, True)
-    fields=("state","new_submissions","best","reason","deadline_ns","agent_request","decisions","agent_calls","research_failure","research_summary","next_review","estimated_with_reserve_s","trial_basis",
+    fields=("state","new_submissions","best","feedback","reason","deadline_ns","agent_request","decisions","agent_calls","research_failure","research_summary","next_review","estimated_with_reserve_s","trial_basis",
             "control_review","read_only_recheck","actions","policy_calls")
     if result.get("scheme_exclusions"):
         fields+=("scheme_exclusions",)
@@ -704,6 +745,8 @@ def continue_authorized(path, report, execute):
         fields+=("verification","verification_progress","history")
     if result.get("state")=="TIMEOUT":
         fields+=("proposal",)
+    if getattr(managed_job.binding.get(),"rng_review",None) and "history" not in fields:
+        fields+=("history",)
     return {key: result.get(key) for key in fields}
 
 
@@ -783,7 +826,7 @@ def main(argv):
         )
         if args.execute and result["native_state"] == "TIMEOUT":
             return 124
-        return int(args.execute and result["verdict"] != "PASS"
+        return int(args.execute and result["verdict"] not in ("PASS", "CONDITIONAL_PASS")
                    and (follow or {}).get("state") != "CONDITIONAL_PASS")
     except (
         ValueError,

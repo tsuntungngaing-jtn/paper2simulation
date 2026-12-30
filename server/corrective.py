@@ -125,9 +125,10 @@ def verify_release(root, base, task, child, stamp, guard, history):
     """Reconcile inside the same writer transaction as the ordinary revision."""
     source, expected, binding, prior, *auto = guard
     doc = wf.read(source)
+    req = managed_job.revision(doc)
     require(source.parent == root and wf.digest(doc) == expected
-            and doc["revision"]["authorized"] is True
-            and not doc["revision"].get("input_sha256")
+            and req["authorized"] is True
+            and not req.get("input_sha256")
             and base["science_snapshot_sha256"] and base.get("stop_requested_ns") is None
             and [r["input_sha256"] for r in history] == prior
             and all(r.get("active_at_close")==0 and r["submissions"]==1 and
@@ -135,7 +136,10 @@ def verify_release(root, base, task, child, stamp, guard, history):
             "changed recovery scope or stale attempt sequence")
     (plan,) = local.selected(root/doc["plan"])
     generated = None
-    if len(auto)==2:
+    if len(auto)==1:
+        require(base["state"]=="FAILED" and history and
+                getattr(managed_job.binding.get(),"rng_review",None),"unbound numerical review")
+    elif len(auto)==2:
         from .fluent_scheme import check
         contract,record=auto
         generated=check(root,doc,plan,base,history,contract,record)
@@ -154,19 +158,47 @@ def verify_release(root, base, task, child, stamp, guard, history):
         generated = materialize(root,folder,doc,report,plan,base,point,contract,note,False)
         require(wf.read(folder/("decision-"+wf.digest(note)+".json"))==note,
                 "changed repair evidence")
+    owner=managed_job.binding.get()
+    recovery=base["state"]=="FAILED" and getattr(owner,"rng_review",None)
+    if recovery:
+        from .rng_recovery import verify
+        require(owner.task==source,"changed recovery task")
+        seed=verify(owner,base,doc,binding)
+        if not history:
+            require(not auto and stamp==seed["sha256"],"wrong first numerical recovery")
+            generated=seed
+        else:
+            require(history[0]["input_sha256"]==seed["sha256"],"missing reviewed recovery")
+            from .rng_recovery import followup
+            for i,previous in enumerate(history):
+                if previous["state"]=="CLOSED":
+                    break
+                if i+1<len(history):
+                    earlier,proof=followup(owner,base,doc,history[:i+1])
+                    require(earlier["sha256"]==history[i+1]["input_sha256"] and
+                            wf.digest(proof)==history[i+1].get("numerical_review"),"changed repair chain")
+            if len(auto)==1:
+                generated,proof=followup(owner,base,doc,history)
+                require(wf.digest(proof)==auto[0] and generated["sha256"]==stamp,"changed numerical choice")
+            else:
+                require(any(r["state"]=="CLOSED" for r in history),"missing reviewed recovery")
     require(local.fr.content_digest(plan) == base["plan_sha256"] and
             candidates(root,doc,plan,base,generated,scheme=len(auto)==2)[stamp][2] == child, "changed recovery input")
     if base["state"] == "FAILED":
-        require(failed_binding(root,base)==binding, "failed checkpoint changed")
+        if not recovery:
+            require(failed_binding(root,base)==binding, "failed checkpoint changed")
     else:
         require(base["state"]=="CLOSED" and base["exit_code"]==0 and
                 not round_events.checkpoint_changed(base), "closed checkpoint changed")
     child_doc = wf.read(task)
     request = child_doc["revision"]
+    if recovery:
+        require(request==dict(req,parent_sha256=base["input_sha256"],
+                input_sha256=stamp,reason=request["reason"]), "changed numerical recovery request")
     require(child_doc == dict(doc, plan=child_doc["plan"], revision=request)
             and wf.read(root/child_doc["plan"]) == child
             and request.get("authorized") is True, "changed corrective task")
-    require(request["stop_receipt"] == doc["revision"]["stop_receipt"]
+    require(request.get("stop_receipt") == req.get("stop_receipt")
             and request["parent_sha256"] == base["input_sha256"], "changed recovery request")
     if len(auto)==2:
         return record
@@ -180,7 +212,7 @@ def run(path, report, folder, doc, out, finish, execute):
     base, rows = loop.history(root,plan)
     first, end = base["first_submit_ns"],base["deadline_ns"]
     cfg = doc["improvement"]
-    req = doc.get("revision",{})
+    req = managed_job.revision(doc)
     from .trial_policy import enabled
     limit = cfg.get("max_revisions", "until_deadline" if enabled(doc) else None)
     reserve = number(cfg.get("reserve_s",0))
@@ -201,7 +233,11 @@ def run(path, report, folder, doc, out, finish, execute):
     if execute and (req.get("authorized") is not True or not str(req.get("reason") or "").strip()
                     or req.get("parent_sha256",parent)!=parent or req.get("input_sha256")):
         return finish("NO_REVISION_AUTHORITY")
-    binding = failed_binding(root,base) if base["state"]=="FAILED" else None
+    owner=managed_job.binding.get()
+    recovery=base["state"]=="FAILED" and getattr(owner,"rng_review",None)
+    binding = None
+    if base["state"]=="FAILED":
+        binding = wf.digest(recovery) if recovery else failed_binding(root,base)
     from . import physics_agent
     physics = physics_agent.active(root,cfg)
     schemes=bool(enabled(doc) and cfg.get("response_schemes") and base["solver"]=="fluent")
@@ -213,6 +249,11 @@ def run(path, report, folder, doc, out, finish, execute):
                     and cfg.get("research_agent",True) is True)
     cap = plan.get("iterations")
     pool = candidates(root,doc,plan,base)
+    if recovery:
+        from .rng_recovery import verify
+        seed=verify(owner,base,doc,binding)
+        auto=False
+        pool.update(candidates(root,doc,plan,base,seed))
     seeds = set(pool)
     seeded = bool(schemes or (seeds and enabled(doc) and not auto))
     point = {k:v["value"] for k,v in report["binding"].get("adjustable",{}).items()} if auto or seeded else {}
@@ -223,6 +264,12 @@ def run(path, report, folder, doc, out, finish, execute):
     if controls:
         from . import implementation_controls as impl
         point.update(impl.initial(doc))
+    if recovery:
+        reply=recovery["reply"]
+        generated_plans[seed["sha256"]]=dict(field="solver",source=seed["source"],
+            hypothesis=recovery["request"]["hypothesis"],prediction=recovery["request"]["prediction"],
+            review=recovery["key"],alternative=reply["alternative"],falsifier=reply["falsifier"],
+            next_check=reply["next_check"])
     contract = wf.digest([report["binding"],first,end,binding,cfg,req])
     if schemes:
         for previous in rows:
@@ -251,6 +298,8 @@ def run(path, report, folder, doc, out, finish, execute):
     while True:
         stamp = row["input_sha256"]
         if row is not base:
+            if recovery and not seen:
+                require(stamp==seed["sha256"],"wrong first numerical recovery")
             if (stamp not in pool or stamp in seen or row["revision_of"]!=parent
                     or row.get("correction_contract") != contract
                     or local.identity(row)!=local.identity(plan) or row["first_submit_ns"]!=first
@@ -302,8 +351,23 @@ def run(path, report, folder, doc, out, finish, execute):
             trial["trial_plan"]=out["trial_basis"]
             trial["axis"]=trial["trial_plan"]["implementation"]["key"]
         trial["decision"] = "INVALID" if error else "REVERT"
-        from .numerical_verification import record as verify_trial, supported, permitted
-        verify_trial(science,report,row,trial,out)
+        from .numerical_verification import record as verify_trial, supported, permitted as measured_trial
+        permitted=measured_trial
+        if recovery and row["state"]=="FAILED":
+            trial.update(scores={},finished_ns=row["finished_ns"])
+            observed=recovery["request"]["evidence"].get("newton")
+            error="NATIVE_REVIEW"
+            if row is base:
+                error=("RNG_SOURCE_ASSEMBLY" if observed is None else
+                       "RNG_NONFINITE_RESIDUAL" if observed.get("kind")=="nonfinite_residual" else
+                       "RNG_NEWTON_LIMIT")
+                # There is no field response before assembly succeeds. Only the
+                # specific reviewed numerical experiment can supply that response.
+                from functools import partial
+                from .rng_recovery import assembly_trial
+                permitted=partial(assembly_trial,seed)
+        else:
+            verify_trial(science,report,row,trial,out)
         needs_verification=not supported(trial)
         verification_plan=doc.get("numerical_verification") or {}
         if trial.get("verification") or learning:
@@ -326,9 +390,7 @@ def run(path, report, folder, doc, out, finish, execute):
                 if not error:
                     trial["decision"] = "SUPERSEDED"
                     trial["reason"] = "SOURCE_REVIEW" if note["unresolved"] else "SOURCE_MISMATCH"
-        if "residuals" in trial and loop.search.retain(out["best"],trial):
-            trial["decision"] = "KEEP"
-            out["best"] = trial
+        loop.search.observe(out,trial,error)
         if (stamp in generated_plans
                 and "response_test" in generated_plans[stamp]):
             from .response_evidence import evaluate
@@ -340,7 +402,45 @@ def run(path, report, folder, doc, out, finish, execute):
                 trial["test_result"].update(actual=actual,expected=expected,
                     prediction_error=None if expected is None else actual-expected,
                     scope="score response only; mechanism unverified")
-        trial["selected_after"] = out["best"]["asset"] if out["best"] else None
+        retry_review=None
+        if recovery and row is not base and row["state"]=="FAILED":
+            from .rng_recovery import followup
+            prior=rows[:len(seen)]
+            replaying=len(rows)>len(seen)
+            if not replaying:
+                if limit!="until_deadline" and len(seen)>=limit:
+                    return finish("BUDGET_EXHAUSTED")
+                left=managed_job.remaining(end)
+                if left<=0:
+                    return finish("EXPIRED")
+                if left<=max(estimate,int(trial["elapsed_s"]*1e9))+int(reserve*10**9):
+                    return finish("INSUFFICIENT_TIME")
+                if not execute:
+                    return finish("RESEARCH_PENDING")
+            try:
+                nxt,opinion=followup(owner,base,doc,prior,create=not replaying)
+            except (ValueError,OSError,KeyError,TypeError) as exc:
+                if replaying:
+                    return finish("REVISION_MISMATCH",reason=str(exc))
+                return finish("HOLD_AGENT_REVIEW" if str(exc).startswith("HOLD_AGENT_REVIEW") else "DIAGNOSE",
+                              reason=str(exc))
+            h=nxt["sha256"]
+            retry_review=wf.digest(opinion)
+            if replaying:
+                old=rows[len(seen)]
+                require(old["input_sha256"]==h and old.get("numerical_review")==retry_review,
+                        "changed replayed numerical candidate")
+            pool.update(candidates(root,doc,plan,base,nxt))
+            seeds.add(h)
+            proposal=opinion["request"]
+            if proposal["evidence"].get("newton",{}).get("kind")=="nonfinite_residual":
+                trial["reason"]="RNG_NONFINITE_RESIDUAL"
+            generated_plans[h]=dict(field="solver",source=nxt["source"],review=opinion["key"],
+                hypothesis=proposal["hypothesis"],prediction=proposal["prediction"],
+                alternative=opinion["reply"]["alternative"],falsifier=opinion["reply"]["falsifier"],
+                next_check=opinion["reply"]["next_check"])
+            out["research_summary"]=opinion["reply"]
+            permitted=lambda policy,key,item,verification,**kw: key==h and item==nxt and verification is None
         estimate = max(estimate,row["finished_ns"]-row.get("started_ns",first))
         replay = len(seen)<len(rows)
         learn=learning and (not replay or "study_decision" in rows[len(seen)])
@@ -364,7 +464,8 @@ def run(path, report, folder, doc, out, finish, execute):
         issues = [v["domain"] for v in trial.get("diagnosis",[])]
         if needs_verification:
             issues.insert(0,"numerics")
-            retry=(auto and study and learn and verification_plan.get("veto") is False
+            retry=(auto and study and enabled(doc) and cfg.get("research_agent",True) is True
+                   and verification_plan.get("veto") is False
                    and numerical_retry(row,trial,note,cap))
             if auto and not controls and not retry:
                 return finish("DIAGNOSE",reason=trial["verification"]["next_action"])
@@ -376,6 +477,8 @@ def run(path, report, folder, doc, out, finish, execute):
         available={h:entry for h,entry in pool.items() if h not in seen and h not in vetoes
                    and permitted(verification_plan,h,entry[1],trial.get("verification"),history=out["history"],
                                  prepared_metrics=doc["metrics"] if initial_limit else ())}
+        if retry_review:
+            guard+=(retry_review,)
         def supplement():
             from .fluent_scheme import propose
             require(report["binding"].get("trial_policy_sha256")==wf.digest(cfg)
@@ -458,8 +561,7 @@ def run(path, report, folder, doc, out, finish, execute):
                 return finish("EXHAUSTED", reason="No frozen paper source or research disabled")
             if not replay and not execute:
                 return finish("RESEARCH_PENDING", reason="Prepared trials measured. Re-diagnosis required.")
-            if not replay and (wf.read(path)!=doc or not req.get("stop_receipt")
-                    or not managed_job.stop_path(root,req["stop_receipt"]).is_file()):
+            if not replay and (wf.read(path)!=doc or not managed_job.stop_ready(root,req,base)):
                 return finish("INPUT_CHANGED" if wf.read(path)!=doc else "STOP_RECEIPT_UNAVAILABLE")
         if resume_study:
             from . import adaptive_repair
@@ -663,7 +765,7 @@ def run(path, report, folder, doc, out, finish, execute):
                 agent_route=False
                 if not replay and not execute:
                     return finish("RESEARCH_PENDING")
-                if not replay and (not req.get("stop_receipt") or not managed_job.stop_path(root,req["stop_receipt"]).is_file()):
+                if not replay and (not managed_job.stop_ready(root,req,base)):
                     return finish("STOP_RECEIPT_UNAVAILABLE")
                 if wf.read(path)!=doc or report["binding"].get("trial_policy_sha256")!=wf.digest(cfg):
                     return finish("INPUT_CHANGED")
@@ -692,7 +794,7 @@ def run(path, report, folder, doc, out, finish, execute):
                 if not point:
                     return finish("REVISION_MISMATCH" if replay else method,reason="No distinct study geometry")
             if agent_route and not selected_control and (execute or replay):
-                if not replay and (not req.get("stop_receipt") or not managed_job.stop_path(root,req["stop_receipt"]).is_file()):
+                if not replay and (not managed_job.stop_ready(root,req,base)):
                     return finish("STOP_RECEIPT_UNAVAILABLE")
                 if wf.read(path)!=doc:
                     return finish("INPUT_CHANGED")
@@ -784,7 +886,7 @@ def run(path, report, folder, doc, out, finish, execute):
             if not replay:
                 if not execute:
                     return finish("CORRECTION_PROPOSED")
-                if not req.get("stop_receipt") or not managed_job.stop_path(root,req["stop_receipt"]).is_file():
+                if not managed_job.stop_ready(root,req,base):
                     return finish("STOP_RECEIPT_UNAVAILABLE")
                 if wf.read(path)!=doc or managed_job.remaining(end)<=budget:
                     return finish("INPUT_CHANGED" if wf.read(path)!=doc else "INSUFFICIENT_TIME")
@@ -846,7 +948,7 @@ def run(path, report, folder, doc, out, finish, execute):
         out["proposal"] = item
         if not execute:
             return finish("CORRECTION_PROPOSED")
-        if not req.get("stop_receipt") or not managed_job.stop_path(root,req["stop_receipt"]).is_file():
+        if not managed_job.stop_ready(root,req,base):
             return finish("STOP_RECEIPT_UNAVAILABLE")
         if wf.read(path)!=doc:
             return finish("INPUT_CHANGED")

@@ -30,7 +30,8 @@ def continuation(doc, report, execute):
         return "ENVIRONMENT_BLOCK"
     if not doc.get("improvement"):
         return "NO_IMPROVEMENT_PLAN"
-    if doc.get("revision", {}).get("authorized") is not True:
+    from .managed_job import revision
+    if revision(doc).get("authorized") is not True:
         return "NO_REVISION_GRANT"
     return "ENTER_CORRECTION"
 

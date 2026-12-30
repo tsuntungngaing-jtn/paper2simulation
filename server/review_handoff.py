@@ -14,7 +14,7 @@ def measured_cap(doc,report,row):
     events=report["native_events"]
     cap=(row.get("returned") or {}).get("iteration_limit")
     return (row.get("solver")=="fluent" and doc.get("study") and "construction" in doc
-            and cfg.get("trial_policy")=="response-v1" and cfg.get("parameter_learning")=="study-v3"
+            and cfg.get("trial_policy")=="response-v1"
             and cfg.get("research_agent",True) is True and not cfg.get("corrections")
             and (doc.get("numerical_verification",{}).get("veto") is False or
                  "numerical_verification" not in doc)

@@ -39,7 +39,8 @@ def choose(folder, doc, contract, base, history, choices, prior, paper):
             address=option["experiment"].get("addresses")
             if address not in observed["checks"] and address in parent["checks"]:
                 option["parent_check"]=dict(asset=parent["asset"],check=parent["checks"][address])
-    packet=dict(contract=contract,attempts=[response(t) for t in history],
+    from .assumption_search import feedback
+    packet=dict(contract=contract,feedback=feedback(history),attempts=[response(t) for t in history],
                 observations=observed.get("observations"),checks=observed["checks"],
                 metrics=doc["metrics"],regime=plan.get("regime"),options=offered,paper=paper,
                 retained_vetoes=prior,deadline_ns=end)

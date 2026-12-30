@@ -51,6 +51,28 @@ def test_actual_proposal():
     assert adaptive_repair.propose({}, {},dict(history=h),note)[2]=="SOURCE_CORRECTION"
 
 
+def test_preselected_policy_preserves_scope_and_never_retrofits(tmp_path):
+    root=tmp_path/"case"
+    root.mkdir()
+    task=root/"task.json"
+    doc=dict(paper="heat",case_id="A",plan="plan.json",paper_file="paper.txt",
+             ordinary_recovery=True,improvement=dict(trial_policy=VERSION))
+    (root/"paper.txt").write_text("Heat conduction")
+    (root/"plan.json").write_text(json.dumps(dict(paper="heat",case_id="A",recipe="model.java")))
+    (root/"model.java").write_text("synthetic")
+    task.write_text(json.dumps(doc))
+    assert campaign.compile_task(task)==task
+    doc["autonomy"]=dict(authorized=True)
+    task.write_text(json.dumps(dict(doc,revision=dict(authorized=False))))
+    assert campaign.compile_task(task)==task
+    task.write_text(json.dumps(doc))
+    compiled=wf.read(campaign.compile_task(task))
+    assert compiled["revision"]["authorized"] and compiled["revision"]["stop_receipt"]=="stop-drill/stop.json"
+    assert wf.read(task)==doc
+    (tmp_path/"fyp.json").write_text("{}")
+    assert campaign.compile_task(task)==task
+
+
 def test_entry_and_snapshot(tmp_path,monkeypatch):
     doc=dict(case_id="A",paper="heat",plan="plan.json",paper_file="paper.txt",
         model=dict(required=["wall"],built=dict(wall="build log")),physics=dict(wall="flux"),

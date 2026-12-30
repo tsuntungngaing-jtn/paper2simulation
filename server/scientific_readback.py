@@ -45,6 +45,65 @@ def heat(*, area_m2, flux_w_m2, specified_power_w):
     return dict(applied_w=watts,difference_w=watts-number(specified_power_w))
 
 
+def resistance(*, peak_k, inlet_k, power_w, equivalent_units=None):
+    """Uniformly powered identical repeats only. Never infer multiplicity from a score."""
+    rise=number(peak_k,True)-number(inlet_k,True)
+    per=number(rise/number(power_w,True))
+    out=dict(rise_k=rise,unit_k_w=per)
+    if equivalent_units is not None:
+        if type(equivalent_units) is not int or equivalent_units<=0:
+            raise ValueError("positive integer repeat count required")
+        out.update(total_w=number(power_w*equivalent_units),system_k_w=per/equivalent_units)
+    return out
+
+
+def equilibrium_wall(*, distance, k, rho, mu, speed, cmu, kappa, E, attached,
+                     cp=None, conductivity=None, prt=None, composite=False):
+    """Smooth stationary wall, equilibrium log layer, local SI values at a matching point."""
+    for value in (distance,k,rho,mu,speed,cmu,kappa,E):
+        number(value,True)
+    scale=number(cmu**0.25*math.sqrt(k),True)
+    yp=number(rho*scale*distance/mu,True)
+    out=dict(y_plus_k=yp,k_velocity_m_s=scale)
+    if attached is not True:
+        return dict(out,missing="resolve separation, reversal or non-equilibrium wall treatment")
+    if composite:
+        # Select the upper linear/log intersection, never the spurious small root.
+        lm=math.log(E*max(yp,1/kappa))/kappa
+        if math.log(E/kappa)<1:
+            raise ValueError("no momentum crossover")
+        gamma=.001*yp**4/(1+yp)
+        viscous=2*(mu/rho)*k/distance**2
+        log=scale**3/(kappa*distance)
+        out.update(shear=number(mu*speed/distance*max(1,yp/lm)),
+                   epsilon=number(viscous*math.exp(-gamma)+(log*math.exp(-1/gamma) if gamma else 0)),
+                   momentum="linear" if yp<=lm else "log")
+        if any(v is not None for v in (cp,conductivity,prt)):
+            pr=mu*number(cp,True)/number(conductivity,True)
+            ratio=pr/number(prt,True)
+            offset=9.24*(ratio**0.75-1)*(1+0.28*math.exp(-0.007*ratio))
+            if math.log(E/(kappa*ratio))+kappa*offset<1:
+                raise ValueError("no thermal crossover")
+            lt=prt*(math.log(E*max(yp,1/(kappa*ratio)))/kappa+offset)
+            out.update(thermal_resistance=number(distance/conductivity/max(1,pr*yp/lt)),
+                       thermal="linear" if pr*yp<=lt else "log")
+        return out
+    up=math.log(E*yp)/kappa
+    # Above the upper intersection of the linear and logarithmic laws.
+    if yp<=1/kappa or not 0<up<yp:
+        return dict(out,missing="outside the momentum log branch")
+    out.update(shear=number(rho*scale*speed/up),epsilon=number(scale**3/(kappa*distance)))
+    if any(v is not None for v in (cp,conductivity,prt)):
+        pr=mu*number(cp,True)/number(conductivity,True)
+        ratio=pr/number(prt,True)
+        offset=9.24*(ratio**0.75-1)*(1+0.28*math.exp(-0.007*ratio))
+        tp=prt*(up+offset)
+        if yp<=1/(kappa*ratio) or not 0<tp<pr*yp:
+            return dict(out,missing="outside the thermal log branch")
+        out.update(thermal_resistance=number(tp/(rho*cp*scale)))
+    return out
+
+
 def semantics(*, reference, observed):
     if not isinstance(reference,dict) or not isinstance(observed,dict):
         raise ValueError("metric objects required")
@@ -54,7 +113,8 @@ def semantics(*, reference, observed):
 
 
 def diagnose(request):
-    functions = dict(inlet=inlet,mass=balance,energy=balance,heat=heat,metric=semantics)
+    functions = dict(inlet=inlet,mass=balance,energy=balance,heat=heat,metric=semantics,
+                     equilibrium_wall=equilibrium_wall,resistance=resistance)
     if not isinstance(request,dict):
         return {"diagnostics":{"request":{"status":"NEEDS_EVIDENCE"}},"acceptance":"NOT_EVALUATED"}
     results = {}

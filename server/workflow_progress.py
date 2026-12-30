@@ -24,6 +24,11 @@ def receipt(owner):
     return record
 
 
+def rng_registered(owner):
+    """The enrolled profile pins either the original queue or its independent comparison."""
+    return ("fyp_sha256" in owner.cfg) != ("comparison_fyp_sha256" in owner.cfg)
+
+
 def evidence_key(task):
     """Wake a held comparison on a changed checkout or a late registered input.
 
@@ -204,7 +209,12 @@ def observe(owner, rows):
                 audit(row,owner.root)
         else:
             terminal = Path(row["folder"])/"terminal-c2.json"
-            require(row is last and terminal.resolve(strict=True) == terminal
+            if row is not last:
+                require(row["state"]=="FAILED" and (row is base or
+                        (base["state"]=="FAILED" and row["solver"]=="comsol" and row.get("parent_binding")
+                         and rng_registered(owner))), "UNVERIFIED_FAILURE")
+                owner.check(row,base)
+            require(terminal.resolve(strict=True) == terminal
                     and terminal.parent.parent == owner.root/".paper2simu-local"
                     and sha(terminal) == row["terminal_sha256"]
                     and wf.read(terminal) == {k:v for k,v in row.items() if k != "terminal_sha256"},
@@ -226,6 +236,8 @@ def action(result, native):
     review = follow.get("next_review") or {}
     reason = (native.get("latest",{}).get("error") or result.get("reason") or follow.get("reason")
               or case.get("missing") or review.get("reason") or body.get("correction_entry") or state)
+    if state=="RECOVER_NUMERICS":
+        reason=body.get("reason") or follow.get("reason") or reason
     worker = native.get("latest",{}).get("failure") or {}
     step = "RECONCILE_ORIGINAL"
     closed = native["phase"] == "CLOSED"
@@ -255,7 +267,7 @@ def action(result, native):
         step = "HOLD_EVIDENCE"
     elif (follow.get("counter_reopen") or {}).get("state")=="NEEDED":
         step = "REOPEN_COUNTER"
-    elif review or state in ("BLOCKED_REDIAGNOSE","DIAGNOSE","REVIEW","EXHAUSTED"):
+    elif review or state in ("BLOCKED_REDIAGNOSE","RECOVER_NUMERICS","DIAGNOSE","REVIEW","EXHAUSTED"):
         step = "REDIAGNOSE"
     elif state == "HOLD_PREPARATION" or (native["phase"] == "NO_SUBMISSION" and state != "HOLD_RECONCILE"):
         step = "RESOLVE_PREPARATION"

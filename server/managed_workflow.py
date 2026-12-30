@@ -15,6 +15,43 @@ from .managed_job import require
 from .windows_job import lock_input
 
 
+def _runtime_bytes(value):
+    """Marshal v2 omits reference-count-dependent sharing flags (CPython marshal.c, w_ref)."""
+    import marshal, types
+    if isinstance(value, types.CodeType):
+        value=value.replace(co_consts=tuple(map(_runtime_bytes,value.co_consts)))
+    elif isinstance(value, slice):
+        # Python 3.14 emits slice constants, which v2 cannot write. Keep their type distinct.
+        return b"S"+_runtime_bytes((value.start,value.stop,value.step))
+    elif isinstance(value, tuple):
+        value=tuple(map(_runtime_bytes,value))
+    elif isinstance(value, frozenset):
+        return b"F"+marshal.dumps(tuple(sorted(map(_runtime_bytes,value))),2)
+    return b"M"+marshal.dumps(value,2)
+
+
+def runtime_identity(route="managed", *, legacy=False):
+    """Report code actually loaded here. Do not infer a Git revision from a working directory."""
+    import hashlib, marshal, sys
+    from . import __version__, rng_closure, rng_native, rng_inspect, numerical_verification, rng_recovery, rng_first
+    from . import rng_newton, rng_stationary, assumption_search
+    functions=[rng_native.render,rng_inspect.inspect,rng_closure.check_release,
+               wf.run,numerical_verification.assess,Service.call,rng_recovery.resume,rng_first.bind,
+               rng_newton.trace,rng_newton.experiment,rng_stationary.augment,
+               rng_recovery.followup,rng_recovery.amendment,rng_recovery.verify,rng_recovery.review_attempt,
+               assumption_search.observe,assumption_search.propose]
+    # The previous encoding is available to offline callers for historical comparisons only.
+    encode=marshal.dumps if legacy else _runtime_bytes
+    return dict(route=route,package=__version__,python=sys.version.split()[0],pid=os.getpid(),
+        **({} if legacy else dict(code_sha256_algorithm="sha256-marshal2-tagged-constants-v1")),
+        template_sha256=sha(rng_native.TEMPLATE),
+        code_sha256={f.__module__+"."+f.__qualname__:hashlib.sha256(encode(f.__code__)).hexdigest()
+                     for f in functions},
+        capabilities=(["inspect_unsolved"] if route=="inspection" else
+                      ["workflow_run","native_recipe","independent_read","rng_reference"]),
+        native_execution="NOT_PROBED")
+
+
 def account():
     import win32api, win32con, win32security as sec
     token = sec.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
@@ -149,6 +186,21 @@ class Enrollment:
 
     def check(self, row, base, *, terminal_only=False):
         self.check_binding(row,base)
+        if (row is not base and row["state"]=="FAILED" and base["state"]=="FAILED"
+                and row["solver"]=="comsol" and row.get("parent_binding") and progress.rng_registered(self)):
+            from .fyp_legacy import terminal
+            terminal(row,self.root/".paper2simu-local",None,time.time_ns(),verify_failed=True)
+            return
+        if row is base and row["state"]=="FAILED" and hasattr(self,"rng_first"):
+            from .fyp_legacy import terminal
+            terminal(row,self.root/".paper2simu-local",None,time.time_ns(),verify_failed=True)
+            return
+        if (row is base and row["state"]=="FAILED" and row["solver"]=="comsol"
+                and progress.rng_registered(self) and self.cfg["action"]=="RUN_AND_REVIEW"):
+            from .rng_recovery import eligible
+            require(Path(row["folder"]).parent==self.root/".paper2simu-local" and eligible(row),
+                    "HOLD_RECOVER_NUMERICS: no verified RNG source failure")
+            return
         if row is not base or not counter_candidate(self,row):
             audit(row,self.root)
             return
@@ -161,6 +213,9 @@ class Enrollment:
         return evidence
 
     def check_binding(self, row, base):
+        if hasattr(self,"rng_first"):
+            from .rng_first import verify_snapshot
+            verify_snapshot(self,base)
         require(lc.identity(row) == self.identity and row["solver"] == self.plan["solver"]
                 and row["first_submit_ns"] == base["first_submit_ns"]
                 and row["deadline_ns"] == base["deadline_ns"]
@@ -185,6 +240,17 @@ class Enrollment:
 
     def claim(self, row, plan, parent, *, base=None, history=()):
         # Called again inside the original revision transaction before any worker launch.
+        if hasattr(self,"rng_first"):
+            from .rng_first import verify_snapshot
+            verify_snapshot(self,base if base is not None else row)
+            if base is not None:
+                grant=getattr(self,"rng_grant",None)
+                review=getattr(self,"rng_review",None)
+                require(grant and review and grant["terminal"]==base["terminal_sha256"]
+                        and grant["candidate"]==(history[0] if history else row)["input_sha256"]==review["request"]["candidate"]
+                        and (not history or row.get("numerical_review") or any(r["state"]=="CLOSED" for r in history))
+                        and row["parent_binding"]==wf.digest(review) and review["reply"]["verdict"]=="MATCH",
+                        "first trial alone cannot authorize a revision")
         if "comparison_location" in self.cfg:
             from .version_comparison import verify_location
             verify_location(self,registered=True)
@@ -354,7 +420,14 @@ def run(owner):
                         return dict(state="EXPIRED_UNMET",deadline_ns=row["deadline_ns"],
                                     correction=expired_revision(task,rows))
                     return dict(state="EXPIRED_UNMET",deadline_ns=row["deadline_ns"])
-                return dict(state="HOLD_RECONCILE",reason=row.get("error") or row["state"])
+                if (row is not rows[0] and rows[0]["state"]=="FAILED" and row["solver"]=="comsol"
+                        and row["state"]=="FAILED" and row.get("parent_binding") and progress.rng_registered(owner)):
+                    from .fyp_legacy import terminal
+                    terminal(row,owner.root/".paper2simu-local",None,time.time_ns(),verify_failed=True)
+                    continue
+                if not (row is rows[0] and row["state"]=="FAILED" and row["solver"]=="comsol"
+                        and progress.rng_registered(owner)):
+                    return dict(state="HOLD_RECONCILE",reason=row.get("error") or row["state"])
             if len(rows)==1 and counter_candidate(owner,row):
                 evidence=owner.check(row,row,terminal_only=True)
                 if evidence["state"]!="MEASURED_ZERO":
@@ -404,6 +477,8 @@ def run(owner):
                 return dict(state="EXPIRED",deadline_ns=rows[0]["deadline_ns"])
             if counter["state"]!="MEASURED_ZERO":
                 return counter_diagnosis(rows[0],counter)
+        if getattr(owner,"rng_fields",None):
+            require(rows and all(r["state"]=="CLOSED" for r in rows),"saved RNG review needs a closed solution")
         if "comparison_fyp_sha256" in owner.cfg and not rows:
             from .version_comparison import compare
             receipt=compare(task,doc,owner.plan,True)
@@ -416,6 +491,25 @@ def run(owner):
                     baseline_verdict=report["verdict"],deadline_ns=report.get("deadline_ns"))
         if report.get("verification"):
             result["verification"]=report["verification"]
+        if hasattr(owner,"rng_first") and not hasattr(owner,"rng_recovery"):
+            # A first-trial decision cannot grant an automatic retry or a correction.
+            if current:
+                require(len(current)==1, "unexpected later RNG trial")
+                if current[0]["state"]=="FAILED":
+                    from .rng_recovery import diagnosis
+                    result["diagnosis"]=diagnosis(owner,current[0],doc)
+                elif current[0]["state"]=="CLOSED":
+                    owner.check(current[0],current[0])
+                result.update(deadline_ns=current[0].get("deadline_ns"),
+                              parent_terminal_sha256=current[0].get("terminal_sha256"))
+            return dict(result,rng_first=owner.rng_first,reason=report.get("native_error") or report["next"])
+        if (rows and rows[0]["state"]=="FAILED" and report["verdict"]=="FAILED"
+                and progress.rng_registered(owner) and rows[0]["solver"]=="comsol"):
+            from .rng_recovery import resume
+            return resume(owner,rows,doc,report,result)
+        if not current and report.get("correction",{}).get("state")=="RNG_REVIEW":
+            return dict(result,state="HOLD_PREPARATION",correction=report["correction"],
+                        reason="independent numerical veto remains active",missing=report["next"])
         if not current or report["native_state"]!="CLOSED":
             return dict(result,reason=(current[-1].get("error") if current else None)
                         or report.get("native_error") or report["native_state"],missing=report["next"])
@@ -434,8 +528,21 @@ def run(owner):
             attach(owner.folder,doc,report,result,True)
             return result
         owner.parent=base["terminal_sha256"]
+        owner.checked_parent=base
         if expired(base):
             return dict(result,state="EXPIRED")
+        if getattr(owner,"rng_fields",None):
+            # The explicit evidence entry returns before any stop drill, claim or correction.
+            from .next_review import attach, sealed_history
+            _,verified,history,best,_=sealed_history(task)
+            require(verified==current and history[-1].get("verification",{}).get("probe_diagnostics"),
+                    "unbound RNG observations")
+            follow=dict(state="DIAGNOSE",history=history,best=best,new_submissions=0,
+                        verification=history[-1]["verification"])
+            attach(owner.folder,doc,report,follow,True)
+            require("field_evidence" in follow.get("next_review",{}).get("numerical_followup",{}).get("saved_rng",{}),
+                    "no field evidence attached to this review")
+            return dict(result,state="DIAGNOSE",correction=follow)
         if report["verdict"]=="PAIR_PENDING" and owner.cfg.get("peer_task"):
             from .paired_nu import compare
             tasks=[task, Path(owner.cfg["peer_task"])]
@@ -463,9 +570,10 @@ def run(owner):
         if not owner.recovery:
             check_generation(base,owner.boot)
         ref=doc["revision"].get("stop_receipt")
-        if not ref:
+        guarded=managed_job.guarded_revision(owner.root,base)
+        if not guarded and not ref:
             return dict(result,state="STOP_RECEIPT_UNBOUND")
-        if owner.recovery or not managed_job.stop_path(owner.root,ref).is_file():
+        if not guarded and (owner.recovery or not managed_job.stop_path(owner.root,ref).is_file()):
             from .improve_case import run as preview
             proposal=preview(task,False)
             if proposal["state"] not in ("PROPOSED","CORRECTION_PROPOSED","RESEARCH_PENDING"):
@@ -476,7 +584,7 @@ def run(owner):
         if owner.recovery:
             require(ref=="stop-drill/stop.json","UNBOUND_REBOOT_DRILL")
             require(owner.cfg.get("allow_stop_drill") is True,"STOP_DRILL_NOT_ENROLLED")
-        if not managed_job.stop_path(owner.root,ref).is_file():
+        if not guarded and not managed_job.stop_path(owner.root,ref).is_file():
             if not owner.cfg.get("allow_stop_drill") is True:
                 return dict(result,state="STOP_DRILL_NOT_ENROLLED")
             if ref!="stop-drill/stop.json":
@@ -506,7 +614,15 @@ def run(owner):
 
 
 class Service:
-    def __init__(self,file,key,*,enable_stop=False):
+    def __init__(self,file,key,*,enable_stop=False,rng_recovery=None,rng_first=None,rng_evidence=None,rng_fields=None):
+        require(rng_fields is None or (len(rng_fields)==2 and not (rng_first or rng_recovery or rng_evidence)),
+                "saved fields cannot authorize a first trial or retry")
+        self.rng_fields=tuple(rng_fields) if rng_fields is not None else None
+        require(not rng_first or not rng_recovery,"first trial and recovery are mutually exclusive")
+        require(not rng_evidence or rng_recovery,"RNG evidence requires the bound recovery")
+        self.rng_evidence=rng_evidence
+        self.rng_first=tuple(rng_first) if rng_first else None
+        self.rng_recovery=tuple(rng_recovery) if rng_recovery is not None else None
         self.file=Path(file)
         self.key=key
         self.pool=ThreadPoolExecutor(max_workers=1)
@@ -561,8 +677,20 @@ class Service:
 
     def observe(self,operation):
         try:
-            with enrolled(self.file,self.key,operation) as owner:
-                return progress.status(owner)
+            with enrolled(self.file,self.key,operation) as owner, ExitStack() as locks:
+                from . import rng_first
+                if rng_first.present(owner):
+                    rng_first.bind(owner,self.rng_first,locks,observe=True)
+                status=progress.status(owner)
+                if (not status["case_complete"] and status["observation"]["phase"]=="FAILED"
+                        and progress.rng_registered(owner)
+                        and owner.plan["solver"]=="comsol"):
+                    from .rng_recovery import diagnosis
+                    rows=campaign.ledger_rows(owner.task)
+                    if rows and all(r["state"]=="FAILED" for r in rows):
+                        owner.check_binding(rows[-1],rows[0])
+                        status["diagnosis"]=diagnosis(owner,rows[-1],wf.read(owner.task))
+                return status
         except Exception as exc:
             return dict(state="HOLD_RECONCILE",reason=str(exc),case_complete=False,
                         failure=progress.failure(exc,"workflow_status"),next_action="RECONCILE_ORIGINAL")
@@ -598,7 +726,7 @@ class Service:
             control=prior["control"]
             if control["case_complete"]:
                 return progress.status(owner)
-            if (control["step"] in ("HOLD_EVIDENCE","HOLD_BUDGET")
+            if (not self.rng_fields and control["step"] in ("HOLD_EVIDENCE","HOLD_BUDGET")
                     and control["deadline_ns"] and time.time_ns()<control["deadline_ns"]
                     and (not comparison or prior.get("evidence_key")==progress.evidence_key(owner.task))):
                 return progress.status(owner)
@@ -643,13 +771,34 @@ class Service:
     def work(self,operation):
         owner=None
         try:
-            with enrolled(self.file,self.key,operation) as owner, standalone.exclusive():
+            with enrolled(self.file,self.key,operation) as owner, standalone.exclusive(), ExitStack() as locks:
                 owner.closed=self.closed
                 owner.cancel=self.cancel
+                if self.rng_fields:
+                    rows=campaign.ledger_rows(owner.task)
+                    require(rows and rows[-1]["solver"]=="comsol" and all(r["state"]=="CLOSED" for r in rows),
+                            "saved RNG review requires a closed original")
+                    owner.rng_fields=self.rng_fields
+                if self.rng_recovery is not None:
+                    rows=campaign.ledger_rows(owner.task)
+                    require(rows and rows[0]["state"]=="FAILED" and rows[0]["solver"]=="comsol"
+                            and rows[0]["submissions"]==1 and progress.rng_registered(owner)
+                            and owner.cfg["action"]=="RUN_AND_REVIEW" and not owner.cfg["r4"],
+                            "RNG recovery requires the original failed managed release")
+                    owner.rng_recovery=self.rng_recovery
+                    if self.rng_evidence:
+                        from .rng_recovery import supplement
+                        path,pin=self.rng_evidence
+                        owner.rng_evidence=supplement(Path(path),pin)
                 if self.cancel.is_set():
                     return dict(state="STOPPED_BEFORE_RUN")
                 if self.closed.is_set():
                     return dict(state="HOST_CLOSED")
+                from . import rng_first
+                if self.rng_first or rng_first.present(owner):
+                    # A recovery can only read an existing first-trial snapshot.
+                    # Its separate terminal/candidate grant is checked in resume().
+                    rng_first.bind(owner,self.rng_first,locks,observe=self.rng_recovery is not None)
                 result=self.drive(owner) if hasattr(self,"operation") else self.dispatch(owner)
                 if self.cancel.is_set():
                     return self.stopped(owner)
@@ -729,9 +878,12 @@ def create(service,*,incident=None,personal=None):
         return api
 
     @api.tool()
-    def workflow_status(operation_id:str,enrollment_sha256:str)->dict:
+    def workflow_status(operation_id:str,enrollment_sha256:str,include_runtime:bool=False)->dict:
         """Read the enrolled request and original native ledger without launching work."""
-        return service.call(operation_id,enrollment_sha256,False)
+        status=service.call(operation_id,enrollment_sha256,False)
+        if not include_runtime or status.get("state")=="WRONG_IDENTITY":
+            return status
+        return dict(status,runtime=runtime_identity())
 
     @api.tool()
     def workflow_run(operation_id:str,enrollment_sha256:str)->dict:
@@ -748,7 +900,7 @@ def create(service,*,incident=None,personal=None):
 
 
 def prepare(task, output, *, peer=None, original=None, drill=False, personal=False):
-    """Create a proposed enrollment only. Host approval and registration remain separate."""
+    """Bind an existing scope to its native inputs without submitting a Job."""
     from .score_binding import prepare_task
     task=prepare_task(task)
     root=task.parent
@@ -758,6 +910,17 @@ def prepare(task, output, *, peer=None, original=None, drill=False, personal=Fal
     paper,case,op=lc.identity(plan)
     folder=root/".paper2simu-science"/wf.digest([paper,case])[:24]
     build=folder/"build.json"
+    if personal and not build.exists() and not Path(output).exists():
+        from . import fyp_managed as queue
+        register_file=queue.register(root)
+        frozen=wf.read(register_file)
+        selected=frozen["cases"].get(root.name,{})
+        require(not original and frozen.get("governance")=="personal-v1" and
+                selected.get("admission")=="first-managed-v1" and selected["task"]==task.name
+                and not (folder/"submitted.json").exists(), "fresh personal task required")
+        queue.validate(register_file,frozen)
+        # Record the existing recipe/case. No execution, approval or timer side effect.
+        wf.run(task,execute=False,built=True)
     paths=[task,source,build,folder/wf.read(build)["artifact"]]
     paths.extend(root/doc[k] for k in ("paper_file","template","calibration_plan") if doc.get(k))
     cfg=dict(host=socket.gethostname(),sid=account(),operation_id=doc.get("operation_id",op),paper=paper,case_id=case,
@@ -802,10 +965,15 @@ def prepare(task, output, *, peer=None, original=None, drill=False, personal=Fal
     file=Path(output).resolve()
     require(not file.is_relative_to(root),"WRONG_ROOT")
     import json
-    with file.open("x",encoding="utf8") as out:
-        json.dump(cfg,out,indent=2)
+    require(not Path(output).is_symlink(),"unsafe host profile")
+    if not file.exists():
+        with file.open("x",encoding="utf8") as out:
+            json.dump(cfg,out,indent=2)
+    elif file.read_bytes()!=json.dumps(cfg,indent=2).replace("\n",os.linesep).encode("utf8"):
+        raise ValueError("changed personal profile or inputs" if personal else "changed profile or inputs")
     key=sha(file)
-    with enrolled(file,key,cfg["operation_id"]):
+    with enrolled(file,key,cfg["operation_id"]) as owner:
+        require(owner.cfg==cfg,"changed profile scope")
         return key
 
 

@@ -76,16 +76,23 @@ def read_from(plan,row,observed):
         spec=plan["signals"][key]
         require(text_fields(spec,"source","selection","window","unit","expression") and spec["unit"]==unit,
                 "missing selection, time window or unit mismatch: "+key)
+        missing=[]
         for field in ("dataset","solution","version"):
-            require(spec.get(field,plan[field])==plan[field],"signal belongs to a different "+field)
+            if row["solver"]=="comsol" and not text_fields(plan,field):
+                missing.append(field)
+            else:
+                require(spec.get(field,plan[field])==plan[field],"signal belongs to a different "+field)
         rb=row["readback"]
         if row["solver"]=="comsol":
             from .comsol_java import consistent
             pair=rb["quantities"][key]
             require(pair.get("unit",unit)==unit,"native unit mismatch")
             value=si.number(pair["reopened"])
-            observed[key]=dict(spec,computed=si.number(pair["computed"]),reopened=value)
-            require(consistent(observed[key]["computed"],value),"inconsistent independently reopened signal")
+            computed=si.number(pair["computed"])
+            require(consistent(computed,value),"inconsistent independently reopened signal")
+            observed[key]=dict(spec,computed=computed,reopened=value)
+            if missing:
+                observed[key]["missing_context"]=missing
         elif row["solver"]=="fluent":
             if "native_report" in spec:
                 # Fluent flux reports can be positive INTO the control volume.
@@ -114,6 +121,31 @@ def condition(out,spec,read,build,name,solver=None):
     role=spec["role"]
     out.update(role=role,unit=spec["unit"])
     require(role in ("response","input","realization"),"unknown condition role")
+    if spec.get("kind") in ("equilibrium_wall","resistance"):
+        require(role=="realization","compare an independent implementation readback")
+        key=spec["quantity"]
+        if spec["kind"]=="equilibrium_wall":
+            units={"shear":"Pa","epsilon":"m^2/s^3","thermal_resistance":"m^2*K/W"}
+            require(text_fields(spec,"wall_basis","attachment_basis"),"justify the local wall treatment")
+            inputs=dict(distance="m",k="m^2/s^2",rho="kg/m^3",mu="Pa*s",speed="m/s",
+                        cmu="1",kappa="1",E="1")
+            if key=="thermal_resistance":
+                inputs.update(cp="J/(kg*K)",conductivity="W/(m*K)",prt="1")
+            values={k:read(spec[k],unit) for k,unit in inputs.items()}
+            forward=read(spec["signed_shear"],"Pa")>0
+            expected=si.equilibrium_wall(**values,attached=spec.get("attached") is True and forward,
+                                         composite=spec.get("wall_method")=="rng-composite")
+        else:
+            units={"unit_k_w":"K/W","system_k_w":"K/W"}
+            require(text_fields(spec,"power_basis"),"resolve the measured power scope")
+            expected=si.resistance(peak_k=read(spec["peak"],"K"),inlet_k=read(spec["inlet"],"K"),
+                power_w=read(spec["power"],"W"),equivalent_units=spec.get("equivalent_units"))
+        out["diagnostics"]=expected
+        require(out["unit"]==units[key] and key in expected,expected.get("missing","unresolved units or scope"))
+        actual=read(spec["observed"],out["unit"])
+        out.update(actual=actual,expected=expected[key],delta=actual-expected[key])
+        decision(out,spec,out["delta"])
+        return
     if spec.get("kind")=="bulk_re":
         require(spec.get("definition")=="constant_property_bulk","supply the problem-specific Reynolds definition")
         require(out["unit"]=="1","dimensionless Reynolds number required")
@@ -370,8 +402,10 @@ def assess(doc,row,events,scores,history=()):
             gaps.append("missing original terminal, Job or plan digest")
         if row["solver"]=="comsol" and not row.get("independent_sha256"):
             gaps.append("independent reader receipt missing")
-        if not text_fields(plan,"regime","review","dataset","solution","version","solver_criterion"):
+        context=("regime","review","dataset","solution","version","solver_criterion")
+        if not text_fields(plan,*context):
             gaps.append("bind regime, source version, independent review, solution, dataset and solver criterion")
+            result["missing_context"]=[key for key in context if not text_fields(plan,key)]
         if result["native"]["warnings"]:
             gaps.append("review native warnings")
         result["context"]={k:plan.get(k) for k in ("regime","review","dataset","solution","version")}
@@ -411,6 +445,8 @@ def assess(doc,row,events,scores,history=()):
         def check(name,spec,fn,*args):
             item=checks[name]=dict(status=UNKNOWN,basis=spec)
             try:
+                if fn is condition and spec.get("kind")=="equilibrium_wall":
+                    spec=dict(spec,wall_method=wall_method if row["solver"]=="comsol" else None)
                 fn(item,spec,*args)
                 if item["status"] in (SUPPORTED,CONFLICT):
                     rule=spec["budget"]
@@ -437,6 +473,73 @@ def assess(doc,row,events,scores,history=()):
                                      "and their common reference.")
                 gaps.append(name+": "+reason)
 
+        wall_method=(plan.get("wall_model") or {}).get("method")
+        if wall_method in ("rng-equilibrium","rng-composite") and row["solver"]=="comsol":
+            from . import rng_native
+            from .clinic_approval import sha
+            from pathlib import Path
+            recipe=Path(row["folder"])/"NativeRecipe.java"
+            try:
+                require(sha(recipe)==asset,"changed native wall recipe")
+                params=rng_native.check_scope(doc,recipe,read=read)
+            except OSError as exc:
+                raise ValueError("missing native wall recipe") from exc
+            if {"flow_seed","log_transport","flow_search"}.intersection(params):
+                from .rng_observations import diagnostics
+                probes=result["probe_diagnostics"]=diagnostics(row)
+                if probes["warnings"]:
+                    native=result["native"]
+                    if not native["warnings"]:
+                        gaps.append("review native warnings")
+                    native["warnings"]=[*native["warnings"],*probes["warnings"]]
+                    native["needs_review"]=True
+            result["wall_gaps"]=rng_native.applicability(rb["quantities"],params)
+            if "first_flow" in params or "flow_search" in params:
+                from .rng_newton import flow_readback
+                try:
+                    search="flow_search" in params
+                    result["flow_update"]=flow_readback(row,params["flow_search" if search else "first_flow"],
+                                                       search=search)
+                    if not result["flow_update"]["matched"]:
+                        gaps.append("actual flow damping exceeds the reviewed ceiling" if search else
+                                    "actual flow damping differs from the reviewed first-only change")
+                except (ValueError,KeyError,OSError,TypeError) as exc:
+                    gaps.append("unverified flow damping: "+str(exc))
+            if "postProbe" in params:
+                from .rng_post import assess as inspect_post
+                result["post"]=inspect_post(params,rb["quantities"])
+                result["wall_gaps"].extend(result["post"]["gaps"])
+            if "epsilonInlet" in params:
+                result["epsilon_flux_residual_m5_s4"]=(
+                    rb["quantities"]["epsFlux"]["reopened"]-rb["quantities"]["epsFeed"]["reopened"])
+            checks["wall/validity"]=dict(status=UNKNOWN if result["wall_gaps"] else "OBSERVED",
+                basis=plan["wall_model"],missing=result["wall_gaps"])
+            gaps.extend(result["wall_gaps"])
+        # Preserve the independent pairs without certifying a check from an unbound
+        # report. Continue identifying gaps and distinct numerical experiments.
+        if row["solver"]=="comsol" and not text_fields(plan,"dataset","solution","version"):
+            for key,spec in plan.get("signals",{}).items():
+                try:
+                    read(key,spec["unit"])
+                except ERRORS as exc:
+                    gaps.append("unverified signal "+key+": "+str(exc))
+            def read(key,unit):
+                raise ValueError("unbound dataset, solution or version for "+key)
+        if uses_held_out(doc):
+            from .rng_closure import held_out, implementation
+            from .clinic_approval import sha
+            from pathlib import Path
+            recipe=Path(row["folder"])/"NativeRecipe.java"
+            try:
+                require(row["solver"]=="comsol" and sha(recipe)==asset,"changed closure recipe")
+                held_out(doc,implementation(recipe.read_text(encoding="utf-8-sig")))
+            except OSError as exc:
+                raise ValueError("missing native benchmark recipe") from exc
+            def compare(out,test,key):
+                value=read(key,test["unit"])
+                accuracy(out,test,key,test["unit"],[dict(values={key:value})])
+            for key,spec in plan["held_out"].items():
+                check("held_out/"+key,spec,compare,key)
         conditions=plan.get("conditions",{})
         if not conditions or not any(c.get("role")=="input" for c in conditions.values()):
             gaps.append("verify a prescribed setting, reviewed recipe and actual field")
@@ -557,6 +660,15 @@ def assess(doc,row,events,scores,history=()):
         gaps.append("missing verification evidence: "+str(exc))
     result["next_action"]=("Check saved fields and source definitions first. "+gaps[0]) if gaps else "Compare frozen paper scores"
     return result
+
+
+def uses_held_out(doc):
+    routes=doc.get("rng_routes",{})
+    ref=routes.get("comsol-equations",{}).get("benchmark")
+    if ref=={"mode":"held-out"}:
+        from .rng_closure import choose
+        return choose(routes)=="comsol-equations"
+    return False
 
 
 def supported(report):
@@ -845,6 +957,7 @@ def archive_matches(doc,base,rows,verification):
         key=wf.digest(list(local_cases.identity(base)[:2]))[:24]
         pin=wf.read(root/".paper2simu-science"/key/"submitted.json")
         if (wf.digest(pin)!=base["science_snapshot_sha256"] or pin["metrics"]!=doc["metrics"]
+                or ("rng_sources" in pin and pin["rng_sources"]!=wf.digest(doc.get("rng_routes")))
                 or pin["verification_sha256"]!=wf.digest(doc["numerical_verification"])):
             return False
         out=dict(history=[],best=None)

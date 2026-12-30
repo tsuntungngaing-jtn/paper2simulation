@@ -211,10 +211,19 @@ def respond(root,doc,folder,outcome_report,note,out,point,method,contract,until,
                     actual=latest.get("residuals"),decision=latest.get("decision"),
                     action="Check the previous prediction against actual observations, if available.")
         new_key=wf.digest([contract,note["asset"],note["submission_ns"],request])
-        if replay and not (folder/("agent-"+new_key+".json")).exists():
+        from .assumption_search import feedback
+        reviewed_key=wf.digest([contract,note["asset"],note["submission_ns"],dict(request,feedback=feedback(rows))])
+        if replay and not any((folder/("agent-"+k+".json")).exists() for k in (new_key,reviewed_key)):
             study=False
         else:
             data,key=request,new_key
+    # Preserve the exact packet when resuming an older recorded decision.
+    from .assumption_search import feedback
+    enriched=dict(data,feedback=feedback(rows))
+    enriched_key=wf.digest([contract,note["asset"],note["submission_ns"],enriched])
+    if (folder/("agent-"+enriched_key+".json")).exists() or (
+            not replay and not (folder/("agent-"+key+".json")).exists()):
+        data,key=enriched,enriched_key
     cache = folder/("agent-"+key+".json")
     legacy=replay and not cache.exists() and (folder/("agent-"+old_key+".json")).is_file()
     if legacy:

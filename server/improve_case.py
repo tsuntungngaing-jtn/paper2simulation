@@ -133,6 +133,8 @@ def run(path, execute=False, *, supplement=None):
         protect(path.parent)
     source_doc = wf.read(path)
     doc = dict(source_doc)
+    from .managed_job import binding as live_owner
+    rng_review=getattr(live_owner.get(),"rng_review",None)
     cfg = doc.get("improvement", {})
     if supplement is not None:
         from .supplement import Evidence
@@ -169,6 +171,10 @@ def run(path, execute=False, *, supplement=None):
                 out["review_error"]=str(exc)
         from .next_review import attach
         attach(folder,source_doc,report,out,execute)
+        if rng_review and state!="REQUESTED":
+            # Keep the pre-trial judgment distinct from the post-trial diagnosis.
+            out.setdefault("research_summary",dict(reviewed=True,review=rng_review["key"],
+                candidate=rng_review["request"]["candidate"],**rng_review["reply"]))
         data = wf.encode(out)
         journal = folder / "improvements"
         journal.mkdir(exist_ok=True)
@@ -178,7 +184,10 @@ def run(path, execute=False, *, supplement=None):
         if out.get('history'):
             try:
                 from scripts.round_pdf import render
-                target = journal / (wf.digest(out) + '.pdf')
+                # The companion .audit.json can exceed MAX_PATH before the PDF does.
+                stem = wf.digest(out)
+                audit = revision_assets.record_path(journal / (stem + '.audit.json'))
+                target = audit.with_name(stem + '.pdf')
                 if not target.exists():
                     render(folder / 'improvement.json', target)
             except Exception as exc:
@@ -194,7 +203,7 @@ def run(path, execute=False, *, supplement=None):
         return finish("DIAGNOSE",reason="Incomplete transient solution; preserve fields and diagnose numerics",
                       actions=report["numerical_first"],time_history=report.get("time_history",[]),
                       last_partial=report.get("last_partial"))
-    auto = (report.get("binding",{}).get("repair_source") and cfg
+    auto = rng_review or (report.get("binding",{}).get("repair_source") and cfg
             and not cfg.get("prepared") and not doc.get("calibration_plan"))
     schemes=trial_policy.enabled(doc) and cfg.get("response_schemes") and "numerical_verification" in doc
     if (cfg.get("corrections") or auto or schemes) and report["verdict"] in ("FAILED","REVIEW"):
@@ -247,7 +256,7 @@ def run(path, execute=False, *, supplement=None):
             ac.reservation(plan)
     if auto_channel:
         from . import channel_revision
-    limit = cfg.get("max_revisions")
+    limit = cfg.get("max_revisions","until_deadline" if trial_policy.enabled(doc) else None)
     if limit != "until_deadline" and (type(limit) is not int or limit < 0):
         return finish("REVISION_SCOPE_UNSPECIFIED")
     fit = None
@@ -358,16 +367,10 @@ def run(path, execute=False, *, supplement=None):
             trial["analysis"]=expected
             trial["observed"]=ac.compare(trial,expected)
             out.pop("next_analysis",None)
-        better = not error and search.retain(out["best"], trial)
-        trial["decision"] = "INVALID" if error else "KEEP" if better else trial.get("decision","REVERT")
-        if error:
-            trial["reason"] = error
-        if better:
-            out["best"] = trial
+        search.observe(out,trial,error)
         estimate = max(estimate, row["finished_ns"] - row.get("started_ns", first))
-        trial["selected_after"] = out["best"]["asset"] if out["best"] else None
         if len(out["history"])>len(rows) and supported(trial) and not error and all(s["status"] == "PASS" for s in trial["scores"].values()):
-            return finish("CONDITIONAL_PASS" if row is not base else "PASS")
+            return finish("CONDITIONAL_PASS" if row is not base or "rng_route" in report.get("binding", {}) else "PASS")
         index = len(out["history"]) - 1
         if index < len(rows):
             row = rows[index]
@@ -413,7 +416,7 @@ def run(path, execute=False, *, supplement=None):
                     return finish("BUILD_REQUIRED", proposal=point, method=method)
                 if dynamic and execute:
                     req=doc["revision"]
-                    if not managed_job.stop_path(root,req["stop_receipt"]).is_file():
+                    if not managed_job.stop_ready(root,req,base):
                         return finish("STOP_RECEIPT_UNAVAILABLE")
                     ac.clock(base)
                     until=min(end,time.time_ns()+base["watch_end_tick"]-time.perf_counter_ns())
@@ -457,7 +460,7 @@ def run(path, execute=False, *, supplement=None):
             return finish("NO_REVISION_AUTHORITY")
         if req.get("parent_sha256", parent) != parent or req.get("input_sha256"):
             return finish("SPECIFIC_REVISION_ONLY")
-        if not req.get("stop_receipt") or not managed_job.stop_path(root,req["stop_receipt"]).is_file():
+        if not managed_job.stop_ready(root,req,base):
             return finish("STOP_RECEIPT_UNAVAILABLE", proposal=point)
         if (
             wf.read(path) != source_doc

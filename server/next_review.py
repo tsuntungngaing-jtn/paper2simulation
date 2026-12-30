@@ -6,7 +6,7 @@ import time
 
 from . import managed_job, trial_policy
 from . import science_workflow as wf
-from .revision_assets import immutable
+from .revision_assets import immutable, record_path
 
 STOPS={"NO_BOUND_TRIAL","NO_BOUNDED_ASSUMPTIONS","DIAGNOSE","INSUFFICIENT_TIME",
        "BUDGET_EXHAUSTED","PREPARED_EXHAUSTED","EXHAUSTED","NO_FURTHER_SUPPORTED_CONTROL",
@@ -256,6 +256,17 @@ def dispatch(packet,doc,*,proposal=None,save_proposal=None):
                      "independent numerical mechanism, predict the response and specify a falsifier. "
                      "Distinguish implementation, solver, spatial, boundary and extraction errors. "
                      "Never infer a physical fit or permission from missing numerical evidence.")
+            if packet["numerical_followup"].get("saved_rng"):
+                prompt+=(" Review saved_rng against verification.observations and probe_diagnostics. "
+                         "Distinguish outer probe warnings from a failed residual. Check measurement planes, "
+                         "control volumes and power normalization before inferring a model error. Specify a "
+                         "single-factor numerical contrast, what stays fixed, expected effects on the reopened "
+                         "quantities and what would refute it. Respect prior vetoes and the original deadline.")
+                if "field_evidence" in packet["numerical_followup"]["saved_rng"]:
+                    prompt+=(" Compare the additional final-field observations with the original gaps. "
+                             "Separate body and extension balances, interface jump and power normalization. "
+                             "Do not infer earlier iterates, a frozen criterion, independent discrete convergence "
+                             "or permission to run from this supplement.")
             if "scheme_diagnostic" in packet["numerical_followup"]:
                 prompt+=(" Compare the measured parent transport orders to the observed trial responses. "
                          "If justified, specify one untested single-equation contrast, fixed mesh, target, "
@@ -298,7 +309,7 @@ def dispatch(packet,doc,*,proposal=None,save_proposal=None):
 
 
 def _resume(folder,key,packet,doc):
-    cache=folder/("next-review-proposal-"+key+".json")
+    cache=record_path(folder/("next-review-proposal-"+key+".json"))
     proposal=None
     if cache.exists():
         saved=wf.read(cache)
@@ -351,6 +362,11 @@ def attach(folder,doc,report,out,execute):
     if series or cfg.get("visual_review") is True:
         packet["discovery"]=out.get("research_summary")
     if execute and packet["remaining_s"]>0 and out.get("history") and managed_job.binding.get():
+        if "numerical_followup" in packet and "probe_diagnostics" in packet.get("verification",{}):
+            from .rng_observations import saved as saved_rng
+            supplement=saved_rng(folder,doc,report,out["history"][-1],packet)
+            if supplement:
+                packet["numerical_followup"]["saved_rng"]=supplement
         from .saved_face_review import collect
         saved=collect(folder,doc,report,out["history"])
         if saved:
@@ -365,18 +381,18 @@ def attach(folder,doc,report,out,execute):
                 if any(str(packet["reason"]).endswith("missing local condition or branch: "+k) for k in observed):
                     out["reason"]=packet["reason"]=packet["checks"][0]["action"]
     key=wf.digest({k:v for k,v in packet.items() if k!="remaining_s"})
-    request=folder/("next-review-"+key+".json")
+    request=record_path(folder/("next-review-"+key+".json"))
     if not request.exists():
         immutable(request,wf.encode(packet).encode())
     elif wf.digest({k:v for k,v in wf.read(request).items() if k!="remaining_s"})!=key:
         raise ValueError("changed next review")
-    answer=folder/("next-review-answer-"+key+".json")
+    answer=record_path(folder/("next-review-answer-"+key+".json"))
     if out.get("research_summary") and "saved_fields" not in packet and "numerical_followup" not in packet and not ((series or (doc.get("controls") and
             cfg.get("pivot_strategy")=="physics-discovery-v1")) and out["state"]=="NO_BOUND_TRIAL"):
         summary=out["research_summary"]
         packet["research"]=dict(state="NO_SUPPORTED_CHANGE" if summary.get("reviewed") is False else "REVIEWED",**summary)
     elif (execute and packet["state"]!="EXPIRED" and packet["remaining_s"]>0 and trial_policy.enabled(doc)
-            and doc.get("revision",{}).get("authorized") is True
+            and managed_job.revision(doc).get("authorized") is True
             and report.get("binding",{}).get("trial_policy_sha256")==wf.digest(cfg)
             and cfg.get("research_agent") is not False
             and (cfg.get("research_agent") is True or managed_job.binding.get() or report.get("r4_plan"))):
@@ -438,6 +454,17 @@ def sealed_history(task):
                 method="recorded revision",events=round_events.describe(row),scores={},point={},
                 finished_ns=row["finished_ns"],elapsed_s=(row["finished_ns"]-row["revision_submit_ns"])/1e9,
                 selected_after=best["asset"] if best else None))
+            continue
+        if row is base and row["state"]=="FAILED" and row["solver"]=="comsol":
+            from .rng_recovery import evidence
+            if row.get("revision_of"):
+                raise ValueError("unverified failure")
+            _,logs=evidence(row)
+            history.append(dict(asset=row["input_sha256"],decision="INVALID",
+                reason="RNG_NEWTON_LIMIT" if "newton" in logs else "RNG_SOURCE_ASSEMBLY",
+                method="baseline",events=round_events.describe(row),scores={},point={},
+                finished_ns=row["finished_ns"],elapsed_s=(row["finished_ns"]-row["first_submit_ns"])/1e9,
+                selected_after=None))
             continue
         if row["state"]!="CLOSED" or row["exit_code"]!=0:
             raise ValueError("unverified history")

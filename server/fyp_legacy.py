@@ -23,7 +23,7 @@ def direct(path):
     return path
 
 
-def terminal(row, storage, timings, now, *, managed_failure=False):
+def terminal(row, storage, timings, now, *, managed_failure=False, verify_failed=False):
     folder = Path(row["folder"])
     require(folder.resolve(strict=True) == folder and folder.is_relative_to(storage), "foreign job folder")
     receipt = direct(folder / "terminal-c2.json")
@@ -59,11 +59,17 @@ def terminal(row, storage, timings, now, *, managed_failure=False):
     empty = row.get("empty_observed_ns")
     if empty is not None:
         require(type(empty) is int and start <= empty <= finish, "invalid empty observation")
-    if managed_failure and row["state"] == "FAILED":
-        require(now >= end and empty is not None and row.get("error")
+    if verify_failed:
+        # Inspect a sealed failure, without declaring it expired or granting a retry.
+        released = row.get("release_published_ns")
+        require(row["state"] == "FAILED" and row["solver"] == "comsol" and row.get("workflow_owner")
+                and row["exit_code"] != 0 and type(released) is int and empty is not None
+                and start <= released <= empty <= finish < end, "unverified failed release")
+    if (managed_failure or verify_failed) and row["state"] == "FAILED":
+        require((now >= end or verify_failed) and empty is not None and row.get("error")
                 and gr["reason"]=="DISARMED" and gr["terminated"] is None
                 and not row.get("stop_requested_ns"), "unresolved failed job")
-        state="FAILED_EXPIRED"
+        state="FAILED_EXPIRED" if now >= end else "FAILED_VERIFIED"
     elif row["state"] == "CLOSED":
         require(row["exit_code"] == 0 and finish <= end and gr["reason"] == "DISARMED"
                 and gr["terminated"] is None and not row.get("stop_requested_ns"), "unverified close")

@@ -16,6 +16,12 @@ For new 024 studies prepare the [numerical verification plan](../docs/numerical-
 
 Before freezing selection, map each review finding to the affected cases, paired controls and outputs. Check the original solver, closure, wall treatment and coefficients against enabled, authorized routes first. A same-name model alone does not establish equivalence. Keep substitutions explicitly conditional under the existing grant. For undisclosed values, use sourced bounds or an invariance derived from the governing equations. For example, under linear constant-property heat transfer with fixed flow and homogeneous losses, a unit-load temperature rise can determine thermal resistance. Absolute temperature still needs the load and reference temperature. Never infer inputs from scored outputs.
 
+For an authorized personal study, prepare the model and independent physics review before generating [local profiles](../docs/managed-workflow.md#before-release). Generate the profiles from the frozen selection and actual inputs. Never request the same user decision again for unchanged scope. Missing profiles do not block model design, recipe generation or offline review.
+
+For an RNG k–ε conversion, follow the [equation and benchmark procedure](../docs/rng-closure.md). Compare the COMSOL bulk equations against OpenFOAM. For supported rectangular channels, render the matching-surface recipe offline. Where host scope permits, inspect and reopen the unsolved tree with the existing host timeout. Check attachment, wall law and heat transfer separately. A reviewed conditional run can proceed without a separate benchmark. Record unresolved validation and honor any frozen reference. Never request future receipts before building or invent an extra task. Check authorized native OpenFOAM and Fluent routes even while custom validation is unresolved. Keep SST conditional and last. Preserve independent vetoes and the original license, ownership and time limits.
+
+For an inlet or near-wall veto on an RNG channel, [derive a conditional candidate](../docs/rng-closure.md#inlet-and-wall-repair) from the existing recipe and review. Compare its predicted flux, wall limits and local measurements with the original. Use the existing independent review for the changed physics. Never submit a vetoed recipe.
+
 Resolve source and dependency questions within the current scientific review. Advance the independently executable scope through the existing freeze and managed route when authorized. Preserve unresolved targets and their dependencies separately. Keep necessary physical controls and verifiable historical pairs together. Do not split a required joint measure, waive an applicable veto, trim a frozen case, change the denominator or present a reduced scope as a complete reproduction. Escalate only unresolved choices that affect the authorized scope or scientific validity.
 
 This is the canonical skill entrypoint. Root and ComsoFlent entries route here without additional acceptance policy. Preserve original attribution in NOTICE.md and LICENSE. This external agent harness is not an official solver product and does not install a Fluent connector.
@@ -151,6 +157,23 @@ Freeze paper inputs and comparison criteria, consult the installed version's man
 Do **not** activate those prompts merely by loading this skill for a non-reproduction execution job. Thresholds, paper matching, input ledger layers (`lock` / `tentative` / …), \(J=\max e_i/\tau\), trial matrix, conservation acceptance, grid studies and scientific claims belong to the packaged task prompts. No universal paper-error, residual, conservation or mesh-change threshold is built into this skill’s execution code. Optional checks calculate or collect evidence and judge only against the active task criteria.
 
 Older references describe optional validation/RSI workflows and historical policies. Reading an API reference does not activate its old acceptance gates. Use validation interfaces only when requested by the task. See [interface and migration notes](../docs/execution-acceptance-separation.md).
+
+### Continuing an existing solve
+
+Use the task’s current execution route. Leave standalone CLI tasks on the CLI.
+Reuse the original managed profile for reconnects. When a same-boot managed
+COMSOL or Fluent parent has a verified Job watchdog, use the ordinary correction
+path without an extra stop fixture or repeat consent for the same scope.
+Keep explicit denials, signed R4 scope, original clocks, and scientific vetoes.
+
+After each COMSOL or Fluent attempt, inspect the terminal log and the saved
+result. Use feedback to compare every target with the best valid run. For a
+failed solve, diagnose the latest numerical evidence before changing settings.
+Keep the best valid model available when a trial fails or regresses. Continue
+with a distinct supported change under the original deadline until every target
+passes. When evidence is missing or no supported change remains, report the
+specific gap and the last attempted change. Never score a failed solve.
+See [managed recovery](../docs/managed-workflow.md) for legacy and restart cases.
 
 ### Research Agent decisions for new authorized cases
 

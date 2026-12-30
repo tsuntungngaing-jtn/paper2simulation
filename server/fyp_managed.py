@@ -203,6 +203,13 @@ def observe(owner, rows):
                 owner.check(row,rows[0],terminal_only=True)
             else:
                 owner.check(row,rows[0])
+        elif ((row is rows[0] or (row is not rows[-1] and rows[0]["state"]=="FAILED"
+                                  and row.get("parent_binding")))
+              and row["state"]=="FAILED" and row["solver"]=="comsol"
+              and (row is not rows[-1] or time.time_ns()<row["deadline_ns"])):
+            # Verification permits review only. A retry still needs the original
+            # revision authority, an independent review and the writer transaction.
+            owner.check(row,rows[0])
         elif row["state"]=="TIMEOUT" or time.time_ns()>=row["deadline_ns"]:
             require(row is rows[-1], "job after failed or timed out release")
             owner.check_binding(row,rows[0])
@@ -210,6 +217,12 @@ def observe(owner, rows):
             settle_deadline(row)
             terminal(row,owner.root/".paper2simu-local",None,time.time_ns(),managed_failure=True)
             return "EXPIRED_UNMET"
+        elif (row is rows[-1] and row is not rows[0] and rows[0]["state"]=="FAILED"
+              and row["solver"]=="comsol" and row.get("parent_binding")):
+            # A failed numerical revision has no score. Preserve the diagnosis,
+            # without inferring that another trial is authorized.
+            owner.check_binding(row,rows[0])
+            terminal(row,owner.root/".paper2simu-local",None,time.time_ns(),verify_failed=True)
         else:
             raise ValueError("HOLD_RECOVER_NUMERICS: verify failed Job before recovery")
 
@@ -306,6 +319,17 @@ def dispatch(owner, run):
                 if verdict.get("improvement"):
                     result["native"]=dict(correction=verdict["improvement"])
                 return result
+            if not rows or retry_preparation:
+                routes=wf.read(owner.task).get("rng_routes",{})
+                ref=routes.get("comsol-equations",{}).get("benchmark")
+                if isinstance(ref,dict) and set(ref)=={"selected_case"}:
+                    from .rng_closure import preceding_reference, choose
+                    if choose(routes)=="comsol-equations":
+                        try:
+                            owner.rng_reference=preceding_reference(file.parent,cases,done,name,ref["selected_case"])
+                        except ValueError as exc:
+                            return dict(state="HOLD_PREPARATION",reason=str(exc),case_complete=False,
+                                        workflow_complete=False,scientific_pass=False)
             if not rows:
                 save(dict(action="RESERVED",complete=False,reserved=True))
                 db.execute("BEGIN IMMEDIATE")
@@ -350,7 +374,7 @@ def dispatch(owner, run):
 
 
 
-def prepare(selection, expected):
+def prepare(selection, expected, *, profiles=None, drill=False):
     """Compile the host-reviewed ordered selection without submitting or enrolling."""
     require(sha(direct(selection))==expected,"selection digest")
     spec=wf.read(selection)
@@ -367,9 +391,29 @@ def prepare(selection, expected):
     frozen.update(cases=cases,selection_sha256=expected)
     validate(file,frozen)
     # Preserve the exact authorized order. wf.encode sorts mapping keys.
-    with file.open("x",encoding="utf8") as stream:
-        json.dump(frozen,stream,indent=2,allow_nan=False)
-    return sha(file)
+    if profiles is not None:
+        require(frozen.get("governance")=="personal-v1" and
+                all(c.get("admission")=="first-managed-v1" for c in cases.values()),
+                "automatic profiles require a fresh personal selection")
+        profiles=Path(profiles).resolve()
+        require(not profiles.is_relative_to(parent), "keep host profiles outside the round")
+        profiles.mkdir(parents=True,exist_ok=True)
+    content=json.dumps(frozen,indent=2,allow_nan=False)
+    if file.exists():
+        require(direct(file).read_text(encoding="utf8")==content,"changed frozen selection")
+    else:
+        with file.open("x",encoding="utf8") as stream:
+            stream.write(content)
+    if profiles is None:
+        return sha(file)
+    from . import managed_workflow
+    pins=[]
+    for name,case in cases.items():
+        output=profiles/(name+".json")
+        require(not output.is_symlink(),"unsafe host profile")
+        pin=managed_workflow.prepare(parent/name/case["task"],output,personal=True,drill=drill)
+        pins.append([str(output),pin])
+    return pins
 
 
 if __name__=="__main__":
@@ -377,5 +421,10 @@ if __name__=="__main__":
     parser=argparse.ArgumentParser(description=prepare.__doc__)
     parser.add_argument("selection",type=Path)
     parser.add_argument("sha256")
+    parser.add_argument("--profiles",type=Path,help="Prepare all new personal cases without execution")
+    parser.add_argument("--drill",action="store_true",help="Include already authorized stop drills")
     args=parser.parse_args()
-    print(prepare(args.selection.absolute(),args.sha256))
+    if args.drill and not args.profiles:
+        parser.error("--drill requires --profiles")
+    result=prepare(args.selection.absolute(),args.sha256,profiles=args.profiles,drill=args.drill)
+    print(json.dumps(result) if args.profiles else result)

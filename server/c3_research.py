@@ -2,7 +2,7 @@
 import copy, hashlib, json, re, time
 from pathlib import Path
 from . import uncertainty_plan as r4, science_inputs as si, science_workflow as wf
-from .revision_assets import immutable
+from .revision_assets import immutable, record_path
 
 FIELDS="verdict quote reason alternative falsifier next_check query".split()
 SCHEMA=dict(type="object",additionalProperties=False,required=FIELDS,
@@ -45,22 +45,35 @@ def extracts(texts,issue,lead):
             ranked.append((-len(hits),i,text[max(0,j-400):j+900]))
     return [dict(page=i,text=t) for _,i,t in sorted(ranked)[:3]]
 
+def check_reply(reply,role):
+    if (not isinstance(reply,dict) or set(reply)!=set(FIELDS) or reply["verdict"] not in ("MATCH","HOLD")
+            or (role=="post" and reply["verdict"]!="HOLD")
+            or any(not isinstance(v,str) or len(v)>1800 or (k!="quote" and not v.strip()) for k,v in reply.items())):
+        raise ValueError("incomplete C3 review")
+
+
+def review_path(folder,role,key):
+    return record_path(folder/("c3-"+role+"-"+key+".json"))
+
+
 def consult(folder,payload,role,prompt,until,tick=None):
     key=wf.digest([role,payload,prompt,SCHEMA])
-    path=folder/("c3-"+role+"-"+key+".json")
+    path=review_path(folder,role,key)
     if path.exists():
         record=wf.read(path)
         if record.get("role")!=role or record.get("key")!=key or record.get("request")!=payload or record.get("sha")!=wf.digest(record["reply"]):
             raise ValueError("C3 changed research record")
+        if role=="rng-numerics":
+            check_reply(record["reply"],role)
         return record
     if until is not None and time.time_ns()>=until:raise TimeoutError("research deadline")
     start=time.time_ns()
     try:
         reply=r4.agent.consult(payload,until,prompt=prompt,schema=SCHEMA,
                               **({"watch_end_tick":tick} if tick is not None else {}))
-        if ((until is not None and time.time_ns()>=until) or (role=="post" and reply.get("verdict")!="HOLD") or set(reply)!=set(FIELDS) or reply["verdict"] not in ("MATCH","HOLD") or
-            any(not isinstance(v,str) or len(v)>1800 or (k!="quote" and not v.strip()) for k,v in reply.items())):
+        if until is not None and time.time_ns()>=until:
             raise ValueError("incomplete C3 review")
+        check_reply(reply,role)
     except Exception as exc:
         save(folder/("c3-error-"+str(start)+".json"),dict(key=key,role=role,error=str(exc),native_authority=False))
         raise
