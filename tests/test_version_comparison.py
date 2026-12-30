@@ -649,7 +649,7 @@ class Compare(unittest.TestCase):
                         build["settings"]["cold"]["locator"]=label+"/settings.json boundaries.velocity_inlet.feed.thermal.temperature"
                     if self._testMethodName.endswith("_reviewed_locators"):
                         from test_fluent_settings import frozen_review
-                        frozen_review(self.folder,doc,dict(parent=parent,solver=stamp))
+                        frozen_review(self.folder,doc,dict(parent=parent,solver=stamp),legacy=True)
                 if mixed:
                     from test_numerical_verification import criterion
                     p["equations"].append("momentum")

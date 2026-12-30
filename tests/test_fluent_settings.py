@@ -118,7 +118,7 @@ def limit_pair(root,axis="solver",fault=None):
     return owner,doc,history,h
 
 
-def frozen_review(root,doc,labels,fault=None):
+def frozen_review(root,doc,labels,fault=None,*,legacy=False):
     """The task cites the response. Only the request pins settings for each CAS."""
     plan=doc["numerical_verification"]
     assets={}
@@ -146,8 +146,46 @@ def frozen_review(root,doc,labels,fault=None):
     if fault=="cross-case": review["case_id"]="other"
     if fault=="operation": review["operation_id"]="other"
     if fault=="metrics": review["metrics"]={"temperature":{}}
+    if fault=="string": review["paper"]=doc["paper"]
+    if fault=="wrong-id": review["paper"]="other"
+    if legacy:
+        doc["target_figure"]="Fig 7"
+        review["case"]=review.pop("case_id")
+        review.pop("operation_id")
+        figures={}
+        for n in ("2","7"):
+            path=root/f"sample-Fig{n}-publisher.jpg"
+            path.write_bytes(("publisher "+n).encode())
+            figures[n]=cas.fr._hash(path)
+        metric,=doc["metrics"].values()
+        paper=review["paper"]=dict(text_sha256=doc["round_evidence"]["paper_sha256"],figures=figures,
+            figure=doc["target_figure"],inputs=doc["inputs"],reference=[300,metric["reference"]],
+            interpretation="Published data at the selected flow")
+        if fault=="inputs": paper["inputs"]={"different":1}
+        if fault=="reference": paper["reference"][1]+=1
+        if fault=="x": paper["reference"][0]=True
+        if fault=="target": paper["figure"]="Fig 3"
+        if fault=="unknown": paper["id"]=doc["paper"]
+        if fault=="text": paper["text_sha256"]="a"*64
+        if fault=="missing-text": del paper["text_sha256"]
+        if fault=="empty": paper["figures"]={}
+        if fault=="swap-figures": figures["2"],figures["7"]=figures["7"],figures["2"]
+        if fault=="figure-copy": (root/"other-Fig7-publisher.jpg").write_bytes(path.read_bytes())
+        if fault=="figure-drift": path.write_bytes(b"other")
+        if fault=="figure-missing": path.unlink()
     request.write_text(wf.encode(review))
     answer=dict(request=cas.fr._hash(request),decision=fault if fault in ("VETO","HOLD") else "ACCEPT")
+    if legacy:
+        answer=dict(request=answer["request"],review={k:dict(asset=h,decision="ACCEPT",reason="input review")
+                                                     for k,h in labels.items()})
+        result=answer["review"][child]
+        if fault=="wrong-asset": result["asset"]=labels[parent]
+        if fault=="no-asset": del answer["review"][child]
+        if fault=="ambiguous": answer["review"]["other"]=result
+        if fault=="wrong-response": answer["paper"]="other"
+        if fault=="HOLD": result["decision"]="HOLD"
+        if fault=="hold-detail": result["decision"]="HOLD_REVIEW"
+        if fault=="VETO": answer["review"][parent]["decision"]="VETO"
     if fault=="no-response": answer.pop("decision")
     if fault=="state": answer["state"]="HOLD"
     response.write_text(wf.encode(answer))
@@ -180,7 +218,7 @@ def frozen_review(root,doc,labels,fault=None):
 @pytest.mark.parametrize("fault",[None,"foreign-parent","foreign-child","swap","missing-tag","pin",
     "ambiguous-tag","conflict","cross-case","operation","metrics","VETO","HOLD","traversal","duplicate",
     "different","absent","missing","response","request","source","unsealed-task","drift","duplicate-key",
-    "child-veto","parent-hold","no-response","state","qoi","copies"])
+    "child-veto","parent-hold","no-response","state","qoi","copies","string","wrong-id"])
 def test_frozen_review_sources(tmp_path,fault):
     from server import managed_job
     owner,doc,history,h=limit_pair(tmp_path.resolve())
@@ -198,9 +236,42 @@ def test_frozen_review_sources(tmp_path,fault):
         pins={}
         allowed=nv.permitted(doc["numerical_verification"],h,item,history[-1]["verification"],
             history=history,prepared_metrics=doc["metrics"],input_pins=pins)
-        assert allowed is (fault is None)
+        assert allowed is (fault in (None,"string"))
         paths=[request,response,*(owner.root/t/"settings.json" for t in labels)]
         assert pins==({h:{p:cas.fr._hash(p) for p in paths}} if allowed else {})
+    finally:
+        managed_job.binding.reset(token)
+
+
+@pytest.mark.parametrize("fault",[None,"cross-case","metrics","inputs","target","reference","x","unknown",
+    "text","missing-text","artifact","paper-drift","empty","swap-figures","figure-copy","figure-drift",
+    "figure-missing","wrong-asset","no-asset","ambiguous","wrong-response","HOLD","hold-detail","VETO","source",
+    "request","response","different","cas-drift","task-drift"])
+def test_legacy_paper_review(tmp_path,fault):
+    from server import managed_job
+    owner,doc,history,h=limit_pair(tmp_path.resolve())
+    path=owner.root/"paper.txt"
+    path.write_bytes(b"frozen source")
+    stamp=cas.fr._hash(path)
+    doc.update(paper="sample",paper_file=path.name,case_id="channel-300",operation_id="op-300",
+        inputs={"flow":300},round_evidence=dict(paper_sha256=stamp),metrics=dict(bulk=dict(reference=.2)))
+    owner.identity=wf.local_cases.identity(doc)
+    labels=dict(original=owner.asset_hash,change=h)
+    request,response=frozen_review(owner.root,doc,labels,fault,legacy=True)
+    owner.task.write_text(wf.encode(doc))
+    owner.cfg["artifacts"]={owner.task.name:cas.fr._hash(owner.task),path.name:stamp}
+    if fault=="artifact": del owner.cfg["artifacts"][path.name]
+    if fault=="paper-drift": path.write_bytes(b"other")
+    if fault=="task-drift": owner.task.write_bytes(owner.task.read_bytes()+b" ")
+    if fault=="cas-drift": (owner.root/"change.cas.h5").write_bytes(b"other")
+    item,=doc["improvement"]["corrections"]
+    token=managed_job.binding.set(owner)
+    try:
+        pins={}
+        assert nv.permitted(doc["numerical_verification"],h,item,history[-1]["verification"],
+            history=history,prepared_metrics=doc["metrics"],input_pins=pins) is (fault is None)
+        files=[request,response,*owner.root.glob("*.jpg"),*(owner.root/t/"settings.json" for t in labels)]
+        assert pins==({h:{p:cas.fr._hash(p) for p in files}} if fault is None else {})
     finally:
         managed_job.binding.reset(token)
 

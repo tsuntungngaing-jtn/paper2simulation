@@ -869,7 +869,8 @@ def run(path, report, folder, doc, out, finish, execute):
                 locks.enter_context(lock_input(root/item["case"]))
             # Keep the exact sources used for this numerical review through release.
             for source,pin in input_pins.get(target,{}).items():
-                locks.enter_context(lock_input(checked_file(source,".json",pin)))
+                suffix=".jpg" if source.name.lower().endswith("-publisher.jpg") else ".json"
+                locks.enter_context(lock_input(checked_file(source,suffix,pin)))
                 require(local.fr._hash(source)==pin,"changed prepared settings")
             receipt = case_revision.run(sibling,True,task,
                 correction=guard,contract=contract)

@@ -98,6 +98,46 @@ def _reference(text):
     return unique(re.findall(r"(?<![\w.:/\\-])response-([0-9a-f]{16})\.json\s+SHA256\s+([0-9a-f]{64})(?!\w)",text))
 
 
+def _paper_sources(owner,doc,review):
+    """A legacy request cites the enrolled text and publisher figures in place of the ID."""
+    from . import science_workflow as wf
+    from .native_artifact import checked_file
+    paper=review["paper"]
+    if (set(paper)!={"text_sha256","figure","figures","inputs","reference","interpretation"}
+            or not isinstance(doc["paper"],str) or not doc["paper"].strip()
+            or review["case"]!=doc["case_id"] or wf.digest(review["metrics"])!=wf.digest(doc["metrics"])
+            or not paper["inputs"] or wf.digest(paper["inputs"])!=wf.digest(doc["inputs"])
+            or not paper["figure"] or paper["figure"]!=doc["target_figure"]
+            or not isinstance(paper["interpretation"],str) or not paper["interpretation"].strip()
+            or not isinstance(paper["figures"],dict) or not paper["figures"]):
+        raise ValueError("different reviewed paper evidence")
+    # The abscissa belongs to the cited case, not to the score. The request
+    # binds the full inputs and metrics independently of this plotted pair.
+    x,y=paper["reference"]
+    wf.number(x)
+    if wf.number(y)!=wf.number(unique(list(doc["metrics"].values()))["reference"]):
+        raise ValueError("different reviewed reference")
+    text=Path(doc["paper_file"])
+    stamp=paper["text_sha256"]
+    artifacts=owner.cfg["artifacts"]
+    if (text.anchor or ".." in text.parts or stamp!=doc["round_evidence"]["paper_sha256"]
+            or unique([v for k,v in artifacts.items() if Path(k)==text])!=stamp
+            or fr._hash(checked_file(owner.root/text,".txt",stamp))!=stamp):
+        raise ValueError("different reviewed text")
+    # The enrolled text is already locked. Hold the separately cited figures
+    # with the request and response when releasing a reviewed revision.
+    figures={}
+    for number,pin in paper["figures"].items():
+        if not re.fullmatch("[0-9]+",number):
+            raise ValueError("invalid reviewed figure")
+        path=unique(list(owner.root.rglob("*-Fig"+number+"-publisher.jpg")))
+        if (fr._hash(checked_file(path,".jpg",pin))!=pin
+                or any(owner.root/k==path and v!=pin for k,v in artifacts.items())):
+            raise ValueError("different reviewed figure")
+        figures[path]=pin
+    return figures
+
+
 def _review_pin(owner,doc,asset,relative,verified):
     """Follow the task's review references. A preflight answer conveys no release authority."""
     from . import science_workflow as wf
@@ -121,8 +161,22 @@ def _review_pin(owner,doc,asset,relative,verified):
         raise ValueError("different reviewed settings directory")
     if not doc["metrics"] or not (answer.keys()-{"request"}):
         raise ValueError("missing input review evidence")
-    for record in (review,answer,review["assets"][tag]):
+    records=[review,answer,review["assets"][tag]]
+    figures={}
+    legacy=isinstance(review.get("paper"),dict)
+    if legacy:
+        figures=_paper_sources(owner,doc,review)
+        result=answer["review"][tag]
+        if (result["asset"]!=asset or not isinstance(result["decision"],str)
+                or re.search(r"\b(?:VETO|HOLD|BLOCKED|REJECT|DENY)\b",result["decision"].upper().replace("_"," "))
+                or not isinstance(result["reason"],str) or not result["reason"].strip()
+                or sum(r["asset"]==asset for r in answer["review"].values())!=1):
+            raise ValueError("different reviewed asset")
+        records.append(result)
+    for record in records:
         for name in ("case_id","operation_id","experiment_id","paper","case","operation"):
+            if legacy and record is review and name=="paper":
+                continue
             field={"case":"case_id","operation":"operation_id"}.get(name,name)
             if name in record and record[name]!=doc.get(field,owner.plan.get(field)):
                 raise ValueError("different reviewed case")
@@ -134,6 +188,7 @@ def _review_pin(owner,doc,asset,relative,verified):
                 for k in ("decision","verdict","status","state") if k in record)):
             raise ValueError("input review withheld")
     if verified is not None:
+        verified.update(figures)
         verified.update({response:pin,request:answer["request"]})
     return review["assets"][tag]["settings"]
 
