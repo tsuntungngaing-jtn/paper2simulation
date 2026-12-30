@@ -118,12 +118,101 @@ def limit_pair(root,axis="solver",fault=None):
     return owner,doc,history,h
 
 
+def frozen_review(root,doc,labels,fault=None):
+    """The task cites the response. Only the request pins settings for each CAS."""
+    plan=doc["numerical_verification"]
+    assets={}
+    for name,h in labels.items():
+        path=root/name/"settings.json"
+        data=wf.read(path)
+        data.pop("case_sha")
+        path.write_text(wf.encode(data))
+        assets[name]=dict(asset=h,settings=cas.fr._hash(path))
+        plan["builds"][h]["discretization"]=dict(cells=10,fluid=8,builder="fixture")
+    parent,child=labels
+    assert assets[parent]["settings"]==assets[child]["settings"]
+    if fault=="foreign-parent": assets[parent]["asset"]="a"*64
+    if fault=="foreign-child": assets[child]["asset"]="b"*64
+    if fault=="swap": assets[parent],assets[child]=assets[child],assets[parent]
+    if fault=="missing-tag": del assets[child]
+    if fault=="pin": assets[child]["settings"]="d"*64
+    if fault=="child-veto": assets[child]["veto"]=True
+    if fault=="parent-hold": assets[parent]["hold"]=True
+    if fault=="ambiguous-tag": assets["other"]=assets[child]
+    if fault=="conflict": plan["builds"][labels[child]]["discretization"]["setup_digest"]="e"*64
+    request=root/"review-0123456789abcdef.json"
+    response=root/"response-0123456789abcdef.json"
+    review=dict(case_id=doc["case_id"],operation_id=doc["operation_id"],assets=assets,metrics=doc["metrics"])
+    if fault=="cross-case": review["case_id"]="other"
+    if fault=="operation": review["operation_id"]="other"
+    if fault=="metrics": review["metrics"]={"temperature":{}}
+    request.write_text(wf.encode(review))
+    answer=dict(request=cas.fr._hash(request),decision=fault if fault in ("VETO","HOLD") else "ACCEPT")
+    if fault=="no-response": answer.pop("decision")
+    if fault=="state": answer["state"]="HOLD"
+    response.write_text(wf.encode(answer))
+    if fault=="copies":
+        second=root/"copy"
+        second.mkdir()
+        (second/response.name).write_bytes(response.read_bytes())
+    ref="Reviewed in "+response.name+" SHA256 "+cas.fr._hash(response)+"."
+    plan["review"]="response-v1. "+ref
+    item,=[v for v in doc["improvement"]["corrections"] if v["sha256"]==labels[child]]
+    item["source"]+=" "+ref
+    proposal=plan["experiments"][labels[child]]
+    proposal["review"]=ref+" Verify independently after solving."
+    if fault=="traversal": plan["review"]=ref.replace("response-","../response-")
+    if fault=="duplicate": item["source"]+=" "+ref
+    if fault=="different": proposal["review"]=ref.replace("0123","1123")
+    if fault=="absent": proposal["review"]="generic review"
+    if fault=="qoi": proposal["qoi"]="other"
+    if fault=="duplicate-key":
+        response.write_text('{"request":"duplicate",'+wf.encode(answer)[1:])
+        repeated=ref.replace(ref.split()[-1][:-1],cas.fr._hash(response))
+        proposal["review"]=item["source"]=plan["review"]=repeated
+    if fault=="missing": request.unlink()
+    if fault=="response": response.write_bytes(response.read_bytes()+b" ")
+    if fault=="request": request.write_bytes(request.read_bytes()+b" ")
+    if fault=="source": (root/child/"settings.json").write_text("{}")
+    return request,response
+
+
+@pytest.mark.parametrize("fault",[None,"foreign-parent","foreign-child","swap","missing-tag","pin",
+    "ambiguous-tag","conflict","cross-case","operation","metrics","VETO","HOLD","traversal","duplicate",
+    "different","absent","missing","response","request","source","unsealed-task","drift","duplicate-key",
+    "child-veto","parent-hold","no-response","state","qoi","copies"])
+def test_frozen_review_sources(tmp_path,fault):
+    from server import managed_job
+    owner,doc,history,h=limit_pair(tmp_path.resolve())
+    doc.update(paper="sample",case_id="case",operation_id="op")
+    owner.identity=wf.local_cases.identity(doc)
+    labels=dict(original=owner.asset_hash,change=h)
+    request,response=frozen_review(owner.root,doc,labels,fault)
+    owner.task.write_text(wf.encode(doc))
+    owner.cfg["artifacts"][owner.task.name]=cas.fr._hash(owner.task)
+    if fault=="unsealed-task": owner.cfg["artifacts"].clear()
+    if fault=="drift": owner.task.write_bytes(owner.task.read_bytes()+b" ")
+    item,=doc["improvement"]["corrections"]
+    token=managed_job.binding.set(owner)
+    try:
+        pins={}
+        allowed=nv.permitted(doc["numerical_verification"],h,item,history[-1]["verification"],
+            history=history,prepared_metrics=doc["metrics"],input_pins=pins)
+        assert allowed is (fault is None)
+        paths=[request,response,*(owner.root/t/"settings.json" for t in labels)]
+        assert pins==({h:{p:cas.fr._hash(p) for p in paths}} if allowed else {})
+    finally:
+        managed_job.binding.reset(token)
+
+
 @pytest.mark.parametrize("fault",[None,"profile","inactive","native","case","reading","units","mode",
     "bool","missing-key","slot-unit","field","frozen","escape","unpinned","conflicting","grid","missing","drift","base","cas",
     "parent","owner","task","veto","no-binding"])
 def test_separate_limit_sources(tmp_path,fault):
     from server import managed_job,next_review
     owner,doc,history,h=limit_pair(tmp_path.resolve(),fault=fault)
+    doc["numerical_verification"]["review"]="response-v1 input verification"
+    owner.task.write_text(wf.encode(doc))
     if fault=="owner": owner.asset_hash=h
     if fault=="task": owner.task.write_text("{}")
     pin=wf.digest([doc,history])

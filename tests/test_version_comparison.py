@@ -109,7 +109,7 @@ class Compare(unittest.TestCase):
         (d/"paper.txt").write_text("Synthetic P008 drawing and table")
         asset = self.asset = d/("new.cas.h5" if self.fluent else "recipe.java")
         asset.write_bytes(b"fresh paper build "+exp.encode())
-        self.locators=self._testMethodName.endswith("_initial_limit_locators")
+        self.locators=self._testMethodName.endswith(("_initial_limit_locators","_reviewed_locators"))
         if self.locators:
             from test_fluent_settings import THREADS,write_settings_case
             write_settings_case(asset,THREADS,0)
@@ -321,6 +321,9 @@ class Compare(unittest.TestCase):
         self.initial_limit("ACCEPT")
 
     def test_numerical_external_initial_limit_locators(self):
+        self.initial_limit("ACCEPT")
+
+    def test_numerical_external_initial_limit_reviewed_locators(self):
         self.initial_limit("ACCEPT")
 
     def test_numerical_external_initial_limit_mixed(self):
@@ -644,6 +647,9 @@ class Compare(unittest.TestCase):
                         build=p["builds"][h]
                         build["discretization"]=dict(native=h,setup_digest=local.fr._hash(path))
                         build["settings"]["cold"]["locator"]=label+"/settings.json boundaries.velocity_inlet.feed.thermal.temperature"
+                    if self._testMethodName.endswith("_reviewed_locators"):
+                        from test_fluent_settings import frozen_review
+                        frozen_review(self.folder,doc,dict(parent=parent,solver=stamp))
                 if mixed:
                     from test_numerical_verification import criterion
                     p["equations"].append("momentum")

@@ -79,11 +79,68 @@ def read_case(path,stamp):
     return threads,zones,energy
 
 
-def _setting_source(owner,build,asset,path):
-    """Read the frozen build's own settings file, never a sibling's report."""
+def _pinned_json(path,pin):
     from hashlib import sha256
     from . import science_workflow as wf
     from .native_artifact import checked_file
+    raw=checked_file(path,".json",pin).read_bytes()
+    if sha256(raw).hexdigest()!=pin:
+        raise ValueError("changed settings source")
+    return wf.decode(raw.decode("utf-8-sig"))
+
+
+_RESPONSE=re.compile(r"response-[0-9a-f]{16}\.json")
+
+
+def _reference(text):
+    if len(_RESPONSE.findall(text))!=1:
+        raise ValueError("ambiguous input review")
+    return unique(re.findall(r"(?<![\w.:/\\-])response-([0-9a-f]{16})\.json\s+SHA256\s+([0-9a-f]{64})(?!\w)",text))
+
+
+def _review_pin(owner,doc,asset,relative,verified):
+    """Follow the task's review references. A preflight answer conveys no release authority."""
+    from . import science_workflow as wf
+    plan=doc["numerical_verification"]
+    key,pin=_reference(plan["review"])
+    if asset!=owner.asset_hash:
+        item=unique([v for v in doc["improvement"]["corrections"] if v["sha256"]==asset])
+        proposal=plan["experiments"][asset]
+        if (item["parent_sha256"]!=owner.asset_hash or proposal.get("veto") is not False
+                or proposal["qoi"] not in doc["metrics"]
+                or _reference(item["source"])!=(key,pin) or _reference(proposal["review"])!=(key,pin)):
+            raise ValueError("different candidate review")
+    # The citation is a basename. Never search outside this experiment or
+    # choose the first of several local copies.
+    response=unique(list(owner.root.rglob("response-"+key+".json")))
+    request=response.with_name("review-"+key+".json")
+    answer=_pinned_json(response,pin)
+    review=_pinned_json(request,answer["request"])
+    tag=unique([t for t,v in review["assets"].items() if v["asset"]==asset])
+    if relative.parts!=(tag,"settings.json"):
+        raise ValueError("different reviewed settings directory")
+    if not doc["metrics"] or not (answer.keys()-{"request"}):
+        raise ValueError("missing input review evidence")
+    for record in (review,answer,review["assets"][tag]):
+        for name in ("case_id","operation_id","experiment_id","paper","case","operation"):
+            field={"case":"case_id","operation":"operation_id"}.get(name,name)
+            if name in record and record[name]!=doc.get(field,owner.plan.get(field)):
+                raise ValueError("different reviewed case")
+        if (("metrics" in record and wf.digest(record["metrics"])!=wf.digest(doc["metrics"]))
+                or ("metrics_sha256" in record and record["metrics_sha256"]!=wf.digest(doc["metrics"]))):
+            raise ValueError("different reviewed metrics")
+        if (record.get("veto") or record.get("hold") or any(
+                str(record[k]).strip().upper() in ("","NONE","UNKNOWN","VETO","HOLD","BLOCKED","REJECT","DENY")
+                for k in ("decision","verdict","status","state") if k in record)):
+            raise ValueError("input review withheld")
+    if verified is not None:
+        verified.update({response:pin,request:answer["request"]})
+    return review["assets"][tag]["settings"]
+
+
+def _setting_source(owner,build,asset,path,verified=None):
+    """Read the frozen build's own settings file, never a sibling's report."""
+    from . import science_workflow as wf
     relative=Path(path)
     if relative.anchor or ".." in relative.parts or ":" in path:
         raise ValueError("nonlocal settings locator")
@@ -93,12 +150,17 @@ def _setting_source(owner,build,asset,path):
         raise ValueError("different build asset")
     if "setup_digest" in grid:
         pins.append(grid["setup_digest"])
+    doc=wf.read(owner.task)
+    plan=doc["numerical_verification"]
+    if _RESPONSE.search(plan.get("review","")):
+        task_pin=owner.cfg["artifacts"][owner.task.name]
+        if (_pinned_json(owner.task,task_pin)!=doc or owner.identity!=wf.local_cases.identity(doc)
+                or plan.get("veto") is not False or plan["builds"][asset]!=build):
+            raise ValueError("different frozen settings task")
+        pins.append(_review_pin(owner,doc,asset,relative,verified))
     if not pins or len(set(pins))!=1:
         raise ValueError("missing or conflicting settings digest")
-    raw=checked_file(owner.root/relative,".json",pins[0]).read_bytes()
-    if sha256(raw).hexdigest()!=pins[0]:
-        raise ValueError("changed settings source")
-    data=wf.decode(raw.decode("utf-8-sig"))
+    data=_pinned_json(owner.root/relative,pins[0])
     if data.get("case_sha",asset)!=asset:
         raise ValueError("different settings asset")
     return data,pins[0]
@@ -111,7 +173,7 @@ def same_inputs(plan,item,input_pins=None):
     parent,child=item["parent_sha256"],item["sha256"]
     inputs={k:v for k,v in plan.get("conditions",{}).items() if v.get("role")=="input"}
     a,b=(plan["builds"][h].get("settings",{}) for h in (parent,child))
-    if all(a.get(k) and a[k]==b.get(k) for k in inputs):
+    if all(a.get(k) and a[k]==b.get(k) for k in inputs) and not _RESPONSE.search(plan.get("review","")):
         return True
     owner=managed_job.binding.get()
     if (not owner or owner.asset_hash!=parent or owner.plan["solver"]!="fluent"
@@ -136,7 +198,7 @@ def same_inputs(plan,item,input_pins=None):
             slot=slots[name]
             source,field=slot["locator"].rsplit(" ",1)
             if source not in sources:
-                sources[source],pin=_setting_source(owner,plan["builds"][asset],asset,source)
+                sources[source],pin=_setting_source(owner,plan["builds"][asset],asset,source,verified)
                 verified[owner.root/source]=pin
             observed=sources[source]
             for key in field.split("."):
