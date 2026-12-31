@@ -109,7 +109,7 @@ def scalar(obs, spec, condition, flow):
 def collect(folder, doc, report, history):
     """Called only by next_review under the original host lock and managed binding."""
     from .managed_workflow import Enrollment, expired
-    from .numerical_verification import requirements
+    from .numerical_verification import prior_observation, requirements
     owner = managed_job.binding.get()
     if (not isinstance(owner, Enrollment) or owner.plan["solver"] != "fluent"
             or doc.get("analysis_type") == "transient"
@@ -117,7 +117,8 @@ def collect(folder, doc, report, history):
         return
     plan = doc.get("numerical_verification") or {}
     needed = FIELDS.intersection(requirements(doc).get("required_observations", ()))
-    verification = history[-1].get("verification") or {}
+    source = prior_observation(doc,history) or history[-1]
+    verification = source.get("verification") or {}
     if not needed or not any(verification.get("checks", {}).get("condition/"+key, {}).get("missing")
                              for key in needed):
         return

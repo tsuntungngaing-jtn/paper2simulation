@@ -92,12 +92,21 @@ def brief(doc,report,out):
                     actual_over_reference=actual/reference)
         except (TypeError,ValueError,KeyError,ArithmeticError):
             continue
+    from .numerical_verification import prior_observation
+    prior=prior_observation(doc,history)
     checks=[]
     def check(axis,action,falsifier):
         checks.append(dict(axis=axis,action=action,falsifier=falsifier))
     verification=last.get("verification") or report.get("verification") or {}
+    if prior:
+        check("numerics",verification["next_action"],
+              "Saving and reopening a capped trial cannot establish convergence.")
+        verification=prior["verification"]
+    start=len(checks)
     for gap in verification.get("gaps",[]):
-        check("numerics",gap,"Independent reopened evidence resolves this specific gap under the frozen budget.")
+        check("numerics",gap,"Saving and reopening a capped trial cannot establish convergence."
+              if not prior and events.get("termination")=="LIMIT_UNCONFIRMED" else
+              "Independent reopened evidence resolves this specific gap under the frozen budget.")
     if any(gap=="missing momentum balance" or (gap.startswith("balance/") and "momentum" in gap.lower())
            for gap in verification.get("gaps",[])):
         check("momentum","Recover the velocity vector and signed momentum flux on every control surface. "
@@ -108,6 +117,9 @@ def brief(doc,report,out):
         check("discretization","Compare the effective factor on each saved asset in the named series. "
               "Identify missing local mesh scales or solver settings and other simultaneous changes.",
               "Global cell counts or a change of scheme cannot isolate local spacing or bound total error.")
+    if prior:
+        for item in checks[start:]:
+            item["asset"]=prior["asset"]
     text=str(doc.get("metrics",{})).casefold()
     if re.search(r"pressure|delta_p|\bdp\b|压降|压差|darcy|friction|摩擦",text):
         check("flow","Compare signed inlet flux with whole-device flow times the documented domain fraction. Check symmetry before scaling.",
@@ -238,6 +250,10 @@ def dispatch(packet,doc,*,proposal=None,save_proposal=None):
             +("Propose one falsifiable next check using the observed rejection and saved evidence. Identify missing data."
               if role=="propose" else "Independently challenge the proposed check. Identify confounding and unsupported changes."))
         no_parent=bool(packet.get("trials") and packet["trials"][0].get("termination")=="LIMIT_UNCONFIRMED")
+        if packet.get("termination")=="LIMIT_UNCONFIRMED":
+            prompt+=(" Treat the capped trial only as convergence and cost evidence. "
+                     "Use earlier converged trials for saved-field checks on their own assets. "
+                     "Separate measured changes from uncertainty and never score or fit a capped trial.")
         if "untried" in packet:
             prompt+=(" The parent is unscored. Never substitute another response or infer a parent delta."
                      if no_parent else " Compare each reopened response with its common parent.")
@@ -362,7 +378,9 @@ def attach(folder,doc,report,out,execute):
             packet["saved_fields"]=saved
             latest=saved["jobs"][-1]
             observed=sorted(set(saved["required"]).difference(latest["unobserved"]))
-            if observed and latest["asset"]==out["history"][-1]["asset"]:
+            from .numerical_verification import prior_observation
+            prior=prior_observation(doc,out["history"])
+            if observed and latest["asset"]==(prior or out["history"][-1])["asset"]:
                 # Preserve the old verification and prior outcome. Direct the reviewer
                 # to what is missing now, without treating a measured port as a branch.
                 for check in packet["checks"]:
@@ -375,6 +393,8 @@ def attach(folder,doc,report,out,execute):
                     action="Review measured "+", ".join(observed)+" against frozen definitions. "
                            "Keep missing criteria and unresolved surfaces open.",
                     falsifier="A mismatched surface, unit or orientation invalidates the comparison."))
+                if prior:
+                    packet["checks"][0]["asset"]=prior["asset"]
                 if any(str(packet["reason"]).endswith("missing local condition or branch: "+k) for k in observed):
                     out["reason"]=packet["reason"]=packet["checks"][0]["action"]
     key=wf.digest({k:v for k,v in packet.items() if k!="remaining_s"})

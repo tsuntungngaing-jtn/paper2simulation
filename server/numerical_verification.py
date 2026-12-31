@@ -356,9 +356,16 @@ def assess(doc,row,events,scores,history=()):
     gaps=result["gaps"]
     try:
         require(row["state"]=="CLOSED" and row["exit_code"]==row["active_at_close"]==0
-                and row["submissions"]==1 and events["reopen"]=="VERIFIED" and events["save"]=="VERIFIED"
-                and events["termination"] in ("CONVERGED","SOLVER_RETURNED"),"verify original terminal and reopened solution")
+                and row["submissions"]==1 and events["reopen"]=="VERIFIED" and events["save"]=="VERIFIED",
+                "verify original terminal and reopened solution")
         rb=row["readback"]
+        if row["solver"]=="fluent" and events["termination"]=="LIMIT_UNCONFIRMED":
+            require(events.get("reopen_iterations")==rb.get("iteration_evidence")=="MEASURED_ZERO"
+                    and rb.get("additional_iterations")==0,"verify independent zero-step read")
+            gaps.append("LIMIT_UNCONFIRMED: Fluent reached the iteration limit without confirmed convergence.")
+            result["next_action"]=gaps[0]+" Review the iteration trace and stopping criteria. Exclude this trial from scoring and fitting."
+            return result
+        require(events["termination"] in ("CONVERGED","SOLVER_RETURNED"),"verify native termination")
         from .science_review import evaluate,score_limit
         result["paper_scores"]=evaluate(doc["metrics"],row)
         if result["paper_scores"]!=scores:
@@ -677,6 +684,39 @@ def _limited(trial, parent):
             and events.get("iteration_source")=="session-v1" and events.get("reopen_iterations")=="MEASURED_ZERO"
             and events.get("save")==events.get("reopen")=="VERIFIED"
             and job and origin and job[:5]==origin[:5] and job[-1]==trial["asset"])
+
+
+def prior_observation(doc,history):
+    """Look past audited Fluent limits for diagnosis only. Never transfer a sample or a verdict."""
+    if len(history)<2 or history[-1].get("reason")!="LIMIT_UNCONFIRMED":
+        return
+    from .science_workflow import digest
+    from .local_cases import identity
+    try:
+        origin=history[0]["events"]["job_key"]
+        if len(origin)!=8 or origin[4]!="fluent":
+            return
+        for trial in reversed(history):
+            if _limited(trial,history[0]):
+                continue
+            if trial is history[-1] or trial.get("reason") or trial["decision"] not in ("KEEP","VERIFY","REVERT"):
+                return
+            events=trial["events"]
+            evidence=trial["verification"]
+            binding=evidence["binding"]
+            job=events["job_key"]
+            sample=evidence["sample"]
+            if (len(job)==8 and job[:5]==origin[:5] and job==binding["job"] and binding["terminal"]
+                    and binding["identity"]==list(identity(doc)) and binding["solver"]=="fluent"
+                    and binding["verification"]==digest(doc["numerical_verification"])
+                    and sample["binding"]==binding and sample["asset"]==job[-1]==trial["asset"]==evidence["asset"]
+                    and events["termination"]==evidence["termination"]=="CONVERGED"
+                    and events["save"]==events["reopen"]==evidence["reopen"]=="VERIFIED"
+                    and events["reopen_iterations"]=="MEASURED_ZERO"):
+                return trial
+            return
+    except ERRORS:
+        return
 
 
 def sibling_gap(plan,stamp,item,history):

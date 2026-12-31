@@ -8,6 +8,100 @@ from server import next_review as nr, research_agent, campaign, science_workflow
 from server.trial_policy import VERSION,continuation
 
 
+@pytest.mark.parametrize("fault",[None,"foreign","wrong-plan","missing-reopen","unknown-count","invalid-sample"])
+def test_limit_preserves_only_bound_diagnostics(tmp_path,monkeypatch,fault):
+    from server import managed_job,managed_workflow,numerical_verification as nv,saved_face_review as faces
+    from test_numerical_verification import fixture,slab
+    doc,template,events=fixture("fluent")
+    plan=doc["numerical_verification"]=slab("base","refined","limit")
+    plan.update(required_observations=["forward_flux"],equations=["energy","momentum"])
+    doc.update(improvement=dict(trial_policy=VERSION,research_agent=True,corrections=[]),
+               revision=dict(authorized=True))
+    report=dict(submitted=1,deadline_ns=time.time_ns()+10**11,watch_end_tick=time.perf_counter_ns()+10**11,
+                binding=dict(verification_sha256=wf.digest(plan),trial_policy_sha256=wf.digest(doc["improvement"])))
+    history=[]
+    rows=[]
+    for n,asset in enumerate(plan["builds"]):
+        limit=asset=="limit"
+        term="LIMIT_UNCONFIRMED" if limit else "CONVERGED"
+        row=dict(template,input_sha256=asset,terminal_sha256="terminal-"+asset,deadline_ns=report["deadline_ns"],
+                 first_submit_ns=report["deadline_ns"]-14400*10**9)
+        event=dict(events,termination=term,job_key=["host","test","one","op","fluent",10+n,90+n,asset],
+                   iteration_source="session-v1",reopen_iterations="MEASURED_ZERO",actual_iterations=50 if limit else n+1)
+        scores={} if limit else wf.evaluate(doc["metrics"],row)
+        proof=nv.assess(doc,row,event,scores,history)
+        history.append(dict(asset=asset,decision="INVALID" if limit else "VERIFY",events=event,
+                            scores=scores,verification=proof,reason=term if limit else None))
+        rows.append(row)
+    if fault=="foreign": history[1]["events"]["job_key"][3]="elsewhere"
+    if fault=="wrong-plan": history[1]["verification"]["binding"]["verification"]="other"
+    if fault=="missing-reopen": history[1]["events"]["reopen"]="NOT_VERIFIED"
+    if fault=="unknown-count": history[-1]["events"]["reopen_iterations"]="UNKNOWN"
+    if fault=="invalid-sample": proof["sample"]=history[1]["verification"]["sample"]
+    out=dict(state="DIAGNOSE",history=history,verification=proof,reason=proof["next_action"])
+    before=wf.digest(history)
+    packet=nr.brief(doc,report,out)
+    assert packet["prior_outcome"]=="UNCONFIRMED_CONVERGENCE" and not packet["execution_authorized"]
+    assert packet["last_scores"]=={} and not packet["retained"]
+    assert [c["asset"] for c in packet["checks"] if c["axis"]=="momentum"]==([] if fault else ["refined"])
+    task=tmp_path/"task.json"
+    task.write_text(wf.encode(doc))
+    owner=managed_workflow.Enrollment(dict(action="RUN_AND_REVIEW"),"key",tmp_path,task,dict(doc,solver="fluent"))
+    owner.folder.mkdir(parents=True)
+    reads=[]
+    def read(owner,base,row,trial,plan_hash):
+        reads.append(trial["asset"])
+        return dict(asset=trial["asset"],reader=dict(pid=trial["events"]["job_key"][5]+100,created_at=10),
+                    observations=dict(zones={"in":{}},forward_flux=dict(by_zone={"in":1})))
+    monkeypatch.setattr(faces,"_read",read)
+    monkeypatch.setattr(campaign,"ledger_rows",lambda _:rows)
+    monkeypatch.setattr(managed_job,"check_open",lambda:None)
+    monkeypatch.setattr(managed_workflow,"expired",lambda _:False)
+    token=managed_job.binding.set(owner)
+    try:
+        if fault:
+            assert not faces.collect(owner.folder,doc,report,history)
+        else:
+            calls=[]
+            def consult(payload,until,**kw):
+                calls.append(payload["role"])
+                assert "never score or fit a capped trial" in kw["prompt"]
+                review=payload["diagnosis"]
+                assert review["verification"]==proof and review["reason"]==proof["next_action"]
+                assert review["checks"][0]["asset"]=="refined" and review["checks"][0]["axis"]=="saved_faces"
+                assert [j["asset"] for j in review["saved_fields"]["jobs"]]==["base","refined"]
+                return dict.fromkeys(kw["schema"]["required"],"synthetic")
+            monkeypatch.setattr(research_agent,"consult",consult)
+            for _ in range(2):
+                nr.attach(owner.folder,doc,report,out,True)
+                packet=out.pop("next_review")
+                assert packet["research"]["state"]=="REVIEWED" and not packet["execution_authorized"]
+            assert calls==["propose","review"]
+    finally:
+        managed_job.binding.reset(token)
+    assert reads==([] if fault else ["base","refined"]*2)
+    assert wf.digest(history)==before
+
+
+@pytest.mark.parametrize("fault",[None,"damaged","reopen","residual","count","unknown"])
+def test_limit_is_not_a_missing_save(fault):
+    from server import numerical_verification as nv
+    from test_numerical_verification import fixture
+    doc,row,event=fixture("fluent")
+    event.update(termination="LIMIT_UNCONFIRMED",reopen_iterations="MEASURED_ZERO",actual_iterations=3000)
+    if fault=="damaged": event["save"]="CHECKPOINT_CHANGED"
+    if fault=="reopen": event["reopen"]="NOT_VERIFIED"
+    if fault=="residual": row["active_at_close"]=1
+    if fault=="count": row["readback"]["iteration_evidence"]="UNKNOWN"
+    if fault=="unknown": event["termination"]="UNKNOWN"
+    result=nv.assess(doc,row,event,{})
+    assert result["status"]==nv.UNKNOWN and not result["checks"] and not result["paper_scores"]
+    assert "binding" not in result and "sample" not in result
+    assert ("LIMIT_UNCONFIRMED" in result["next_action"])==(fault is None)
+    if not fault:
+        assert "verify original terminal" not in result["next_action"]
+
+
 @pytest.mark.parametrize("error",["FIELD_TOO_LONG","BLANK_FIELD","MISSING_FIELD","EXTRA_FIELD",
     "NOT_A_STRING","NOT_AN_OBJECT","TOOL_TIMEOUT","TOOL_ERROR","INVALID_RESPONSE","UNKNOWN_ASSET",
     "ASSET_MISMATCH","IDENTICAL_HYPOTHESES","DEADLINE_ELAPSED",None])

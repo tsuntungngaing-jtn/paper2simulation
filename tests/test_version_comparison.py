@@ -956,6 +956,13 @@ if sys.argv[2]=="counter-reopen":
                             first,last,*remaining=replay["case"]["rounds"]
                             self.assertEqual([first["decision"],last["decision"]],["VERIFY","INVALID"])
                             self.assertEqual(last["reason"],"LIMIT_UNCONFIRMED")
+                            self.assertIn("LIMIT_UNCONFIRMED",last["verification"]["next_action"])
+                            self.assertNotIn("sample",last["verification"])
+                            if not remaining and expected=="BLOCKED_REDIAGNOSE":
+                                packet=replay["case"]["next_review"]
+                                self.assertFalse(packet["execution_authorized"])
+                                self.assertTrue(any(c.get("asset")==first["asset"] and "balance/power" in c["action"]
+                                                    for c in packet["checks"]))
                             self.assertEqual(first["selected_after"],last["selected_after"])
                             self.assertEqual([t["asset"] for t in remaining],[pool[1]["sha256"]] if resume else [])
                             self.assertFalse(replay["scientific_pass"])
