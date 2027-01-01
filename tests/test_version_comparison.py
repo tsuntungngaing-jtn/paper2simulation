@@ -221,6 +221,12 @@ class Compare(unittest.TestCase):
             launch.assert_called_once()
 
     def test_failed_save_checkpoint(self):
+        self.failed_checkpoint(False)
+
+    def test_legacy_mesh_reader_recovery(self):
+        self.failed_checkpoint(True)
+
+    def failed_checkpoint(self,retry):
         """Real Windows ownership/guard + comparison replay, synthetic JVMs only."""
         import asyncio, contextlib, io, time
         from server import managed_workflow as m, comsol_checkpoint as cp
@@ -297,12 +303,49 @@ for name in ['checkpoint.tsv','saved.tsv']:
                     read()
                 pair[1]["sha256"]=saved
                 reader.assert_not_called()
+                if retry:
+                    import hashlib
+                    old=b"mock legacy mesh implementation"
+                    self.enterContext(patch.object(cp,"LEGACY_MESH_SOURCE",hashlib.sha256(old).hexdigest()))
+                    fail=program.split("for name in")[0]+"""
+Path("source").mkdir()
+Path("source/NativeComsol.java").write_bytes(b"mock legacy mesh implementation")
+Path("reader.log").write_bytes(b"ModelDb.mesh(x) ModelNodeDb.mesh(x)")
+sys.exit(1)
+"""
+                    reader.return_value=[*mock[:-2],fail,values]
+                    with self.assertRaisesRegex(ValueError,"unconfirmed checkpoint reader"):
+                        read()
+                    prior=folder.parent/"checkpoint-read"
+                    terminal=(prior/"terminal.json").read_bytes()
+                    log=prior/"reader.log"
+                    raw=log.read_bytes()
+                    log.write_bytes(b"unrelated failure")
+                    with self.assertRaisesRegex(ValueError,"legacy mesh"):
+                        read()
+                    log.write_bytes(raw)
+                    with patch.object(cp,"LEGACY_MESH_SOURCE","0"*64):
+                        with self.assertRaisesRegex(ValueError,"legacy mesh"):
+                            read()
+                    reader.assert_called_once()
+                    reader.return_value=mock
                 result=read()
+                if retry:
+                    self.assertEqual((prior/"terminal.json").read_bytes(),terminal)
+                    self.assertEqual(result["previous_terminal_sha256"],m.sha(prior/"terminal.json"))
+                    self.assertEqual(result["previous_log_sha256"],m.sha(log))
+                    self.assertEqual(result["deadline_ns"],row["deadline_ns"])
+                    self.assertEqual(Path(result["folder"]),prior.parent/"checkpoint-read-mesh")
+                    self.assertNotEqual(result["previous_source_sha256"],result["mesh_source_sha256"])
+                    log.write_bytes(raw+b"changed")
+                    with self.assertRaisesRegex(ValueError,"unconfirmed checkpoint reader"):
+                        read()
+                    log.write_bytes(raw)
                 self.assertEqual(result["checkpoint_read"],"MATCHED_READS_ONLY")
                 self.assertFalse(result["retry_authorized"])
                 self.assertEqual(result["score"],"NOT_RUN")
                 self.assertEqual(read(),result)
-                reader.assert_called_once()
+                self.assertEqual(reader.call_count,1+int(retry))
                 self.assertEqual(drive()["state"],"HOLD_RECONCILE")
                 self.assertEqual(m.campaign.ledger_rows(self.task),[row])
                 changed=Path(result["folder"])/"saved.tsv"
@@ -315,7 +358,7 @@ for name in ['checkpoint.tsv','saved.tsv']:
                     end=drive()
                     self.assertEqual(end["state"],"EXPIRED_UNMET",end)
                     self.assertFalse(end["case"]["physical_pass"])
-                reader.assert_called_once()
+                self.assertEqual(reader.call_count,1+int(retry))
                 launch.assert_called_once()
 
     def test_fyp_compare_mcp(self):

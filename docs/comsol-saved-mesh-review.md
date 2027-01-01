@@ -16,6 +16,16 @@
 
 输出 `MATCHED_READS_ONLY` 仅表示这两份副本本次读数相符。`DIFFERENT` 给出差异键及两个读数。两者都保留 `HOLD_RECONCILE`、原 `FAILED`、原始抽取值 `UNKNOWN` 和 `NOT_RUN` 评分。原始首次取值若未记录就无法从重开重建。由原执行者按原流程在原截止后核销，终态和清场核实失败继续保留原状。
 
+### 旧读者在网格查找处失败
+
+仍使用上面的原回执和命令。若旧版网格读者在组件网格查找处退出 1，原始终态、Guard、零残留、源文件指纹和无 TSV 均可核实，兼容读者可在原钟内向同级 `checkpoint-read-mesh/` 补读一次。目录独立，意图中绑定旧读者、终态、日志以及新旧实现摘要。重复请求只复核已有记录。新读者失败也不能覆盖旧目录或滚动重试。
+
+读者打印部件、几何、求解器原始返回值及枚举的网格标签。非空解标签必须匹配同一部件和几何。若返回空值，从解的扩展网格按几何单位提取节点和体单元，对全部体单元逐一比对角点坐标与连接关系，允许编号不同。只有唯一匹配可读。没有匹配、标签冲突或存在多个匹配时保留失败记录。核对依据为 COMSOL 6.3 的 [SolverSequence](https://doc.comsol.com/6.3/doc/com.comsol.help.comsol/api/com/comsol/model/SolverSequence.html)、[节点](https://doc.comsol.com/6.3/doc/com.comsol.help.comsol/api/com/comsol/model/XmeshInfoNodes.html)、[单元](https://doc.comsol.com/6.3/doc/com.comsol.help.comsol/api/com/comsol/model/XmeshInfoElements.html)及[网格数据](https://doc.comsol.com/6.3/doc/com.comsol.help.comsol/comsol_api_mesh.49.036.html)。开发者可用接口库编译仓库中的 tests/CheckpointMeshTest.java 运行替身测试，不需初始化 COMSOL。
+
+### 原登记中已有待审网格变化
+
+普通 FYP 案收到旧版 `NO_BOUND_TRIAL` 后，如在原任务中已经绑定了当前版本能从原配方准确生成的待审数值候选，`workflow_status` 保留原回执并提示 `workflow_run`。由原执行者使用原操作号与登记摘要调用。旧请求按原字节留存。对同一账本、同一候选，单纯重连或切换版本不重复触发复审。原读回、工况核对、独立否决和时间预算照常生效。审阅无法通过时不投算。
+
 ## 新建配方
 
 对于定义明确为全三维域体单元数和最小质量的新配方，可在 extract 中使用下式。参数使用该模型的真实部件、几何与原质量定义。

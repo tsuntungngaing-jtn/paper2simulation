@@ -37,9 +37,11 @@ public final class IndependentRead {
             Model m=ModelUtil.loadCopy(tag,Path.of(name).toRealPath().toString());
             try {
                 String[] components=m.component().tags();
+                System.err.println("checkpoint="+beforeResults+" components="+java.util.Arrays.toString(components));
                 if (components.length!=1) throw new IOException("ambiguous component");
                 String c=components[0];
                 String[] geometry=m.component(c).geom().tags();
+                System.err.println("component="+c+" geometries="+java.util.Arrays.toString(geometry));
                 if (geometry.length!=1) throw new IOException("ambiguous geometry");
                 String g=geometry[0], seq=NativeComsol.solver(m);
                 var mesh=NativeComsol.solvedMesh(m,c,g);
@@ -51,6 +53,7 @@ public final class IndependentRead {
                 facts.put("component",c);
                 facts.put("geometry",g);
                 facts.put("mesh",mesh.tag());
+                facts.put("solver_mesh","["+sol.getMesh(g)+"]");
                 facts.put("dofs",Integer.toString(u.length));
                 facts.put("vector",digest(new double[][]{u},new int[0][],new int[0]));
                 facts.put("coordinates",digest(mesh.getVertex(),new int[0][],new int[0]));
@@ -69,7 +72,7 @@ public final class IndependentRead {
                 // Evaluate the original result definitions first. Do not normalize their selection.
                 if (beforeResults) NativeRecipe.results(m);
                 var original=NativeComsol.read(m);
-                var volume=NativeComsol.volumeMesh(m,c,g,measure);
+                var volume=NativeComsol.volumeMesh(mesh,measure);
                 if (!java.util.Arrays.equals(u,sol.getU(1))) throw new IOException("solution changed");
                 StringBuilder rows=new StringBuilder();
                 facts.forEach((k,v)->rows.append("fact.").append(k).append('\t').append(v).append('\n'));

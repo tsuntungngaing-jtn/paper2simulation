@@ -17,6 +17,8 @@ from .managed_job import require
 
 BEFORE="solved-before-results.mph"
 AFTER="model.mph"
+# SHA of the old Java mesh lookup implementation, staged by the failed reader.
+LEGACY_MESH_SOURCE="cde083db1dc67e2dd01b367a10e4b6459303b7ea8c26cb8d4a494b13901c792e"
 
 
 def scope(owner,row,receipt):
@@ -163,11 +165,11 @@ def collect(owner,row,scope,folder,native,check):
                     fr.publish(folder/"terminal.json",terminal)
 
 
-def review(folder,scope):
+def terminal(folder,scope,code):
     rec=wf.read(fyp_legacy.direct(folder/"terminal.json"))
     g=rec["guard"]
     require(rec["scope"]==scope==wf.read(fyp_legacy.direct(folder/"intent.json"))
-            and rec["active"]==rec["exit_code"]==0
+            and rec["active"]==0 and rec["exit_code"]==code
             and scope["first_submit_ns"]<=rec["empty"]<=rec["finished"]<scope["deadline_ns"]
             and rec["reader"]!=rec["root"] and g["job_root_pid"]==rec["root"]
             and g["deadline_ns"]==scope["deadline_ns"] and g["state"]=="DISARMED"
@@ -176,6 +178,32 @@ def review(folder,scope):
             and g["receipt"]["reason"]=="DISARMED" and g["receipt"]["terminated"] is None
             and wf.read(fyp_legacy.direct(folder/"member.json"))==dict(pid=rec["reader"])
             ==wf.read(fyp_legacy.direct(folder/"reader.json")), "unconfirmed checkpoint reader")
+    return rec
+
+
+def mesh_retry(folder,scope,locks):
+    """One separate read of the same files after the legacy mesh lookup failed."""
+    def locked(path):
+        locks.enter_context(windows_job.lock_input(fyp_legacy.direct(path)))
+        return path
+    previous=locked(folder/"terminal.json")
+    rec=terminal(folder,scope,1)
+    source=locked(folder/"source"/"NativeComsol.java")
+    log=locked(folder/"reader.log")
+    scripts=Path(__file__).resolve().parents[1]/"scripts"
+    current=locked(scripts/"NativeComsol.java")
+    reader=locked(scripts/"IndependentRead.java")
+    require(not rec["hashes"] and not any(folder.glob("*.tsv"))
+            and sha(source)==LEGACY_MESH_SOURCE and sha(current)!=LEGACY_MESH_SOURCE
+            and b"ModelNodeDb.mesh(" in log.read_bytes() and b"ModelDb.mesh(" in log.read_bytes(),
+            "not a cleared legacy mesh lookup failure")
+    return dict(scope,previous_reader=rec["reader"],previous_terminal_sha256=sha(previous),
+                previous_log_sha256=sha(log),previous_source_sha256=sha(source),
+                mesh_source_sha256=sha(current),reader_source_sha256=sha(reader))
+
+
+def review(folder,scope):
+    rec=terminal(folder,scope,0)
     results=[]
     for name in ("checkpoint.tsv","saved.tsv"):
         path=fyp_legacy.direct(folder/name)
@@ -217,6 +245,10 @@ def run(owner,receipt):
         require(replay["state"]=="REPLAY" and replay["native_state"]=="FAILED"
                 and replay["new_submissions"]==0,"wrong comparison")
         check()
+        if folder.exists() and wf.read(fyp_legacy.direct(folder/"terminal.json")).get("exit_code")==1:
+            binding=mesh_retry(folder,binding,locks)
+            folder=parent/"checkpoint-read-mesh"
+            require(folder.resolve()==folder,"indirect mesh checkpoint path")
         if not folder.exists():
             collect(owner,row,binding,folder,native,check)
         check()

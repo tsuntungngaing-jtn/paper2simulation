@@ -69,19 +69,104 @@ public final class NativeComsol {
 
     // Explicit opt-in for 3D recipes. Never infer the solved mesh from a
     // mutable selection on the meshing sequence or change an existing metric.
+    private static final List<String> VOLUMES=List.of("tet","prism","pyr","hex");
+
+    // An empty getMesh() result is not a tag. Match every volume cell to the
+    // extended mesh of the actual solution, independently of vertex ordering.
+    private static List<Double> xyz(double[][] p,int i) {
+        if (p.length!=3) throw new IllegalStateException("expected 3D coordinates");
+        for (double[] axis:p) if (!Double.isFinite(axis[i]))
+            throw new IllegalStateException("nonfinite mesh coordinate");
+        return List.of(p[0][i]+0.0,p[1][i]+0.0,p[2][i]+0.0);
+    }
+
+    static boolean sameVolumes(com.comsol.model.MeshSequence mesh,com.comsol.model.XmeshInfo x,String g) {
+        double[][] vertices=mesh.getVertex(), nodes=x.nodes(g).gCoords();
+        var vertex=new HashMap<List<Double>,Integer>();
+        for (int i=0;i<vertices[0].length;i++)
+            if (vertex.put(xyz(vertices,i),i)!=null) return false;
+        int[] ids=new int[nodes[0].length];
+        for (int i=0;i<ids.length;i++) ids[i]=vertex.getOrDefault(xyz(nodes,i),-1);
+        boolean found=false;
+        var xtypes=Arrays.asList(x.meshTypes(g));
+        var types=Arrays.asList(mesh.getTypes());
+        for (String type:VOLUMES) {
+            int n=types.contains(type)?mesh.getNumElem(type):0;
+            int[][] ext=xtypes.contains(type)?x.elements(type,g).nodes():new int[0][];
+            if (n!=(ext.length==0?0:ext[0].length)) return false;
+            if (n==0) continue;
+            found=true;
+            int[][] conn=mesh.getElem(type);
+            var cells=new HashSet<java.nio.IntBuffer>();
+            for (int j=0;j<n;j++) {
+                int[] corners=new int[conn.length];
+                for (int k=0;k<conn.length;k++) corners[k]=conn[k][j];
+                Arrays.sort(corners);
+                if (!cells.add(java.nio.IntBuffer.wrap(corners))) return false;
+            }
+            int[] corners=new int[conn.length];
+            for (int j=0;j<n;j++) {
+                int count=0;
+                for (int[] local:ext) {
+                    int p=local[j];
+                    if (p==-1) continue;
+                    if (p<0 || p>=ids.length) return false;
+                    int v=ids[p];
+                    if (v<0) continue; // e.g. a higher-order edge node
+                    if (count==corners.length) return false;
+                    corners[count++]=v;
+                }
+                if (count!=corners.length) return false;
+                Arrays.sort(corners);
+                if (!cells.remove(java.nio.IntBuffer.wrap(corners))) return false;
+            }
+        }
+        return found;
+    }
+
     static com.comsol.model.MeshSequence solvedMesh(Model m, String component, String geom) {
         var sol=m.sol(solver(m));
         if (sol.isEmpty() || sol.getSize()[1]!=1 || !sol.isRealU())
             throw new IllegalStateException("expected a single real solution");
         String tag=sol.getMesh(geom);
-        var mesh=m.component(component).mesh(tag);
-        if (!geom.equals(mesh.geom()) || !tag.equals(mesh.tag()))
-            throw new IllegalStateException("solution mesh mismatch");
-        return mesh;
+        var comp=m.component(component);
+        String[] tags=comp.mesh().tags();
+        System.err.println("solver="+sol.tag()+" component="+component+" geometry="+geom+
+            " geometries="+Arrays.toString(comp.geom().tags())+" raw getMesh=["+tag+
+            "] meshes="+Arrays.toString(tags));
+        if (!Arrays.asList(comp.geom().tags()).contains(geom))
+            throw new IllegalStateException("unknown component geometry");
+        if (tag!=null && !tag.isBlank()) {
+            if (!Arrays.asList(tags).contains(tag)) throw new IllegalStateException("unlisted solution mesh");
+            var mesh=comp.mesh(tag);
+            if (!geom.equals(mesh.geom()) || !tag.equals(mesh.tag()))
+                throw new IllegalStateException("solution mesh mismatch");
+            return mesh;
+        }
+        var x=sol.xmeshInfo();
+        System.err.println("extended geometries="+Arrays.toString(x.geoms())+
+            " cases="+Arrays.toString(x.meshCases())+" dofs="+x.nDofs());
+        if (!Arrays.asList(x.geoms()).contains(geom) || x.nDofs()!=sol.getSize()[0])
+            throw new IllegalStateException("unbound extended mesh");
+        com.comsol.model.MeshSequence match=null;
+        for (String name:tags) {
+            var candidate=comp.mesh(name);
+            System.err.println("component mesh="+name+" geometry="+candidate.geom());
+            if (!geom.equals(candidate.geom()) || !name.equals(candidate.tag())) continue;
+            if (!sameVolumes(candidate,x,geom)) continue;
+            if (match!=null) throw new IllegalStateException("ambiguous solution mesh");
+            match=candidate;
+        }
+        if (match==null) throw new IllegalStateException("no component mesh matches the solution");
+        System.err.println("extended mesh matched="+match.tag());
+        return match;
     }
 
     static SortedMap<String,Double> volumeMesh(Model m, String component, String geom, String measure) {
-        var mesh=solvedMesh(m,component,geom);
+        return volumeMesh(solvedMesh(m,component,geom),measure);
+    }
+
+    static SortedMap<String,Double> volumeMesh(com.comsol.model.MeshSequence mesh, String measure) {
         var stats=mesh.stat();
         stats.selection().geom(3);
         stats.selection().all();
@@ -91,7 +176,7 @@ public final class NativeComsol {
         int total=0;
         double quality=Double.POSITIVE_INFINITY;
         for (String type:mesh.getTypes()) {
-            if (!Arrays.asList("tet","prism","pyr","hex").contains(type)) continue;
+            if (!VOLUMES.contains(type)) continue;
             int n=mesh.getNumElem(type);
             if (n==0) continue;
             if (stats.getNumElem(type)!=n || n<0) throw new IllegalStateException("volume selection mismatch");
