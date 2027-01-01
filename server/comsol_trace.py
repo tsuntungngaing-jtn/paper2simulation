@@ -105,9 +105,13 @@ def supplement(owner,receipt):
     folder=owner.folder
     doc=wf.read(owner.task)
     meta=receipt["binding"]
+    # enrolled() has already pinned exactly one register and the plan on its own route.
+    comparison="comparison_fyp_sha256" in owner.cfg
+    register=owner.cfg["comparison_fyp_sha256" if comparison else "fyp_sha256"]
     require(managed_job.binding.get() is owner and owner.cfg["action"]=="RUN_AND_REVIEW"
             and meta["operation"]==row["operation_id"] and meta["recipe_sha256"]==row["input_sha256"]
-            and meta["task_sha256"]==sha(owner.task) and meta["fyp_sha256"]==owner.cfg["fyp_sha256"]
+            and meta["task_sha256"]==sha(owner.task) and meta["fyp_sha256"]==register
+            and (not comparison or meta["experiment_id"]==owner.plan["experiment_id"])
             and row["workflow_owner"]==owner.key and doc["revision"]["authorized"] is True
             and all(row[k]==receipt["case_event"][k] for k in ("terminal_sha256","independent_sha256",
                 "job_root_pid","independent_pid","first_submit_ns","deadline_ns")),"different trace scope")

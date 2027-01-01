@@ -27,7 +27,7 @@ def test_reject_ambiguous_traces(progress):
         trace.parse(progress,SETTINGS*2,SETTINGS)
 
 
-@pytest.mark.parametrize("fault",["none","log","reader","task","owner","approval","expiry","other-job"])
+@pytest.mark.parametrize("fault",["none","comparison","other-experiment","other-fyp","log","reader","task","owner","approval","expiry","other-job"])
 def test_bound_comsol_trace(tmp_path,monkeypatch,capsys,fault):
     def store(path,raw):
         path.write_bytes(raw)
@@ -92,6 +92,11 @@ def test_bound_comsol_trace(tmp_path,monkeypatch,capsys,fault):
     receipt=dict(binding=dict(operation="op",recipe_sha256=asset,fyp_sha256="fyp",task_sha256=pin),
         case_event=dict(row),logs=dict(hashes=logs),sent=dict(request=key),saved=dict(asset="candidate"),
         review_record_sha256=hashlib.sha256(review.read_bytes()).hexdigest())
+    if fault in ("comparison","other-experiment","other-fyp"):
+        owner.cfg["comparison_fyp_sha256"]=owner.cfg.pop("fyp_sha256")
+        owner.plan=dict(experiment_id="run")
+        receipt["binding"]["experiment_id"]="another" if fault=="other-experiment" else "run"
+        if fault=="other-fyp": receipt["binding"]["fyp_sha256"]="other"
     if fault=="log": store(native/"progress.log",block(1))
     if fault=="reader": store(native/"independent.tsv",b"17\nx\t1\n")
     if fault=="task": receipt["binding"]["task_sha256"]="other"
@@ -100,7 +105,7 @@ def test_bound_comsol_trace(tmp_path,monkeypatch,capsys,fault):
     if fault=="other-job": receipt["case_event"]["job_root_pid"]=17
     token=managed_job.binding.set(owner)
     try:
-        if fault=="none":
+        if fault in ("none","comparison"):
             from server import standalone
             path=root/"redacted.json"
             checksum=store(path,wf.encode(receipt).encode())
