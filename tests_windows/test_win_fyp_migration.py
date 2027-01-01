@@ -9,7 +9,7 @@ from server import discovery, java_study_stop, research_agent
 
 
 @pytest.mark.parametrize("controls",[False,True,"reverted","lost","lost_pid","first","ACCEPT","HOLD","VETO",
-                                     "cached-ACCEPT","cached-VETO"])
+                                     "cached-ACCEPT","cached-VETO","wrong-asset"])
 def test_fyp_managed(tmp_path,monkeypatch,request,controls):
     cached=str(controls).startswith("cached-")
     if cached:
@@ -35,7 +35,7 @@ def test_fyp_managed(tmp_path,monkeypatch,request,controls):
         if controls=="first":
             t.doc["improvement"].update(series_review=True,max_revisions="until_deadline")
     t.recipe.write_text(JAVA+("\ndouble segments=/*p2s:segments*/24;" if controls else ""))
-    pending=controls in ("ACCEPT","HOLD","VETO")
+    pending=controls in ("ACCEPT","HOLD","VETO","wrong-asset")
     if controls:
         import hashlib
         candidate=hashlib.sha256(t.recipe.read_bytes().replace(b"*/24;",b"*/48.0;")).hexdigest()
@@ -73,12 +73,20 @@ temp="115" if "(10[W/(m^2*K)])*(T-300[K])" in source else "131" if "9500[W/m^2]"
     calls=[]
     numerical=[]
     def decide(ctx,end,**opts):
+        if controls=="wrong-asset" and "diagnosis" in ctx:
+            # A separate read-only diagnosis completes, without authorizing a trial.
+            return {k:"inspect original measurement" for k in opts["schema"]["required"]}
         if "options" in ctx:
             assert list(ctx["options"])==[candidate]
+            assert opts["schema"]["properties"]["asset"]["enum"]==[candidate]
             assert ctx["observations"]["quantities"]["bulk"]["reopened"]==121.2015 or controls=="reverted"
             numerical.append(ctx["role"])
             if ctx["role"]=="review":
                 assert ctx["proposal"]["asset"]==candidate
+                if controls=="wrong-asset":
+                    if numerical.count("review")==1:
+                        return dict(asset=ctx["observations"]["asset"],decision="ACCEPT",reason="private")
+                    return dict(asset=candidate,decision="HOLD",reason="independent hold")
                 return dict(asset=candidate,decision=controls if pending else "ACCEPT",reason="fixture review")
             return dict(asset=candidate,hypothesis="local mesh",alternative="heat source",
                         prediction="mean falls",falsifier="mean rises",evidence="fixture mesh",next_check="flux")
@@ -278,8 +286,28 @@ temp="115" if "(10[W/(m^2*K)])*(T-300[K])" in source else "131" if "9500[W/m^2]"
             assert rows[1]["input_sha256"]==candidate and result["state"]=="CONDITIONAL_PASS"
         else:
             assert result["native"]["correction"]["state"]=="HOLD_AGENT_REVIEW"
+        if controls=="wrong-asset":
+            import json
+            issue=json.loads(result["request"]["correction"]["reason"])
+            assert issue==dict(error="unbound prepared response",role="review",field="asset",
+                               code="UNKNOWN_ASSET",request=issue["request"])
+            options,=(root/".paper2simu-science").glob("*/options-*.json")
+            assert issue["request"]==m.sha(options)
+            assert not list(options.parent.glob("review-*.json"))
+            assert not list(options.parent.glob("prepared-*.json"))
+            assert result["native"]["correction"]["next_review"]["research"]["state"]=="REVIEWED"
+            assert result["control"]["step"]=="REDIAGNOSE"
         again=m.Service(file,key)
         request.addfinalizer(again.close)
+        if controls=="wrong-asset":
+            api=m.create(again)
+            assert asyncio.run(call("workflow_run"))["state"]=="QUEUED_ONLY"
+            resumed=again.future.result(timeout=20)
+            assert resumed["native"]["correction"]["state"]=="HOLD_AGENT_REVIEW"
+            assert numerical==["propose","review"]*2
+            assert m.campaign.ledger_rows(t.task)==rows
+            assert m.wf.read(options.parent/("review-"+issue["request"]+".json"))["review"]["decision"]=="HOLD"
+            return
         again.work("new300")
         assert m.campaign.ledger_rows(t.task)==rows and numerical==["propose","review"]
         return

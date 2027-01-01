@@ -1,4 +1,5 @@
 """Isolated signed-flux, source review and replay tests. No vendor or live agent."""
+import json
 import time
 
 import pytest
@@ -35,6 +36,8 @@ def test_review_scope(tmp_path,monkeypatch):
     seen=[]
     def agent(data,until,**kw):
         seen.append(data["role"])
+        expected=sorted(data["options"]) if data["role"]=="propose" else [data["proposal"]["asset"]]
+        assert kw["schema"]["properties"]["asset"]==dict(type="string",enum=expected)
         assert until<base["deadline_ns"] and kw["watch_end_tick"]<base["watch_end_tick"]
         if data["role"]=="propose":
             return dict(asset=next(iter(data["options"])),hypothesis="gradient underresolved",
@@ -54,11 +57,35 @@ def test_review_scope(tmp_path,monkeypatch):
     assert result["review"]["asset"]=="tolerance" and "grid" in result["vetoes"]
     assert pr.select(*args,{})==result
     assert seen==["propose","review"]*2
+    assert pr.DESIGN["properties"]["asset"]==pr.REVIEW["properties"]["asset"]=={"type":"string"}
     with pytest.raises(ValueError):
         pr.receipt(tmp_path,"contract",[],"grid")
     base["watch_end_tick"]=time.perf_counter_ns()
     with pytest.raises(TimeoutError):
         pr.select(tmp_path,doc,"other",base,[t],choices,pool,{})
+
+
+@pytest.mark.parametrize("field,value,code",[
+    ("asset","other","ASSET_MISMATCH"),("decision","private","INVALID_DECISION"),
+    ("reason"," ","BLANK_FIELD")])
+def test_review_cannot_switch_to_another_offer(tmp_path,monkeypatch,field,value,code):
+    def agent(data,*args,**kw):
+        if data["role"]=="propose":
+            return dict(asset="grid",hypothesis="grid",alternative="stopping",evidence="table",
+                        prediction="rise",falsifier="fall",next_check="check flux")
+        return dict(dict(asset="grid",reason="private",decision="ACCEPT"),**{field:value})
+    monkeypatch.setattr(pr.research_agent,"consult",agent)
+    base=dict(deadline_ns=time.time_ns()+10**11,watch_end_tick=time.perf_counter_ns()+10**11)
+    history=[dict(asset="parent",decision="VERIFY",elapsed_s=1,selected_after=None,
+                  events={},verification=dict(checks={}))]
+    pool={h:(0,dict(source="test"),{}) for h in ("grid","other")}
+    with pytest.raises(ValueError) as exc:
+        pr.select(tmp_path,dict(metrics={}),"scope",base,history,
+                  [(False,False,1,0,h) for h in pool],pool,{})
+    issue=json.loads(str(exc.value))
+    assert (issue["role"],issue["field"],issue["code"])==("review",field,code)
+    assert "private" not in str(exc.value)
+    assert not list(tmp_path.glob("review-*.json")) and not list(tmp_path.glob("prepared-*.json"))
 
 
 @pytest.mark.parametrize("decision",["ACCEPT","HOLD","VETO"])

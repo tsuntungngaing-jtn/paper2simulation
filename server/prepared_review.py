@@ -58,20 +58,42 @@ def choose(folder, doc, contract, base, history, choices, prior, paper, *, faces
     immutable(folder/("options-"+key+".json"),wf.encode(packet).encode())
     path=folder/("review-"+key+".json")
     def ask(role,prompt,schema,**extra):
+        # Constrain generation to this request, never mutate the shared schemas.
+        assets=sorted(offered) if role=="propose" else [extra["proposal"]["asset"]]
+        schema=dict(schema,properties=dict(schema["properties"],asset=dict(type="string",enum=assets)))
         # Leave time for the shortest documented full trial on both clocks.
         reserve=min(v["cost_ns"] for v in offered.values())
         if min(managed_job.remaining(end),tick-time.perf_counter_ns())<=reserve:
             raise TimeoutError("no time for review plus a full trial")
         answer=research_agent.consult(dict(packet,role=role,**extra),end-reserve,
-            prompt=RULES+" "+prompt,schema=schema,watch_end_tick=tick-reserve)
+            prompt=RULES+" All fields must be nonblank strings. "+prompt,schema=schema,watch_end_tick=tick-reserve)
         if min(managed_job.remaining(end),tick-time.perf_counter_ns())<=reserve:
             raise TimeoutError("late research response")
         return answer
-    def validate(answer,schema):
-        if (not isinstance(answer,dict) or set(answer)!=set(schema["required"])
-                or any(not isinstance(v,str) or not v.strip() for v in answer.values())
-                or answer["asset"] not in offered):
-            raise ValueError("unbound prepared response")
+    def validate(answer,schema,role,proposed=None):
+        # Validate live and stored replies locally. Only fixed field names and
+        # codes may reach the existing (240 character) correction reason.
+        def reject(code,field=None):
+            raise ValueError(wf.encode(dict(error="unbound prepared response",request=key,
+                                            role=role,field=field,code=code)))
+        if not isinstance(answer,dict):
+            reject("NOT_AN_OBJECT")
+        for field in schema["required"]:
+            if field not in answer:
+                reject("MISSING_FIELD",field)
+            if not isinstance(answer[field],str):
+                reject("NOT_A_STRING",field)
+            if not answer[field].strip():
+                reject("BLANK_FIELD",field)
+        if set(answer)-set(schema["required"]):
+            reject("EXTRA_FIELD")
+        if answer["asset"] not in offered:
+            reject("UNKNOWN_ASSET","asset")
+        if role=="review":
+            if answer["asset"]!=proposed:
+                reject("ASSET_MISMATCH","asset")
+            if answer["decision"] not in schema["properties"]["decision"]["enum"]:
+                reject("INVALID_DECISION","decision")
     saved=wf.read(path) if path.exists() else None
     context=""
     if native is not None:
@@ -103,7 +125,7 @@ def choose(folder, doc, contract, base, history, choices, prior, paper, *, faces
         "competing explanation, source evidence, directional observable and refutation. "
         "Prefer a different mechanism after weak response unless a series requires completion. "
         "Explain the next check. Do not propose a new setting.",DESIGN)
-    validate(design,DESIGN)
+    validate(design,DESIGN,"propose")
     if (design["hypothesis"].strip()==design["alternative"].strip()
             or design["prediction"].startswith("Resolve observed discrepancy:")
             or design["falsifier"].strip()=="Unresolved discrepancy or invalid reopened result"):
@@ -113,9 +135,7 @@ def choose(folder, doc, contract, base, history, choices, prior, paper, *, faces
         "response. ACCEPT a discriminating test, VETO this asset for unsupported or confounded "
         "inference, or HOLD for a case-wide scientific veto. Repeat the proposal hash.",REVIEW,
         proposal=design)
-    validate(review,REVIEW)
-    if review["asset"]!=design["asset"] or review["decision"] not in REVIEW["properties"]["decision"]["enum"]:
-        raise ValueError("review does not bind the proposed test")
+    validate(review,REVIEW,"review",design["asset"])
     record=dict(request=key,proposal=design,review=review)
     immutable(path,wf.encode(record).encode())
     return record

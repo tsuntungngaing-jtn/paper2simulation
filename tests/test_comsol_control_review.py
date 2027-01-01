@@ -1,5 +1,6 @@
 """Synthetic saved COMSOL quantities. No solver or external research process."""
 import hashlib
+import json
 import time
 
 import pytest
@@ -120,6 +121,40 @@ def test_authority_is_bound_to_candidate_and_original_clock(tmp_path,monkeypatch
     with pytest.raises(TimeoutError):
         review(point)
     assert calls==["propose","review"]
+
+
+@pytest.mark.parametrize("role",["propose","review"])
+@pytest.mark.parametrize("fault,field",[
+    ("NOT_AN_OBJECT",None),("MISSING_FIELD","asset"),("EXTRA_FIELD",None),
+    ("NOT_A_STRING","asset"),("BLANK_FIELD","asset"),("UNKNOWN_ASSET","asset")])
+def test_rejected_response_is_scoped_and_redacted(tmp_path,monkeypatch,role,fault,field):
+    doc,row,out,note,review=fixture(tmp_path)
+    point,_=controls.choose(doc,out,note)
+    calls=[]
+    def consult(data,*args,**kwargs):
+        calls.append(data["role"])
+        asset,=data["options"]
+        answer={k:k for k in kwargs["schema"]["required"]}
+        answer["asset"]=asset
+        if data["role"]!=role:
+            return answer
+        if fault=="NOT_AN_OBJECT": return ["private"]
+        if fault=="MISSING_FIELD": del answer["asset"]
+        if fault=="EXTRA_FIELD": answer["private-key"]="private"
+        if fault=="NOT_A_STRING": answer["asset"]=["private"]
+        if fault=="BLANK_FIELD": answer["asset"]="  "
+        if fault=="UNKNOWN_ASSET": answer["asset"]=row["input_sha256"]
+        return answer
+    monkeypatch.setattr(research_agent,"consult",consult)
+    with pytest.raises(ValueError,match="unbound prepared response") as exc:
+        review(point)
+    request,=tmp_path.glob("options-*.json")
+    # The ordinary COMSOL path stores at most 240 characters of the reason.
+    assert json.loads(str(exc.value)[:240])==dict(error="unbound prepared response",role=role,
+        field=field,code=fault,request=sha(request.read_bytes()))
+    assert calls==(["propose"] if role=="propose" else ["propose","review"])
+    assert not list(tmp_path.glob("review-*.json")) and not list(tmp_path.glob("prepared-*.json"))
+    assert "private" not in request.read_text(encoding="utf8")
 
 
 def test_no_new_measurement_reuses_hold_new_trial_has_its_own_review(tmp_path,monkeypatch):
