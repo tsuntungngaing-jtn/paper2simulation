@@ -1,4 +1,5 @@
 """Durable managed request projection. Never a permit, clock or submission ledger."""
+import hashlib
 from pathlib import Path
 import time
 
@@ -14,13 +15,74 @@ def path(owner):
     return file
 
 
-def receipt(owner):
+def _stored(owner):
     file = path(owner)
     if not file.exists():
         return None
     record = wf.read(file)
     require(record["enrollment"] == owner.key and record["identity"] == list(owner.identity),
             "FOREIGN_WORKFLOW_RECORD")
+    return record
+
+
+def _new_control(owner, record, rows):
+    """An old discovery with no bound trial can predate support for a signed marker."""
+    from . import implementation_controls as impl, revision_assets
+    control=record.get("control") or {}
+    correction=record.get("correction") or {}
+    summary=correction.get("research_summary") or {}
+    if (record.get("state")!="BLOCKED_REDIAGNOSE" or control.get("step")!="HOLD_EVIDENCE"
+            or control.get("case_complete") is not False or correction.get("state")!="NO_BOUND_TRIAL"
+            or not isinstance(summary,dict) or summary.get("review") or summary.get("veto")
+            or "fyp_sha256" not in owner.cfg or "comparison_fyp_sha256" in owner.cfg
+            or len(rows)!=1 or record.get("ledger")!=wf.digest(rows)):
+        return
+    row=rows[0]
+    if (row.get("solver")!="comsol" or row["state"]!="CLOSED" or row.get("submissions")!=1
+            or row.get("active_at_close")!=0 or row.get("exit_code")!=0 or not row.get("independent_sha256")
+            or row.get("workflow_owner")!=owner.key or row.get("input_sha256")!=owner.asset_hash
+            or not control.get("deadline_ns") or control["deadline_ns"]!=row.get("deadline_ns")
+            or time.time_ns()>=control["deadline_ns"]):
+        return
+    doc=wf.read(owner.task)
+    if not impl.ordinary(doc) or not doc["improvement"].get("diagnostic_proposals"):
+        return
+    raw=(owner.root/owner.plan["recipe"]).read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=row["input_sha256"]:
+        return
+    try:
+        initial=impl.initial(doc)
+        revision_assets.java_recipe(raw,initial,initial)
+        for item in impl.offered(doc):
+            if "pending" not in item:
+                continue
+            key=item["key"]
+            data=revision_assets.java_recipe(raw,{key:initial[key]},{key:item["upper"]})
+            stamp=hashlib.sha256(data).hexdigest()
+            if (stamp==item["pending"]["sha256"] and stamp!=owner.asset_hash
+                    and stamp not in owner.plan.get("historical_case_hashes",[])):
+                token=wf.digest([record["ledger"],stamp])
+                if token!=record.get("control_reassessment"):
+                    return token
+                return
+    except (KeyError,TypeError,ValueError,OverflowError):
+        return
+
+
+def receipt(owner):
+    """Return the reusable projection to drive. Preserve superseded evidence verbatim."""
+    record=_stored(owner)
+    if record and (record.get("correction") or {}).get("state")=="NO_BOUND_TRIAL":
+        token=_new_control(owner,record,campaign.ledger_rows(owner.task))
+        if token:
+            from .revision_assets import immutable
+            raw=path(owner).read_bytes()
+            require(wf.decode(raw.decode("utf-8-sig"))==record,"CHANGED_WORKFLOW_RECORD")
+            archive=owner.folder/("prior-"+token+".json")
+            require(archive.resolve()==archive,"INDIRECT_WORKFLOW_RECORD")
+            immutable(archive,raw)
+            owner.control_reassessment=token
+            return None
     return record
 
 
@@ -52,6 +114,8 @@ def checkpoint(owner, step, **fields):
                   entry=owner.entry, module=str(Path(managed_workflow.__file__).resolve()),
                   module_sha256=sha(Path(managed_workflow.__file__)),
                   step=step, observed_ns=time.time_ns(), **fields)
+    if getattr(owner,"control_reassessment",None):
+        record["control_reassessment"]=owner.control_reassessment
     replace(path(owner), wf.encode(record))
     return record
 
@@ -307,7 +371,7 @@ def live_progress(row):
 
 def status(owner):
     rows = campaign.ledger_rows(owner.task)
-    record = receipt(owner)
+    record = _stored(owner)
     native = observe(owner, rows)
     phase = native["phase"]
     data = dict(observation=native, request=record, case_complete=False,
@@ -335,5 +399,8 @@ def status(owner):
                         scientific_pass=record.get("scientific_pass"))
         if native.get("deadline_ns") and time.time_ns() >= native["deadline_ns"]:
             return dict(data, state="RECONCILE_EXPIRY", next_action="workflow_run")
+        if _new_control(owner,record,rows):
+            return dict(data,state=record["state"],next_action="workflow_run",
+                        reason="Newly bound numerical control available for independent review")
         return dict(data, state=record["state"], next_action=control["step"])
     return dict(data, state="RECONCILE_ORIGINAL", next_action="workflow_run")

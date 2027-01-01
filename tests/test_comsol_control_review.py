@@ -154,3 +154,45 @@ def test_no_new_measurement_reuses_hold_new_trial_has_its_own_review(tmp_path,mo
                                      point,wf.digest(doc),False,10**9)
         assert held["review"]["decision"]=="HOLD"
     assert calls==[("propose",400),("review",400),("propose",370),("review",370)]
+
+
+def test_cached_no_trial_only_wakes_on_exact_untried_binding(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from server import workflow_progress as progress
+    doc,row,*_=fixture(tmp_path)
+    owner=SimpleNamespace(task=tmp_path/"task.json",folder=tmp_path,root=tmp_path,
+        key="a"*64,identity=["paper","case","op"],cfg=dict(fyp_sha256="b"*64),
+        asset_hash=row["input_sha256"],plan=dict(recipe="base.java"),entry="fixture")
+    row["workflow_owner"]=owner.key
+    owner.task.write_text(wf.encode(doc))
+    held=dict(state="BLOCKED_REDIAGNOSE",ledger=wf.digest([row]),
+              correction=dict(state="NO_BOUND_TRIAL"),
+              control=dict(step="HOLD_EVIDENCE",case_complete=False,deadline_ns=row["deadline_ns"]))
+    check=lambda r:progress._new_control(owner,r,[row])
+    token=check(held)
+    assert token and not check(dict(held,control_reassessment=token))
+    assert not check(dict(held,ledger="changed"))
+    assert not check(dict(held,control=dict(held["control"],step="HOLD_BUDGET")))
+    assert not check(dict(held,control=dict(held["control"],case_complete=True)))
+    assert not check(dict(held,correction=dict(state="HOLD_AGENT_REVIEW")))
+    assert not check(dict(held,correction=dict(state="NO_BOUND_TRIAL",research_summary={"veto":True})))
+    with monkeypatch.context() as scoped:
+        scoped.setattr(time,"time_ns",lambda:row["deadline_ns"])
+        assert not check(held)
+    for field,value in (("workflow_owner","other"),("input_sha256","other"),
+                        ("independent_sha256",None),("active_at_close",1),("state","FAILED")):
+        wrong=dict(row,**{field:value})
+        assert not progress._new_control(owner,dict(held,ledger=wf.digest([wrong])),[wrong])
+    proposal=doc["improvement"]["diagnostic_proposals"][0]
+    for field,value in (("veto",True),("sha256","f"*64),("hypothetical",3),("source","")):
+        with monkeypatch.context() as scoped:
+            scoped.setitem(proposal,field,value)
+            owner.task.write_text(wf.encode(doc))
+            assert not check(held)
+    owner.task.write_text(wf.encode(doc))
+    monkeypatch.setattr(progress.campaign,"ledger_rows",lambda task:[row])
+    progress.checkpoint(owner,"HOLD_EVIDENCE",**held)
+    assert progress.receipt(owner) is None
+    progress.checkpoint(owner,"HOLD_EVIDENCE",**held)
+    assert progress.receipt(owner)["control_reassessment"]==token
+    assert len(list(tmp_path.glob("prior-*.json")))==1

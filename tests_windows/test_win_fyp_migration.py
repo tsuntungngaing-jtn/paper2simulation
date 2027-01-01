@@ -8,8 +8,12 @@ from test_case_revision import synthetic_stop
 from server import discovery, java_study_stop, research_agent
 
 
-@pytest.mark.parametrize("controls",[False,True,"reverted","lost","lost_pid","first","ACCEPT","HOLD","VETO"])
+@pytest.mark.parametrize("controls",[False,True,"reverted","lost","lost_pid","first","ACCEPT","HOLD","VETO",
+                                     "cached-ACCEPT","cached-VETO"])
 def test_fyp_managed(tmp_path,monkeypatch,request,controls):
+    cached=str(controls).startswith("cached-")
+    if cached:
+        controls=controls.split("-")[1]
     parent=tmp_path/"round"
     parent.mkdir()
     monkeypatch.setattr(tempfile,"tempdir",str(parent))
@@ -233,6 +237,25 @@ temp="115" if "(10[W/(m^2*K)])*(T-300[K])" in source else "131" if "9500[W/m^2]"
             assert response["next_action"]=="RECONCILE_ORIGINAL"
             assert not response.get("observation",{}).get("deadline_ns")
         return
+    if cached:
+        from server import implementation_controls
+        with monkeypatch.context() as old_version:
+            old_version.setattr(implementation_controls,"offered",lambda doc:doc.get("controls",[]))
+            old_version.setattr(research_agent,"consult",lambda *a,**kw:dict(
+                diagnosis="unbound mapping",next_check="saved definitions",trials=[]))
+            assert asyncio.run(call("workflow_run"))["state"]=="QUEUED_ONLY"
+            held=service.future.result(timeout=20)
+            assert held["control"]["step"]=="HOLD_EVIDENCE",held
+            assert held["request"]["correction"]["state"]=="NO_BOUND_TRIAL"
+            parent,=m.campaign.ledger_rows(t.task)
+            assert not numerical
+        service.disconnect()
+        service=m.Service(file,key)
+        request.addfinalizer(service.close)
+        api=m.create(service)
+        available=asyncio.run(call("workflow_status"))
+        assert available["next_action"]=="workflow_run",available
+        assert available["request"]==held["request"] and not numerical
     assert asyncio.run(call("workflow_run"))["state"]=="QUEUED_ONLY"
     assert asyncio.run(call("workflow_run"))["state"]=="IN_PROGRESS"
     service.disconnect()  # observer EOF after acceptance does not cancel the Job
@@ -243,6 +266,10 @@ temp="115" if "(10[W/(m^2*K)])*(T-300[K])" in source else "131" if "9500[W/m^2]"
     if pending:
         rows=m.campaign.ledger_rows(t.task)
         assert len(rows)==(2 if controls=="ACCEPT" else 1),result
+        if cached:
+            assert parent==rows[0]
+            archive,=(root/".paper2simu-science").glob("*/prior-*.json")
+            assert m.wf.read(archive)==held["request"]
         assert len({r["deadline_ns"] for r in rows})==1
         assert len({r["first_submit_ns"] for r in rows})==1
         assert all(r["submissions"]==1 and r["independent_sha256"] and r["guard"]["state"]=="DISARMED"
