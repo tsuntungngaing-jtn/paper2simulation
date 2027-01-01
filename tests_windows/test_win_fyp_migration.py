@@ -132,7 +132,13 @@ temp="115" if "(10[W/(m^2*K)])*(T-300[K])" in source else "131" if "9500[W/m^2]"
         queue.validate(reg,changed)
 
     file=tmp_path/"host.json"
-    key=m.prepare(t.task,file,drill=True)
+    if controls=="first":
+        from scripts import managed_queue as driver
+        auto=driver.register_selection(selection,m.sha(selection),drill=True)
+        file,key,op=auto[-1][driver.head(*auto)]
+        assert op=="new300" and len(auto[-1])==1
+    else:
+        key=m.prepare(t.task,file,drill=True)
     service=m.Service(file,key)
     request.addfinalizer(service.close)
     api=m.create(service)
@@ -244,6 +250,12 @@ temp="115" if "(10[W/(m^2*K)])*(T-300[K])" in source else "131" if "9500[W/m^2]"
         else:
             assert all("*/48.0;" in source for source in recipes[2:])
     assert len({r["deadline_ns"] for r in rows})==1
+    if controls=="first":
+        reopened=driver.register_selection(selection,m.sha(selection),drill=True)
+        assert reopened[-1][root.name]==(file,key,op)
+        recorded=[m.wf.read(p) for p in (parent/".fyp-runs").glob("p2s-*.json")]
+        assert len(recorded)==len(rows)
+        assert {p["cells"][6] for p in recorded}=={r["input_sha256"] for r in rows}
     import sqlite3
     from contextlib import closing
     with closing(sqlite3.connect(parent/".fyp.sqlite3")) as db:

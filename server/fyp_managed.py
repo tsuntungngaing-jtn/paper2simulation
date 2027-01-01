@@ -256,6 +256,7 @@ def dispatch(owner, run):
         require(current==name and done.get(name,{}).get("owner",owner.key)==owner.key,
                 f"no skip, duplicate or owner change, current={current}")
 
+        rows=[]
         def save(event):
             event.update(owner=owner.key,round_id=frozen["round_id"])
             if event.get("complete"):
@@ -264,6 +265,8 @@ def dispatch(owner, run):
             done[name] = event
             db.execute("INSERT INTO journal VALUES(?,?,?)",(pin,name,json.dumps(event,allow_nan=False)))
             db.commit()
+            from .fyp_board import publish
+            publish(file.parent,owner.task,rows,event)
             remaining = [k for k in cases if not done.get(k,{}).get("complete")]
             conditional=[k for k in cases if done.get(k,{}).get("action")=="CONDITIONAL_PASS"]
             return dict(state=event["action"],case=event,remaining=remaining,
@@ -350,7 +353,7 @@ def dispatch(owner, run):
 
 
 
-def prepare(selection, expected):
+def prepare(selection, expected, *, reuse=False):
     """Compile the host-reviewed ordered selection without submitting or enrolling."""
     require(sha(direct(selection))==expected,"selection digest")
     spec=wf.read(selection)
@@ -365,6 +368,10 @@ def prepare(selection, expected):
         cases[name]={k:v for k,v in item.items() if k!="directory"}
     frozen={k:v for k,v in spec.items() if k!="selected"}
     frozen.update(cases=cases,selection_sha256=expected)
+    if reuse and file.exists():
+        require(direct(file).read_text(encoding="utf8")==json.dumps(frozen,indent=2,allow_nan=False),
+                "changed frozen register")
+        return sha(file)
     validate(file,frozen)
     # Preserve the exact authorized order. wf.encode sorts mapping keys.
     with file.open("x",encoding="utf8") as stream:

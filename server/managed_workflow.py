@@ -747,8 +747,8 @@ def create(service,*,incident=None,personal=None):
     return api
 
 
-def prepare(task, output, *, peer=None, original=None, drill=False, personal=False):
-    """Create a proposed enrollment only. Host approval and registration remain separate."""
+def prepare(task, output, *, peer=None, original=None, drill=False, personal=False, reuse=False):
+    """Bind an existing host grant. Never infer new authority from paper content."""
     from .score_binding import prepare_task
     task=prepare_task(task)
     root=task.parent
@@ -802,8 +802,11 @@ def prepare(task, output, *, peer=None, original=None, drill=False, personal=Fal
     file=Path(output).resolve()
     require(not file.is_relative_to(root),"WRONG_ROOT")
     import json
-    with file.open("x",encoding="utf8") as out:
-        json.dump(cfg,out,indent=2)
+    if reuse and file.exists():
+        require(wf.read(file)==cfg,"CHANGED_ENROLLMENT")
+    else:
+        with file.open("x",encoding="utf8") as out:
+            json.dump(cfg,out,indent=2)
     key=sha(file)
     with enrolled(file,key,cfg["operation_id"]):
         return key

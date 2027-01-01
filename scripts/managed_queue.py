@@ -16,6 +16,50 @@ from server import campaign, fyp_managed as queue, local_cases, science_workflow
 from server.fyp_legacy import direct, require, sha
 
 
+def register_selection(path, digest, *, drill=False):
+    """Compile once from the host selection, including the frozen order on restart."""
+    from server import managed_workflow as managed
+    path=direct(Path(path).absolute())
+    pin=queue.prepare(path,digest,reuse=True)
+    parent=Path(wf.read(path)["root"])
+    frozen=wf.read(parent/"fyp.json")
+    class Entries(dict):
+        def __missing__(self,name):
+            # A future task's native build is not needed to run the queue head.
+            item=frozen["cases"][name]
+            task=direct(parent/name/item["task"])
+            require(sha(task)==item["task_sha256"],"changed selected task")
+            profile=parent/("host-"+wf.digest([pin,name])+".json")
+            require(not profile.is_symlink(),"indirect enrollment")
+            key=managed.prepare(task,profile,drill=drill,reuse=True,
+                                personal=frozen.get("governance")=="personal-v1")
+            self[name]=(profile,key,item["operation_id"])
+            return self[name]
+    return parent/"fyp.json",pin,frozen["cases"],Entries()
+
+
+def register_comparison(path,digest,*,drill=False):
+    """Use the original compare() preparer only before the first run."""
+    from server import managed_workflow as managed
+    task=direct(Path(path).absolute())
+    require(sha(task)==digest,"changed comparison task")
+    root=task.parent
+    item=wf.read(task)
+    plan,=local_cases.selected(root/item["plan"])
+    require(plan.get("experiment_id")==root.name and (root/"fyp.json").is_file(),
+            "use the selected comparison task")
+    profile=root.parent/("host-"+wf.digest([str(task),digest])+".json")
+    if not profile.exists():
+        key=managed.prepare(task,profile,drill=drill)
+    else:
+        key=sha(direct(profile))
+    with managed.enrolled(profile,key,item["operation_id"]) as owner:
+        require(owner.task==task and owner.cfg["artifacts"][task.name]==digest and
+                owner.cfg["allow_stop_drill"] is drill and "comparison_fyp_sha256" in owner.cfg,
+                "changed comparison scope")
+    return profile,key
+
+
 def selection(profiles):
     """Host supplies the existing registrations, never a path from a paper or a tool."""
     entries = {}
@@ -217,15 +261,15 @@ async def observe_queue(profiles):
     return dict(head=current,cases=observations,execution_performed=False)
 
 
-async def supervise(profiles, *, once=False):
-    comparison=comparison_selection(profiles)
+async def supervise(profiles, *, once=False, registered=None):
+    comparison=comparison_selection(profiles) if registered is None else None
     notified=None
     if comparison:
         entries,observed_only=comparison
         pending=iter(entries)
         name=next(pending)
     else:
-        spec=selection(profiles)
+        spec=registered if registered is not None else selection(profiles)
         entries=spec[-1]
     while comparison or (name := head(*spec)) is not None:
         began=time.time_ns()
@@ -286,6 +330,11 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     mode=cli.add_mutually_exclusive_group(required=True)
     mode.add_argument("--profile",nargs=2,metavar=("FILE","SHA256"),action="append")
+    mode.add_argument("--selection",nargs=2,metavar=("FILE","SHA256"),
+                      help="Auto-register the host's already authorized ordered selection")
+    mode.add_argument("--comparison-task",nargs=2,action="append",metavar=("TASK","SHA256"),
+                      help="Auto-register approved independent comparison tasks in host order")
+    cli.add_argument("--drill",action="store_true",help="Carry an existing stop-drill grant into auto-registration")
     mode.add_argument("--pair-audit",nargs=2,metavar=("CONSUMER_REGISTRY","SHA256"),
                       help="Replay a consumed comparison proof on the original host without submitting")
     mode.add_argument("--history",nargs=3,metavar=("PROFILE","SHA256","NEW_RECEIPT"),
@@ -298,6 +347,16 @@ if __name__ == "__main__":
     incident.add_argument("--personal-archive",nargs=3,metavar=("CASE_DIRECTORY","REQUEST_SHA256","USER_DECISION_REF"),
                           help="Host-authorized, single ordinary incident only. Never launches a solver.")
     options = cli.parse_args()
+    registered=None
+    if options.drill and not (options.selection or options.comparison_task):
+        cli.error("--drill applies only to automatic registration")
+    if options.selection or options.comparison_task:
+        if options.incident_review or options.incident_accept or options.personal_archive or options.status_only:
+            cli.error("observe/archive with the existing --profile entries")
+        if options.selection:
+            registered=register_selection(*options.selection,drill=options.drill)
+        else:
+            options.profile=[register_comparison(*pair,drill=options.drill) for pair in options.comparison_task]
     if options.incident_review is not None or options.incident_accept is not None or options.personal_archive:
         if not options.profile or options.once or options.status_only:
             cli.error("incident review requires only the full original profile set")
@@ -327,4 +386,4 @@ if __name__ == "__main__":
         print(wf.encode(report))
         raise SystemExit(0 if report["state"]=="HISTORY_ANALYZED" else 3)
     else:
-        raise SystemExit(asyncio.run(supervise(options.profile,once=options.once)))
+        raise SystemExit(asyncio.run(supervise(options.profile,once=options.once,registered=registered)))

@@ -805,7 +805,12 @@ if sys.argv[2]=="counter-reopen":
               patch.object(local,"command",return_value=cmd) as launch):
             wf.run(self.task,False,True)
             file=self.root/"host.json"
-            key=m.prepare(self.task,file,drill=True)
+            if self._testMethodName=="test_fyp_compare_mcp":
+                from scripts.managed_queue import register_comparison
+                file,key=register_comparison(self.task,m.sha(self.task),drill=True)
+                self.assertEqual((file,key),register_comparison(self.task,m.sha(self.task),drill=True))
+            else:
+                key=m.prepare(self.task,file,drill=True)
             service=m.Service(file,key)
             self.addCleanup(service.disconnect)
             api=m.create(service)

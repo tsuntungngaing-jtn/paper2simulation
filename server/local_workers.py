@@ -95,6 +95,8 @@ def _comsol(plan,independent):
             from .transient import contract
             native.transient=contract(plan)
         native.prepare_held()
+        from .vendor_connect import remember_java
+        remember_java(native.root)
         if independent:
             from .managed_job import compile_reader
             compile_reader(native)
@@ -152,6 +154,11 @@ def fluent_modern(plan, mode):
         vendor_label=canonical_release(observed)!=version
         if canonical_release(observed) not in ALIASES[target]:
             raise ValueError("unexpected Fluent version")
+        if target=="24.2":
+            from .vendor_connect import remember, PC7
+            if PC7:
+                remember(dict(route="pyfluent",host=PC7,version=target,observed_version=version,
+                              observed_api=getattr(pf,"__version__",None)))
         if mode in ("reopen","counter-reopen"):
             with lock_input(output), lock_input(pair_root/"result.dat.h5"):
                 pair = fr._read_receipt(root/"saved.json")

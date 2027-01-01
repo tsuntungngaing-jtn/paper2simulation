@@ -12,6 +12,16 @@ if __name__=="__main__":
     from server.managed_workflow import Service,create
     service=Service(os.environ["P2S_ENROLLMENT"],os.environ["P2S_ENROLLMENT_SHA256"],
                     enable_stop=os.environ.get("P2S_SCOPED_STOP")=="1")
+    # This transport serves one pinned enrollment. Its independent workers
+    # inherit the same installation even after another release is installed.
+    if "COMSOL_ROOT" not in os.environ:
+        import hashlib
+        import json
+        raw=service.file.read_bytes()
+        if hashlib.sha256(raw).hexdigest()==service.key:
+            root=json.loads(raw).get("solver_root")
+            if root:
+                os.environ["COMSOL_ROOT"]=root
     try:
         create(service,incident=os.environ.get("P2S_INCIDENT_ACTION"),
                personal=args.personal_archive).run(transport="stdio")

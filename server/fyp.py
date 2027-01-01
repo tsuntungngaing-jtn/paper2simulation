@@ -51,7 +51,7 @@ def decide(base, rows, result, now, *, doc=None):
     elif doc is not None:
         out["numerical_status"]="NOT_RUN"
     if trials:
-        out["rounds"] = [dict({k:t.get(k) for k in ("asset","decision","scores","trial_plan","test_result","axis","elapsed_s","reason","selected_after")},
+        out["rounds"] = [dict({k:t.get(k) for k in ("asset","decision","scores","trial_plan","test_result","axis","elapsed_s","reason","selected_after","point","method")},
                               **({"verification":t["verification"]} if t.get("verification") else {}),
                               reopen=t.get("events",{}).get("reopen"),
                               remaining_ns=max(0,end-t["finished_ns"]) if t.get("finished_ns") else None)
@@ -97,6 +97,39 @@ def retain_expired_evidence(event, previous, rows):
         event.pop("numerical_status",None)
 
 
+def register_round(path, doc):
+    """Project an authorized ordinary selection into the local queue, in source order."""
+    from .case_flow import source
+    from .campaign import ledger_rows
+    from .revision_assets import immutable
+    root = path.parent
+    rnd = doc["round_evidence"]
+    plan, = local.selected(root/doc["plan"])
+    if "experiment_id" in plan or ledger_rows(path) or local.identity(plan)!=local.identity(doc):
+        raise ValueError("use original register or comparison enrollment")
+    source(root,doc,plan)
+    selection = wf.read(root/rnd["selection"])
+    cases = {}
+    for item in selection["cases"]:
+        here = local.identity(item)==local.identity(doc)
+        name = path.name if here else item.get("task")
+        if not name or Path(name).name!=name or (root/name).resolve()!=root/name or name in cases:
+            raise ValueError("ambiguous ordered selection, use original fyp.json")
+        task = doc if here else wf.read(root/name)
+        evidence = task["round_evidence"]
+        if (local.identity(task)!=local.identity(item) or task["paper"]!=doc["paper"]
+                or any(evidence[k]!=rnd[k] for k in ("round_id","selection","paper_sha256"))
+                or not here and ledger_rows(root/name)):
+            raise ValueError("different selected task or prior submission")
+        case = task["case_id"]
+        cases[name] = dict(case_id=case,reference=dict(case_id=case,source=evidence["metrics_source"],
+                                                       metrics_sha256=wf.digest(task["metrics"])))
+    if not cases or next(iter(cases))!=path.name:
+        raise ValueError("start with the first selected task")
+    frozen = dict(paper=doc["paper"],round_id=rnd["round_id"],cases=cases)
+    immutable(root/"fyp.json",json.dumps(frozen,indent=2,allow_nan=False).encode())
+
+
 def dispatch(run, mode, path, execute, observations, *, owner=None):
     if owner is not None and mode!="compare":
         if mode!="new":
@@ -117,11 +150,19 @@ def dispatch(run, mode, path, execute, observations, *, owner=None):
     from .fyp_managed import protect
     protect(root)
     doc = wf.read(path)
+    if (mode=="new" and "score_binding" in doc and "round_evidence" in doc
+            and (not manifest.exists() or path.name not in wf.read(manifest)["cases"])):
+        from .score_binding import prepare_task
+        path=prepare_task(path)
+        doc=wf.read(path)
     identity = local.identity(doc)
     if not manifest.exists() and not dbfile.exists():
-        if doc.get("fyp") or doc.get("level") in ("L1","L2") or any(x.startswith(("cand-","fyp")) for x in identity):
+        required=doc.get("fyp") or doc.get("level") in ("L1","L2") or any(x.startswith(("cand-","fyp")) for x in identity)
+        if not required:
+            return run(mode,path,execute,observations)
+        if mode!="new" or not doc.get("round_evidence"):
             raise ValueError("missing frozen fyp.json")
-        return run(mode,path,execute,observations)
+        register_round(path,doc)
     frozen = wf.read(manifest)
     cases = frozen["cases"]
     if not cases or len({v["case_id"].casefold() for v in cases.values()})!=len(cases) or identity[:2]!=(frozen["paper"].casefold(),cases[path.name]["case_id"].casefold()):
@@ -171,6 +212,7 @@ def dispatch(run, mode, path, execute, observations, *, owner=None):
                              and event["physical_pass"] is True)):
                         return result_for(event)
             raise ValueError(f"no resubmission or skip, current={current}")
+        base,rows=None,[]
         def save(event):
             if owner is not None:
                 event["owner"]=owner.key
@@ -185,6 +227,9 @@ def dispatch(run, mode, path, execute, observations, *, owner=None):
             done[path.name]=event
             db.execute("INSERT INTO journal VALUES(?,?,?)",(pin,path.name,json.dumps(event)))
             db.commit()
+            from .fyp_board import publish
+            if base:
+                publish(root,path,[base,*rows],event)
             return result_for(event)
         case=cases[path.name]
         ref=case.get("reference")
