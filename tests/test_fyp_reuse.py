@@ -79,6 +79,7 @@ def example(tmp_path,monkeypatch):
     event=dict(action="DIAGNOSE",rounds=[trial,revision])
     for _ in range(2):
         board.publish(tmp_path,task,rows()+[dict(rows()[0],submissions=0)],event)
+        assert len(list((tmp_path/".fyp-runs").glob("*.json")))==2
     return task,event
 
 

@@ -53,8 +53,9 @@ def record(doc,row,index,trial,event):
                                              "first_submit_ns","deadline_ns","operation_id"))):
         return
     host=socket.gethostname()
-    identity=pick(row,"operation_id job_root_pid job_created first_submit_ns deadline_ns input_sha256")
-    run="p2s-"+digest([host,identity])
+    keys="paper case_id operation_id job_root_pid job_created first_submit_ns deadline_ns input_sha256"
+    identity=pick(row,keys)
+    run="p2s-"+digest([host]+[row.get(k) for k in keys.split()])
     if trial.get("asset")!=row["input_sha256"]:
         trial={}
     events=round_events.describe(row)
@@ -62,7 +63,7 @@ def record(doc,row,index,trial,event):
     decision=trial.get("decision")
     scores={}
     if (row["state"]=="CLOSED" and row.get("exit_code")==row.get("active_at_close")==0
-            and decision!="INVALID" and events.get("termination")!="LIMIT_UNCONFIRMED"):
+            and decision!="INVALID" and events.get("termination") in ("CONVERGED","SOLVER_RETURNED")):
         for name,values in (trial.get("scores") or {}).items():
             if public(name):
                 scores[name]=pick(values,"unit reference actual mode error status formula source window")
@@ -86,6 +87,9 @@ def record(doc,row,index,trial,event):
         payload=encode(dict(detail=run+".json",sha256=digest(summary),decision=summary["decision"]))
     updated=datetime.fromtimestamp((row.get("finished_ns") or row["first_submit_ns"])/1e9,timezone.utc)
     next_step=pick(event.get("next_review"),"state next_action method")
+    rounds=event.get("rounds") or []
+    if index+1<len(rounds):
+        next_step=pick(rounds[index+1],"axis method asset")
     cells=[run,public(doc.get("task_id")) or public(row.get("case_id")) or public(doc.get("case_id")),
            public(doc.get("paper")),host,encode(dict(identity,solver=public(row.get("solver")),
            case=public(row.get("case_id")),version=public((row.get("readback") or {}).get("version")))),
@@ -132,7 +136,7 @@ def publish(parent,task,rows,event):
                 except FileExistsError:
                     pass
                 finally:
-                    Path(temp.name).unlink()
+                    Path(temp.name).unlink(missing_ok=True)
             queued=True
         if queued and target:
             # No synchronous API calls inside an execution lock or guard.
