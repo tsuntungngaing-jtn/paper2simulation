@@ -46,11 +46,10 @@ def register_comparison(path,digest,*,drill=False):
     root=task.parent
     item=wf.read(task)
     plan,=local_cases.selected(root/item["plan"])
-    require(plan.get("experiment_id")==root.name and (root/"fyp.json").is_file(),
-            "use the selected comparison task")
+    require(plan.get("experiment_id")==root.name,"use the selected comparison task")
     profile=root.parent/("host-"+wf.digest([str(task),digest])+".json")
     if not profile.exists():
-        key=managed.prepare(task,profile,drill=drill)
+        key=managed.prepare(task,profile,drill=drill,reuse=True)
     else:
         key=sha(direct(profile))
     with managed.enrolled(profile,key,item["operation_id"]) as owner:

@@ -695,7 +695,8 @@ class Compare(unittest.TestCase):
                     prediction="recover signed balance",falsifier="residual unchanged") for c in pool}
         self.task.write_text(json.dumps(doc))
         self.auth.write_text(json.dumps(dict(wf.read(self.auth),metrics_sha256=wf.digest(doc["metrics"]))))
-        self.frozen()
+        if self._testMethodName!="test_fyp_compare_mcp":
+            self.frozen()
         def drill(path):
             base,=local.run(self.plan,status=True)
             folder=self.folder/"stop-drill"
@@ -808,6 +809,8 @@ if sys.argv[2]=="counter-reopen":
             if self._testMethodName=="test_fyp_compare_mcp":
                 from scripts.managed_queue import register_comparison
                 file,key=register_comparison(self.task,m.sha(self.task),drill=True)
+                self.assertEqual(wf.read(self.folder/"fyp.json")["cases"][self.task.name]["reference"]["metrics_sha256"],
+                                 wf.digest(wf.read(self.task)["metrics"]))
                 self.assertEqual((file,key),register_comparison(self.task,m.sha(self.task),drill=True))
             else:
                 key=m.prepare(self.task,file,drill=True)

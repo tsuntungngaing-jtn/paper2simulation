@@ -6,7 +6,7 @@
 
 - 普通单案沿用 `python -B scripts/case_flow.py new TASK --execute`。存在原清单时直接使用。全新 FYP 工况已有原文、选点、授权和评分绑定时自动生成本地清单。多案保留选点顺序，其他条目的 task 指向同目录任务。资料不能唯一对应时沿用原完整清单，不能把第一案当作全部。
 - 受管队列可用 `python -B scripts/managed_queue.py --selection FILE SHA256`。使用原主机批准的 selection 文件，按原顺序生成并复用清单及 host 配置。轮到工况时才需要对应构建。已有手工登记仍用原 `--profile FILE SHA256`。恢复前由原服务读取状态并核对归属。
-- 新独立对照用 `python -B scripts/managed_queue.py --comparison-task TASK SHA256`，按批准顺序重复该选项。沿用原配对规则、独立实验标识和已有比较清单。仅在原范围含停止演练时传 `--drill`。自动登记不授予额外权限。旧实验不要重建登记。
+- 新独立对照用 `python -B scripts/managed_queue.py --comparison-task TASK SHA256`，按批准顺序重复该选项。复用已有比较清单。新实验还没有清单时，沿用原配对核验，从已批准的独立实验和评分来源自动生成清单。仅在原范围含停止演练时传 `--drill`。自动登记不授予额外权限。旧实验不要重建登记。
 - 现有执行者仍持有互斥与 Guard。首投开始计时，保存、独立重开、复核和纠偏共享原截止。中断先查原作业，历史握手不证明当前作业存活或科学达标。
 
 ## 看板

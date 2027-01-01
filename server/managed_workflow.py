@@ -768,6 +768,16 @@ def prepare(task, output, *, peer=None, original=None, drill=False, personal=Fal
         from .version_comparison import compare
         require(not original and not register(root).exists(), "MIXED_COMPARISON_SCOPE")
         prepared=compare(task,doc,plan,False)
+        if reuse and not (root/"fyp.json").exists():
+            from .revision_assets import immutable
+            require(prepared["state"]=="COMPARISON_READY" and not (root/".fyp.sqlite3").exists(),
+                    "use the original comparison register")
+            evidence=doc["round_evidence"]
+            ref=dict(case_id=doc["case_id"],source=evidence["metrics_source"],
+                     metrics_sha256=wf.digest(doc["metrics"]))
+            entry=dict(case_id=doc["case_id"],operation_id=doc["operation_id"],reference=ref)
+            frozen=dict(paper=doc["paper"],round_id=evidence["round_id"],cases={task.name:entry})
+            immutable(root/"fyp.json",wf.encode(frozen).encode())
         if "comparison_location" in prepared:
             require(prepared["state"]=="COMPARISON_READY","use the original external comparison profile")
             cfg["comparison_location"]=prepared["comparison_location"]
