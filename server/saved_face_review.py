@@ -13,10 +13,11 @@ FIELDS = {"forward_flux", "reverse_flux", "per_branch_flux", "profile", "transve
 
 def _read(owner, base, row, trial, plan_hash):
     """Authenticate the actual completed pair, including any separate counter receipt."""
-    return _verified(owner.root, owner.key, row, trial, plan_hash, lambda: owner.check(row, base))
+    require(owner.key and row.get("workflow_owner") == owner.key, "wrong saved field owner")
+    return _verified(owner.root, row, trial, plan_hash, lambda: owner.check(row, base))
 
 
-def _verified(root, owner_key, row, trial, plan_hash, audit):
+def _verified(root, row, trial, plan_hash, audit):
     from . import face_observations
     folder = Path(row["folder"])
     require(folder.resolve(strict=True) == folder and folder.parent == root / ".paper2simu-local",
@@ -31,7 +32,7 @@ def _verified(root, owner_key, row, trial, plan_hash, audit):
         reader = view["readback"]
         events = round_events.describe(row)
         binding = trial["verification"]["binding"]
-        require(row["workflow_owner"] == owner_key and row["input_sha256"] == trial["asset"]
+        require(row["input_sha256"] == trial["asset"]
                 and events["job_key"] == binding["job"] == trial["events"]["job_key"]
                 and events["termination"] == "CONVERGED" and events["save"] == events["reopen"] == "VERIFIED"
                 and binding["terminal"] == row["terminal_sha256"] and binding["checkpoint"] == row["saved"]
@@ -55,19 +56,34 @@ def _verified(root, owner_key, row, trial, plan_hash, audit):
 
 def measured(doc, row, events, binding):
     """Re-derive only from this sealed Job. Never take measurements from an exported review."""
+    return _measurement(doc, row, events, binding)["observations"]
+
+
+def _measurement(doc, row, events, binding):
     import sqlite3
     from . import improve_case, local_cases
     from .clinic_approval import sha
     from .managed_workflow import Enrollment, audit
     root = Path(row["folder"]).parent.parent
-    pin = root / ".paper2simu-science" / wf.digest(binding["identity"][:2])[:24] / "submitted.json"
+    key = local_cases.identity(doc)
+    pin = root / ".paper2simu-science" / wf.digest(list(key[:2]))[:24] / "submitted.json"
+    owner = managed_job.binding.get()
+    ordinary = owner is None and row.get("workflow_owner") is None
     try:
-        base, revisions = improve_case.history(root, row)
+        if ordinary:
+            rows = campaign.case_rows(root, key)
+            require(rows and all(r.get("workflow_owner") is None and not r.get("s09_profile")
+                                 for r in rows), "mixed saved face ownership")
+            base, *revisions = rows
+        else:
+            base, revisions = improve_case.history(root, row)
     except sqlite3.Error as exc:
         raise ValueError("unavailable saved face ledger") from exc
-    require(base and base.get("workflow_owner") and doc.get("analysis_type") != "transient"
-            and sha(pin) == base["science_snapshot_sha256"]
-            and binding["verification"] == wf.read(pin)["verification_sha256"] == wf.digest(doc["numerical_verification"]),
+    require(base and (ordinary or base.get("workflow_owner")) and doc.get("analysis_type") != "transient"
+            and binding["identity"] == list(key) and binding["solver"] == row["solver"] == "fluent"
+            and sha(pin) == base["science_snapshot_sha256"], "unbound saved face plan")
+    frozen = wf.read(pin)
+    require(binding["verification"] == frozen["verification_sha256"] == wf.digest(doc["numerical_verification"]),
             "unbound saved face plan")
     # Status calls decorate the ledger row. Audit the actual terminal, never the decoration.
     matches = [r for r in [base,*revisions] if r.get("terminal_sha256") == binding["terminal"]]
@@ -79,11 +95,22 @@ def measured(doc, row, events, binding):
             and row["first_submit_ns"]==base["first_submit_ns"] and row["deadline_ns"]==base["deadline_ns"],
             "different saved face case")
     trial = dict(asset=binding["job"][-1], events=events, verification=dict(binding=binding))
-    owner = managed_job.binding.get()
     if isinstance(owner, Enrollment):
-        return _read(owner,base,row,trial,binding["verification"])["observations"]
-    return _verified(root, base["workflow_owner"], row, trial, binding["verification"],
-                     lambda: audit(row, root))["observations"]
+        return _read(owner,base,row,trial,binding["verification"])
+    if ordinary:
+        # An ordinary revision belongs to the original native Job, not to an
+        # Enrollment. Verify both terminals, not just a shared null owner.
+        require(base["solver"] == "fluent" and base["input_sha256"] == frozen["asset_sha256"]
+                and frozen["metrics"] == doc["metrics"] and base["submissions"] == row["submissions"] == 1
+                and base["deadline_ns"] - base["first_submit_ns"] == local_cases.FOUR_HOURS_NS,
+                "unbound ordinary saved face parent")
+        if row is not base:
+            require(row["metrics"] == frozen["metrics"] and row["evidence"]["parent_job"]
+                    == [base["job_root_pid"], base["job_created"]], "different saved face parent Job")
+            audit(base, root)
+    else:
+        require(row.get("workflow_owner") == base["workflow_owner"], "wrong saved field owner")
+    return _verified(root, row, trial, binding["verification"], lambda: audit(row, root))
 
 
 def scalar(obs, spec, condition, flow):
@@ -106,26 +133,37 @@ def scalar(obs, spec, condition, flow):
     return value
 
 
-def collect(folder, doc, report, history):
-    """Called only by next_review under the original host lock and managed binding."""
+def collect(folder, doc, report, history, *, task=None):
+    """Attach a diagnostic receipt to the original case, never a release."""
     from .managed_workflow import Enrollment, expired
     from .numerical_verification import prior_observation, requirements
     owner = managed_job.binding.get()
-    if (not isinstance(owner, Enrollment) or owner.plan["solver"] != "fluent"
-            or doc.get("analysis_type") == "transient"
-            or owner.cfg.get("action") != "RUN_AND_REVIEW" or not history):
+    if doc.get("analysis_type") == "transient" or not history:
+        return
+    if owner is not None:
+        if (not isinstance(owner, Enrollment) or owner.plan["solver"] != "fluent"
+                or owner.cfg.get("action") != "RUN_AND_REVIEW"):
+            return
+        task = owner.task
+    elif task is None:
         return
     plan = doc.get("numerical_verification") or {}
     needed = FIELDS.intersection(requirements(doc).get("required_observations", ()))
     source = prior_observation(doc,history) or history[-1]
     verification = source.get("verification") or {}
+    if owner is None and (verification.get("binding") or {}).get("solver") != "fluent":
+        return
     if not needed or not any(verification.get("checks", {}).get("condition/"+key, {}).get("missing")
                              for key in needed):
         return
     plan_hash = wf.digest(plan)
-    require(owner.folder == folder and owner.task.parent == owner.root and wf.read(owner.task) == doc
+    key = campaign.local_cases.identity(doc)
+    if owner is not None:
+        require(owner.folder == folder and task.parent == owner.root and key == owner.identity,
+                "changed saved field scope")
+    require(folder == task.parent / ".paper2simu-science" / wf.digest(list(key[:2]))[:24] and wf.read(task) == doc
             and report["binding"]["verification_sha256"] == plan_hash, "changed saved field scope")
-    rows = campaign.ledger_rows(owner.task)
+    rows = campaign.ledger_rows(task)
     require(len(rows) == len(history) and rows[0]["deadline_ns"] == report["deadline_ns"]
             and all(r["state"] == "CLOSED" for r in rows), "unfinished or changed saved field history")
     base = rows[0]
@@ -137,7 +175,12 @@ def collect(folder, doc, report, history):
             return
         if trial.get("decision") == "INVALID" or not (trial.get("verification") or {}).get("binding"):
             continue
-        item = _read(owner, base, row, trial, plan_hash)
+        if owner is None:
+            require(row.get("workflow_owner") is None and row["input_sha256"] == trial["asset"],
+                    "different ordinary saved face trial")
+            item = _measurement(doc, row, trial["events"], trial["verification"]["binding"])
+        else:
+            item = _read(owner, base, row, trial, plan_hash)
         reader = item["reader"]
         identity = (reader["pid"], reader["created_at"])
         require(identity not in readers, "duplicate independent reader")
@@ -149,8 +192,9 @@ def collect(folder, doc, report, history):
     managed_job.check_open()
     if not jobs or expired(base):
         return
-    require(campaign.ledger_rows(owner.task) == rows, "changed jobs during saved field review")
-    receipt = dict(owner=owner.key, identity=list(owner.identity), experiment=owner.plan.get("experiment_id"),
+    require(campaign.ledger_rows(task) == rows, "changed jobs during saved field review")
+    receipt = dict(owner=owner.key if owner else None, identity=list(key),
+                   experiment=owner.plan.get("experiment_id") if owner else None,
                    first_submit_ns=base["first_submit_ns"], deadline_ns=base["deadline_ns"],
                    task_sha256=wf.digest(doc), verification_sha256=plan_hash, required=sorted(needed),
                    execution_authorized=False, jobs=jobs)

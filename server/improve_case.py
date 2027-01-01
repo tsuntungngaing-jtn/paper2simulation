@@ -168,7 +168,7 @@ def run(path, execute=False, *, supplement=None):
                 out.pop("round_reviews",None)
                 out["review_error"]=str(exc)
         from .next_review import attach
-        attach(folder,source_doc,report,out,execute)
+        attach(folder,source_doc,report,out,execute,task=path)
         data = wf.encode(out)
         journal = folder / "improvements"
         journal.mkdir(exist_ok=True)

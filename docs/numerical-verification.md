@@ -15,7 +15,13 @@ Prepare `numerical_verification` from the paper, governing equations, boundary c
 
 ### Saved Fluent face measurements
 
-For a new steady, single-phase Fluent 24.2 case, a condition can refer to a frozen signal such as
+For a sealed steady, single-phase Fluent 23.1 or 24.2 case, run
+`python -B -m server.setting_review <task.json> --output <separate-directory>`
+to inspect saved faces without starting Fluent. Ordinary `case_flow` uses the original
+case ledger, submission snapshot and parent Job. Managed cases retain their owner.
+The separate report preserves missing fields and does not change the verdict or clock.
+
+For a new case, a condition can refer to a frozen signal such as
 
 ```json
 {"source":"fluent_saved_face","selection":"feed","normal":"inward","window":"steady","unit":"m/s","expression":"profile"}

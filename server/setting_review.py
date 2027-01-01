@@ -55,6 +55,10 @@ def packet_for(task):
     for item,row,trial in zip(packet["trials"],rows,history,strict=True):
         missing=[k for k in sorted(FIELDS) if k not in plan.get("conditions",{})
                  and "condition/"+k in item["conditions"]]
+        if row.get("workflow_owner") is None and doc.get("analysis_type") != "transient":
+            # Ordinary case_flow has no managed collector. Keep diagnostics
+            # separate even if the frozen plan did not request face checks.
+            missing=[*sorted(FIELDS),"geometry"]
         if not missing or item["decision"]=="INVALID" or not item["binding"]:
             continue
         try:

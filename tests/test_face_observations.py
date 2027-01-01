@@ -4,14 +4,14 @@ import pytest
 
 from server.face_observations import reconstruct
 
-def pair(root, fault=None, *, index=0):
+def pair(root, fault=None, *, index=0, version="24.2"):
     h5py=pytest.importorskip("h5py")
     case=root/"result.cas.h5"
     data=root/"result.dat.h5"
     # Two ports share the same named zone. Split only the first inlet into
     # triangles. Cell witnesses lie between x=0 (inlet) and x=1 (outlet).
     with h5py.File(case,"w") as c:
-        c["settings/Version"]=[b"24.2"]
+        c["settings/Version"]=[version.encode()]
         c["settings/Solver"]=[b"ANSYS_FLUENT"]
         c["settings/Thread Variables"]=[b"(39 (40 mass-flow-inlet feed 1)(\n))\n(39 (41 pressure-outlet drain 1)(\n))"]
         c["settings/Rampant Variables"]=[b""]
@@ -61,8 +61,9 @@ def pair(root, fault=None, *, index=0):
                                                  for p in (case,data)})
 
 
-def test_outward_and_local_decomposition(tmp_path):
-    row=pair(tmp_path)
+@pytest.mark.parametrize("version",["23.1","23.1.0","24.2"])
+def test_outward_and_local_decomposition(tmp_path,version):
+    row=pair(tmp_path,version=version)
     result=reconstruct(row)
     assert result["gaps"]==[]
     assert result["geometry"]["by_zone"]==dict(feed=1.5,drain=1.5)
@@ -79,6 +80,15 @@ def test_outward_and_local_decomposition(tmp_path):
     assert result["transverse"]["by_zone"]["drain"]==pytest.approx((2/3)**.5)
     assert result==reconstruct(row)
     assert len(list(tmp_path.iterdir()))==2
+
+
+def test_saved_face_release_must_match_reader(tmp_path):
+    with pytest.raises(ValueError,match="case format"):
+        reconstruct(pair(tmp_path,version="unknown"))
+    row=pair(tmp_path,version="23.1")
+    with pytest.raises(ValueError,match="reader version"):
+        reconstruct(dict(row,readback=dict(version="24.2")))
+    assert reconstruct(dict(row,readback=dict(version="23.1.0")))["gaps"]==[]
 
 
 def test_partial_field_keeps_discrete_observations(tmp_path):
@@ -188,3 +198,136 @@ def test_only_original_zero_step_trial_can_supply_fields(tmp_path, monkeypatch, 
     monkeypatch.setattr(face_observations,"reconstruct",lambda _:pytest.fail("read unauthorized fields"))
     with pytest.raises(ValueError):
         review._read(owner,base,row,trial,"plan")
+
+
+def ordinary_archive(root, fault=None):
+    """Issue a sealed parent and a different revision with no Managed owner."""
+    from contextlib import closing
+    import json
+    import sqlite3
+    from unittest.mock import patch
+    from test_revision_limit import archive, clinic, trace
+    from server import science_workflow as wf
+
+    def write(path,value):
+        path.write_text(json.dumps(value),encoding="utf8")
+        return trace.fr._hash(path)
+
+    with patch.object(clinic,"seal"):  # seal only the completed synthetic fixtures below
+        owner,base,_,first=archive(root,converged=True,initial=True)
+        _,_,child,second=archive(root,converged=True)
+    metrics=dict(bulk=dict(reference=90,unit="K",source="fixture",definition="mean"))
+    cfg=dict(trial_policy="response-v1",corrections=[],research_agent=True)
+    nv=dict(regime="steady fluid flow",version="23.1",review="fixture",veto=False,required_observations=["forward_flux"],
+            dataset="fixture",solution="fixture",solver_criterion="fixture",conditions={},
+            signals={},builds={},equations=["mass","momentum"],axes={},balances={},accuracy={})
+    doc=dict(paper=base["paper"],case_id=base["case_id"],operation_id=base["operation_id"],
+             plan="plan.json",metrics=metrics,numerical_verification=nv,improvement=cfg,revision=dict(authorized=True))
+    write(owner.task,doc)
+    (root/"in.cas.h5").write_bytes((first/"current.cas.h5").read_bytes())
+    base["science_snapshot_sha256"]=write(owner.folder/"submitted.json",dict(
+        asset_sha256=base["input_sha256"],metrics=metrics,verification_sha256=wf.digest(nv),
+        trial_policy_sha256=wf.digest(cfg)))
+    write(owner.folder/"correction-contract.json",dict(contract="fixture"))
+    base.update(job_root_pid=10,job_created=100)
+    base["guard"]["job_root_pid"]=10
+    child.update(revision_of=base["input_sha256"],metrics=metrics,correction_contract="fixture")
+    if fault=="parent":
+        child["evidence"]["parent_job"][1]+=1
+    (second/"current.cas.h5").write_bytes(b"revised fixture")
+    child["input_sha256"]=trace.fr._hash(second/"current.cas.h5")
+    for i,(row,folder) in enumerate(((base,first),(child,second))):
+        if not (fault=="mixed" and i):
+            row.pop("workflow_owner")
+        plan=dict(wf.read(folder/"plan.json"),version="23.1.0",case_sha256=row["input_sha256"],case="in.cas.h5")
+        write(folder/"plan.json",plan)
+        if not i:
+            write(root/"plan.json",plan)
+        row["plan_sha256"]=trace.fr.content_digest(plan)
+        row["saved"]=pair(folder,index=i,version="23.1")["saved"]
+        write(folder/"saved.json",row["saved"])
+        reader=dict(wf.read(folder/"readback.json"),pid=14+i,version="23.1.0")
+        row["readback"].update(reader)
+        write(folder/"readback.json",reader)
+        write(folder/"observed.json",dict(pid=14+i))
+        stream=folder/"iteration-output.json"
+        row["returned"]["output_sha256"]=write(stream,dict(wf.read(stream),input_sha256=row["input_sha256"]))
+        write(folder/"returned.json",row["returned"])
+        row["stream_binding"]=trace.bind(row)
+        clinic.seal(row)
+    with closing(sqlite3.connect(first.parent/"cases.sqlite3")) as db:
+        db.execute("CREATE TABLE cases(paper,id,op,data)")
+        db.execute("INSERT INTO cases VALUES (?,?,?,?)",(*owner.identity,json.dumps(base)))
+        db.execute("CREATE TABLE case_revisions(paper,case_id,input_sha256,data)")
+        db.execute("INSERT INTO case_revisions VALUES (?,?,?,?)",
+                   (*owner.identity[:2],child["input_sha256"],json.dumps(child)))
+        db.commit()
+    return owner.task
+
+
+def test_ordinary_saved_faces_after_expiry_are_read_only(tmp_path):
+    from server import case_flow, next_review, setting_review, science_workflow as wf
+    from server.saved_face_review import measured
+    task=ordinary_archive(tmp_path.resolve()/"case")
+    def hashes():
+        return {p:hashlib.sha256(p.read_bytes()).digest() for p in task.parent.rglob("*") if p.is_file()}
+    before=hashes()
+    assert case_flow.run("audit",task)["new_submissions"]==0
+    doc,rows,history,_,_=next_review.sealed_history(task)
+    packet=wf.read(setting_review.append(task,tmp_path/"evidence"))
+    assert not packet["execution_authorized"] and packet["deadline_ns"]==rows[0]["deadline_ns"]
+    for i,(row,t,trial) in enumerate(zip(rows,packet["trials"],history,strict=True)):
+        obs=measured(doc,row,trial["events"],t["binding"])
+        assert obs["forward_flux"]==t["saved_fields"]["forward_flux"]
+        assert obs["forward_flux"]["by_zone"]["feed"]==5+i
+        assert not obs["gaps"] and t["decision"]=="VERIFY"
+        for field,value in (("identity",["synthetic","channel","other"]),("verification","x"),
+                            ("readback","y"),("checkpoint",rows[1-i]["saved"])):
+            with pytest.raises(ValueError):
+                measured(doc,row,trial["events"],{**t["binding"],field:value})
+    assert hashes()==before
+
+
+def test_ordinary_review_uses_saved_fields_once_and_preserves_gaps(tmp_path,monkeypatch):
+    from server import next_review, research_agent, science_workflow as wf
+    task=ordinary_archive(tmp_path.resolve())
+    doc,rows,history,_,report=next_review.sealed_history(task)
+    folder=next(task.parent.glob(".paper2simu-science/*"))
+    before=wf.digest(history)
+    report.update(submitted=1,watch_end_tick=rows[0]["watch_end_tick"])
+    # Simulate consultation while both clocks of the fixture are open.
+    monkeypatch.setattr(next_review.time,"time_ns",lambda:rows[-1]["finished_ns"])
+    monkeypatch.setattr(next_review.time,"perf_counter_ns",lambda:100)
+    calls=[]
+    def consult(payload,until,**kw):
+        calls.append(payload["role"])
+        packet=payload["diagnosis"]
+        assert until==rows[0]["deadline_ns"] and not packet["execution_authorized"]
+        jobs=packet["saved_fields"]["jobs"]
+        assert [j["observations"]["forward_flux"]["by_zone"]["feed"] for j in jobs]==[5.,6.]
+        assert "frozen condition absent" in str(packet["checks"])
+        return dict.fromkeys(kw["schema"]["required"],"fixture")
+    monkeypatch.setattr(research_agent,"consult",consult)
+    for _ in range(2):
+        out=dict(state="DIAGNOSE",history=history)
+        next_review.attach(folder,doc,report,out,True,task=task)
+        packet=out["next_review"]
+        assert packet["research"]["state"]=="REVIEWED"
+        receipt=wf.read(folder/packet["saved_fields"]["record"])
+        assert receipt["owner"] is None and not receipt["execution_authorized"]
+        assert [j["terminal_sha256"] for j in receipt["jobs"]]==[r["terminal_sha256"] for r in rows]
+    assert calls==["propose","review"] and wf.digest(history)==before
+    monkeypatch.setattr(next_review.time,"time_ns",lambda:rows[0]["deadline_ns"])
+    out=dict(state="DIAGNOSE",history=history)
+    next_review.attach(folder,doc,report,out,True,task=task)
+    assert "saved_fields" not in out["next_review"] and calls==["propose","review"]
+
+
+@pytest.mark.parametrize("fault",["mixed","parent"])
+def test_ordinary_saved_faces_reject_wrong_parent_or_owner(tmp_path,fault):
+    from server import next_review, saved_face_review
+    task=ordinary_archive(tmp_path.resolve(),fault)
+    doc,rows,history,_,_=next_review.sealed_history(task)
+    trial=history[-1]
+    with pytest.raises(ValueError,match="ownership|parent Job|unbound saved face"):
+        saved_face_review.measured(doc,rows[-1],trial["events"],trial["verification"]["binding"])

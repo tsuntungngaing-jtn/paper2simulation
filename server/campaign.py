@@ -104,11 +104,15 @@ def one(path,execute,built,policy=None):
 
 def ledger_rows(path):
     """A campaign reserves one case directory. A study brief may have no plan."""
+    return case_rows(path.parent, local_cases.identity(wf.read(path)))
+
+
+def case_rows(root, key):
+    """Use the same single-case mapping for an already loaded ordinary task."""
     import json
     import sqlite3
     from contextlib import closing
-    key = local_cases.identity(wf.read(path))
-    file = path.parent / ".paper2simu-local" / "cases.sqlite3"
+    file = root / ".paper2simu-local" / "cases.sqlite3"
     try:
         file.stat()
     except FileNotFoundError:
@@ -116,7 +120,7 @@ def ledger_rows(path):
             raise ValueError("unresolved ledger path")
         if file.parent.exists() and any(x.name.startswith(("run-", "revision-")) for x in file.parent.iterdir()):
             raise ValueError("run without ledger")
-        if any((path.parent/".paper2simu-science").glob("*/submitted.json")):
+        if any((root/".paper2simu-science").glob("*/submitted.json")):
             raise ValueError("submission receipt without ledger")
         return []
     if file.resolve() != file:

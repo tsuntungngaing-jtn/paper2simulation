@@ -1,11 +1,12 @@
-"""Diagnostics from one sealed, stationary, single-phase Fluent 24.2 pair.
+"""Diagnostics from one sealed, stationary, single-phase Fluent 23.1 or 24.2 pair.
 
-The caller audits the enrollment and independent reader. No field sampled here
+The caller audits the Job and independent reader. No field sampled here
 replaces a frozen native report, a pressure tap, or a numerical error budget.
 """
 from pathlib import Path
 import re
 
+from .clinic_urf import ALIASES
 from .fluent_native_provider import _dataset
 from .fluent_settings import unique
 from .native_artifact import checked_file, verify_stream
@@ -56,14 +57,18 @@ def _chunks(group,n,unit):
     return result
 
 
-def _zones(case, mesh):
+def _zones(case, mesh, reader_version):
     import h5py
     def text(key):
         ds=_local(case,key)
         _need(isinstance(ds,h5py.Dataset) and not (ds.external or ds.is_virtual),"external case metadata")
         return unique(ds[:]).decode("utf8")
-    _need(text("settings/Version")=="24.2" and text("settings/Solver")=="ANSYS_FLUENT",
+    version=text("settings/Version")
+    _need(version in ("23.1","23.1.0","24.2") and text("settings/Solver")=="ANSYS_FLUENT",
           "unverified Fluent case format")
+    if reader_version is not None:
+        release="23.1.0" if version=="23.1" else version
+        _need(reader_version in ALIASES[release],"different Fluent reader version")
     threads=text("settings/Thread Variables")
     topology=_local(mesh,"faces/zoneTopology")
     ids=_dataset(topology,"id",h5py)[:]
@@ -167,11 +172,11 @@ def _mesh(mesh,n):
     return polygon,xyz
 
 
-def _read(case,data):
+def _read(case,data,reader_version):
     import numpy as np
     _need(set(_local(case,"meshes"))=={"1"},"ambiguous mesh")
     mesh=_local(case,"meshes/1")
-    zones,n=_zones(case,mesh)
+    zones,n=_zones(case,mesh,reader_version)
     steps=_local(data,"results")
     _need([s for s in steps if s.isdigit()]==["1"] and
           [s for s in _local(steps,"1") if s.startswith("phase-")]==["phase-1"],
@@ -256,4 +261,4 @@ def reconstruct(row):
         verify_stream(a,saved[cas.name])
         verify_stream(b,saved[dat.name])
         with h5py.File(a,"r") as case,h5py.File(b,"r") as data,np.errstate(over="raise",invalid="raise",divide="raise"):
-            return _read(case,data)
+            return _read(case,data,row.get("readback",{}).get("version"))

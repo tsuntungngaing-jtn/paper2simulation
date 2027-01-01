@@ -282,7 +282,7 @@ def dispatch(packet,doc,*,proposal=None,save_proposal=None):
                          "If justified, specify one untested single-equation contrast, fixed mesh, target, "
                          "prediction and falsifier. These unregistered contrasts are diagnostic only. "
                          "Use NONE for a new idea when asked for an asset. Do not relabel a vetoed trial.")
-        if "saved_fields" in packet:
+        if "saved_fields" in packet or any("saved_fields" in t for t in packet.get("trials",())):
             prompt+=(" Reassess the original gaps against saved_fields by Job, zone, normal, branch and unit. "
                      "Separate observed values from missing acceptance criteria. Compare the actual meshes "
                      "and discrete fluxes with field integrals. Area fractions alone cannot verify a split. "
@@ -340,7 +340,7 @@ def _resume(folder,key,packet,doc):
     return dispatch(packet,doc,proposal=proposal,save_proposal=save)
 
 
-def attach(folder,doc,report,out,execute):
+def attach(folder,doc,report,out,execute,*,task=None):
     if (out.get("state") not in STOPS or not report.get("submitted")
             or not trial_policy.requested(doc) or out.get("next_review")):
         return
@@ -371,9 +371,18 @@ def attach(folder,doc,report,out,execute):
         packet["prior_cases"]=managed_job.binding.get().series_evidence
     if series or cfg.get("visual_review") is True:
         packet["discovery"]=out.get("research_summary")
-    if execute and packet["remaining_s"]>0 and out.get("history") and managed_job.binding.get():
+    if execute and packet["remaining_s"]>0 and out.get("history") and (managed_job.binding.get() or task):
         from .saved_face_review import collect
-        saved=collect(folder,doc,report,out["history"])
+        try:
+            saved=collect(folder,doc,report,out["history"],task=task)
+        except (ValueError,KeyError,TypeError,OSError) as exc:
+            if managed_job.binding.get() is not None or isinstance(exc,InterruptedError):
+                raise
+            # A failed optional read cannot release a trial or suppress the original diagnosis.
+            saved=None
+            packet["checks"].append(dict(axis="saved_faces",
+                action="Unverified ordinary saved faces: "+type(exc).__name__,
+                falsifier="Recheck the original case, terminal, reader and saved pair before using these fields."))
         if saved:
             packet["saved_fields"]=saved
             latest=saved["jobs"][-1]
