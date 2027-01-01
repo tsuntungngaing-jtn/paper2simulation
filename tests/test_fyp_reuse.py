@@ -8,21 +8,30 @@ from server import case_flow, fyp, fyp_board as board, vendor_connect as vendor
 from test_score_binding import fixture
 
 
-def test_reuse_config_does_not_create_session_or_transfer_grant(tmp_path,monkeypatch,capsys):
+@pytest.mark.parametrize("host,expected", [("PC8","journal"), ("PC9","java")])
+def test_reuse_config_does_not_create_session_or_transfer_grant(tmp_path,monkeypatch,capsys,host,expected):
     monkeypatch.setenv("LOCALAPPDATA",str(tmp_path))
-    monkeypatch.setattr(vendor,"PC9",vendor.socket.gethostname().upper())
+    monkeypatch.setattr(vendor.socket,"gethostname",lambda: host)
+    for machine in ("PC7","PC8","PC9"):
+        monkeypatch.setattr(vendor,machine,machine if machine==host else None)
+    fluent=tmp_path/"fluent.exe"
+    comsol=tmp_path/"bin/win64/comsol.exe"
+    monkeypatch.setattr(vendor,"V231",str(fluent))
     route=vendor.describe(tmp_path)
-    for name in ("java/win64/jre/bin/java.exe","bin/win64/comsol.exe"):
-        file=tmp_path/name
+    assert route["route"]==expected
+    for file in (fluent,comsol,tmp_path/"java/win64/jre/bin/java.exe"):
         file.parent.mkdir(parents=True,exist_ok=True)
         file.write_bytes(b"fixture")
-    vendor.remember(dict(route,observed_version="6.3",operation_id="foreign",token="secret"))
+    vendor.remember(dict(route,observed_version=route["version"],operation_id="foreign",token="secret"))
+    active,other=(fluent,comsol) if expected=="journal" else (comsol,fluent)
+    other.write_bytes(b"unrelated change")
+    assert vendor.previous(route)
     assert vendor.main(SimpleNamespace(root=tmp_path,open=tmp_path/"reuse"))==0
     cached=json.loads(capsys.readouterr().out)
     assert cached["connection"]=="REUSED_CONFIGURATION" and not cached["live_session"]
     assert "foreign" not in vendor._cache().read_text() and "secret" not in vendor._cache().read_text()
     assert not (tmp_path/"reuse"/"readback.json").exists()
-    (tmp_path/"bin/win64/comsol.exe").write_bytes(b"modified")
+    active.write_bytes(b"modified")
     assert not vendor.previous(route)
     vendor._cache().write_text("bad cache")
     assert not vendor.previous(route)
