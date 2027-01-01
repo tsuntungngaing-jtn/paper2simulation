@@ -24,23 +24,24 @@ def response(trial):
                 elapsed_s=trial["elapsed_s"],selected=trial["selected_after"])
 
 
-def choose(folder, doc, contract, base, history, choices, prior, paper, *, faces=None):
+def choose(folder, doc, contract, base, history, choices, prior, paper, *, faces=None, native=None):
     """An answer can only narrow the caller's currently affordable permitted pool."""
     end=base["deadline_ns"]
     tick=managed_job.ceiling(base)
-    plan=doc["numerical_verification"]
-    offered={h:dict(experiment=experiment(plan,h),source=item["source"],cost_ns=cost)
+    plan=doc.get("numerical_verification",{})
+    offered={h:dict(experiment=experiment(plan,h) if native is None else item.get("experiment",{}),
+                    source=item["source"],cost_ns=cost)
              for h,(item,cost) in choices.items()}
-    observed=history[-1]["verification"]
+    observed=history[-1]["verification"] if native is None else {}
     # Keep the parent question separate from what the last child actually measured.
-    if len(history)>1:
+    if native is None and len(history)>1:
         parent=history[0]["verification"]
         for option in offered.values():
             address=option["experiment"].get("addresses")
             if address not in observed["checks"] and address in parent["checks"]:
                 option["parent_check"]=dict(asset=parent["asset"],check=parent["checks"][address])
     packet=dict(contract=contract,attempts=[response(t) for t in history],
-                observations=observed.get("observations"),checks=observed["checks"],
+                observations=observed.get("observations",native),checks=observed.get("checks",{}),
                 metrics=doc["metrics"],regime=plan.get("regime"),options=offered,paper=paper,
                 retained_vetoes=prior,deadline_ns=end)
     if faces is not None:
@@ -65,6 +66,12 @@ def choose(folder, doc, contract, base, history, choices, prior, paper, *, faces
             raise ValueError("unbound prepared response")
     saved=wf.read(path) if path.exists() else None
     context=""
+    if native is not None:
+        context=("Review only the exact COMSOL input hash and the one numerical change shown. "
+                 "Check the frozen scope, actual reopened quantities, operating point, heat/flow "
+                 "definitions and prior responses. SOLVER_RETURNED alone does not prove convergence. "
+                 "Hold on unresolved required evidence or an operating mismatch. Do not require "
+                 "unrequested error budgets or grid independence. ")
     if faces is not None:
         context=("Each hash denotes one available numerical command on the original Case, not an existing "
                  "solution. Compare all signed responses and measured zones. Propose a different direction "
@@ -140,11 +147,15 @@ def receipt(folder,contract,seen,asset=None):
     return record
 
 
-def select(folder,doc,contract,base,history,choices,eligible,vetoes,source=None,*,faces=None):
+def select(folder,doc,contract,base,history,choices,eligible,vetoes,source=None,*,faces=None,native=None):
     seen=[t["asset"] for t in history[1:]]
     existing,contract=_latest(folder,contract,seen)
     if existing:
         vetoes.update(existing["vetoes"])
+        if native is not None:
+            packet=wf.read(folder/("options-"+existing["request"]+".json"))
+            if packet.get("observations")!=native:
+                raise ValueError("different sealed COMSOL observations for the same attempt")
     options={h:(eligible[h][1],cost) for _,_,cost,_,h in choices if h not in vetoes}
     if existing:
         if existing["review"]["decision"]=="ACCEPT":
@@ -165,7 +176,8 @@ def select(folder,doc,contract,base,history,choices,eligible,vetoes,source=None,
     # A local veto removes one option. A global veto stops the case.
     while options:
         result=choose(folder,doc,contract,base,history,options,vetoes,paper,
-                      **({"faces":faces} if faces is not None else {}))
+                      **({"faces":faces} if faces is not None else {}),
+                      **({"native":native} if native is not None else {}))
         asset=result["proposal"]["asset"]
         _,cost=options.pop(asset)
         if result["review"]["decision"]!="VETO":

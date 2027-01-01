@@ -8,7 +8,7 @@ from test_case_revision import synthetic_stop
 from server import discovery, java_study_stop, research_agent
 
 
-@pytest.mark.parametrize("controls",[False,True,"reverted","lost","lost_pid","first"])
+@pytest.mark.parametrize("controls",[False,True,"reverted","lost","lost_pid","first","ACCEPT","HOLD","VETO"])
 def test_fyp_managed(tmp_path,monkeypatch,request,controls):
     parent=tmp_path/"round"
     parent.mkdir()
@@ -31,6 +31,15 @@ def test_fyp_managed(tmp_path,monkeypatch,request,controls):
         if controls=="first":
             t.doc["improvement"].update(series_review=True,max_revisions="until_deadline")
     t.recipe.write_text(JAVA+("\ndouble segments=/*p2s:segments*/24;" if controls else ""))
+    pending=controls in ("ACCEPT","HOLD","VETO")
+    if controls:
+        import hashlib
+        candidate=hashlib.sha256(t.recipe.read_bytes().replace(b"*/24;",b"*/48.0;")).hexdigest()
+    if pending:
+        t.doc.pop("controls")
+        t.doc["improvement"]["diagnostic_proposals"]=[dict(key="segments",initial=24,hypothetical=48,
+            sha256=candidate,factor="local_mesh",source="fixture mesh",scope="review after reopen",
+            hypothesis="unresolved edge",alternative="flux definition",falsifier="peak increases")]
     t.f.write(dict(case_id="Re300",operation_id="new300",recipe="recipe.java",root=str(root)))
     t.proof["route"]=str(root)
     put(t.task,t.doc)
@@ -52,11 +61,23 @@ temp="115" if "(10[W/(m^2*K)])*(T-300[K])" in source else "131" if "9500[W/m^2]"
         script=script.replace('else "131"', 'else "485"')
     elif controls:
         script=script.replace('else "130"', 'else "121.19" if "*/48.0;" in source else "121.2015"')
+        if pending:
+            script=script.replace('"121.19"', '"115"')
     cmd=[sys.executable,"-I","-B","-c",script,str(fx.fx.ROOT),
          fx.fx.JAVA.replace("mean_temperature_K","bulk"),READER.replace("mean_temperature_K","bulk")]
     monkeypatch.setattr(m.lc,"command",lambda mode:cmd)
     calls=[]
+    numerical=[]
     def decide(ctx,end,**opts):
+        if "options" in ctx:
+            assert list(ctx["options"])==[candidate]
+            assert ctx["observations"]["quantities"]["bulk"]["reopened"]==121.2015 or controls=="reverted"
+            numerical.append(ctx["role"])
+            if ctx["role"]=="review":
+                assert ctx["proposal"]["asset"]==candidate
+                return dict(asset=candidate,decision=controls if pending else "ACCEPT",reason="fixture review")
+            return dict(asset=candidate,hypothesis="local mesh",alternative="heat source",
+                        prediction="mean falls",falsifier="mean rises",evidence="fixture mesh",next_check="flux")
         assert ctx["readback"] and not ctx["declared"]
         if controls=="first":
             assert ctx["prior_cases"]==[] and ctx["frozen_controls"]==t.doc["controls"]
@@ -217,6 +238,24 @@ temp="115" if "(10[W/(m^2*K)])*(T-300[K])" in source else "131" if "9500[W/m^2]"
     service.disconnect()  # observer EOF after acceptance does not cancel the Job
     result=service.future.result()
     print(result.get("state"),result.get("reason"),calls)
+    if controls:
+        assert numerical==["propose","review"],result
+    if pending:
+        rows=m.campaign.ledger_rows(t.task)
+        assert len(rows)==(2 if controls=="ACCEPT" else 1),result
+        assert len({r["deadline_ns"] for r in rows})==1
+        assert len({r["first_submit_ns"] for r in rows})==1
+        assert all(r["submissions"]==1 and r["independent_sha256"] and r["guard"]["state"]=="DISARMED"
+                   and r["state"]=="CLOSED" and not r["active_at_close"] for r in rows)
+        if controls=="ACCEPT":
+            assert rows[1]["input_sha256"]==candidate and result["state"]=="CONDITIONAL_PASS"
+        else:
+            assert result["native"]["correction"]["state"]=="HOLD_AGENT_REVIEW"
+        again=m.Service(file,key)
+        request.addfinalizer(again.close)
+        again.work("new300")
+        assert m.campaign.ledger_rows(t.task)==rows and numerical==["propose","review"]
+        return
     assert result["state"]=="CONDITIONAL_PASS",(result.get("native"),result.get("case",{}).get("missing"))
     assert result["request"]["correction"]==result["native"]["correction"]
     assert result["remaining"]==["Re100","Re500","Re800","Re1000"] and not result["workflow_complete"]

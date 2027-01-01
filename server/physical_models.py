@@ -178,7 +178,7 @@ def rebuild(root,folder,doc,report,plan,base,point,contract,note,build):
     if state!=experiment["state"] or point!=note["point"]:
         raise ValueError("changed experiment")
     original={k:v["value"] for k,v in report["binding"]["adjustable"].items()}
-    if plan["solver"]=="comsol" and doc.get("controls"):
+    if plan["solver"]=="comsol" and (doc.get("controls") or doc["improvement"].get("diagnostic_proposals")):
         from .implementation_controls import initial
         controls=initial(doc)
         if controls.keys() & slots.keys() or any(point[k]!=note["anchor"][k] for k in controls):

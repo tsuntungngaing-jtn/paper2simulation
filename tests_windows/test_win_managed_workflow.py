@@ -4,7 +4,7 @@ from test_managed_workflow import (
 )
 
 
-@pytest.mark.parametrize("legacy",[False,True,"reboot","close","closed_after_release","explicit","archive","prepared"])
+@pytest.mark.parametrize("legacy",[False,True,"reboot","close","closed_after_release","explicit","archive","prepared","plain"])
 def test_loop(tmp_path,monkeypatch,request,legacy):
     if legacy=="archive":
         import os
@@ -17,7 +17,8 @@ def test_loop(tmp_path,monkeypatch,request,legacy):
     request.addfinalizer(t.doCleanups)
     root=t.f.root
     t.doc["improvement"]["trial_policy"]="response-v1"
-    prepared=legacy=="prepared"
+    plain=legacy=="plain"
+    prepared=legacy=="prepared" or plain
     if prepared:
         from server import research_agent
         legacy=False
@@ -46,6 +47,8 @@ def test_loop(tmp_path,monkeypatch,request,legacy):
         t.doc["improvement"].update(max_revisions="until_deadline",research_agent=True,corrections=pool)
         t.doc["numerical_verification"]=dict(equations=["energy"],regime="steady conduction",
             required_observations=["peak"],review="fixture",veto=False,experiments=experiments)
+        if plain:
+            del t.doc["numerical_verification"]
     t.doc["ordinary_recovery"]=not legacy
     t.doc["revision"]["stop_receipt"]="stop-drill/stop.json"
     t.task.write_text(json.dumps(t.doc))
@@ -208,6 +211,13 @@ time.sleep(60)
     result=service.future.result()
     if prepared:
         rows=m.campaign.ledger_rows(t.task)
+        if plain:
+            assert len(rows)==2 and rows[-1]["input_sha256"]==pool[-1]["sha256"],result
+            assert result["state"]=="CONDITIONAL_PASS" and calls==["propose","review"]
+            assert all(r["independent_sha256"] and r["deadline_ns"]==rows[0]["deadline_ns"] for r in rows)
+            service.work("a")
+            assert m.campaign.ledger_rows(t.task)==rows and len(calls)==2
+            return
         assert len(rows)==3,result
         assert calls==["propose","review"]*2
         assert [r["input_sha256"] for r in rows[1:]]==[p["sha256"] for p in reversed(pool)]

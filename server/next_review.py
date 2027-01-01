@@ -181,8 +181,8 @@ def untried(doc,history,vetoes):
     """Keep an evidence question distinct from a trial eligible for release review."""
     from . import numerical_verification as nv
     cfg=doc["improvement"]
-    plan=doc["numerical_verification"]
-    last=history[-1]["verification"]
+    plan=doc.get("numerical_verification",{})
+    last=history[-1].get("verification",{})
     used={t["asset"] for t in history}
     result={}
     for item in cfg.get("corrections",[]):
@@ -193,7 +193,7 @@ def untried(doc,history,vetoes):
         eligible=open_review and nv.permitted(plan,h,item,last,history=history,
             prepared_metrics=doc.get("metrics",{}) if trial_policy.enabled(doc) and cfg.get("research_agent") is True else ())
         result[h]=dict(source=item["source"],experiment=nv.experiment(plan,h),
-            eligible_for_review=eligible,diagnostic_only=not eligible and open_review and
+            eligible_for_review=eligible,diagnostic_only=bool(last) and not eligible and open_review and
                 nv.diagnostic_candidate(plan,h,item,last,history=history),
             cost_evidence=cfg.get("trial_costs",{}).get(h))
     return result

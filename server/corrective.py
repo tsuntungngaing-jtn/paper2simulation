@@ -154,6 +154,12 @@ def verify_release(root, base, task, child, stamp, guard, history):
         generated = materialize(root,folder,doc,report,plan,base,point,contract,note,False)
         require(wf.read(folder/("decision-"+wf.digest(note)+".json"))==note,
                 "changed repair evidence")
+        from .implementation_controls import ordinary
+        if plan["solver"]=="comsol" and ordinary(doc) and note.get("method")=="RESOLUTION_CHECK":
+            from .prepared_review import receipt
+            require(note.get("numerical_review") and generated["sha256"]==stamp
+                    and receipt(folder,contract,prior,stamp)==note["numerical_review"],
+                    "changed numerical control review")
     require(local.fr.content_digest(plan) == base["plan_sha256"] and
             candidates(root,doc,plan,base,generated,scheme=len(auto)==2)[stamp][2] == child, "changed recovery input")
     if base["state"] == "FAILED":
@@ -223,9 +229,10 @@ def run(path, report, folder, doc, out, finish, execute):
     generated_plans = {}
     study_plans = {}
     vetoes = {}
-    controls = auto and doc.get("controls") and plan["solver"]=="comsol"
+    from . import implementation_controls as impl
+    ordinary=plan["solver"]=="comsol" and impl.ordinary(doc)
+    controls = auto and plan["solver"]=="comsol" and impl.offered(doc)
     if controls:
-        from . import implementation_controls as impl
         point.update(impl.initial(doc))
     contract = wf.digest([report["binding"],first,end,binding,cfg,req])
     if schemes or contrasts:
@@ -407,7 +414,8 @@ def run(path, report, folder, doc, out, finish, execute):
                 available={h:v for h,v in available.items() if h not in vetoes}
                 if replay and old["review"]["decision"]!="VETO":
                     return finish("REVISION_MISMATCH",reason="Generated trial conflicts with a prepared receipt")
-                if old["review"]["decision"]=="HOLD":
+                if old["review"]["decision"]=="HOLD" or (
+                        ordinary and old["review"]["decision"]=="VETO" and not available and not replay):
                     require(old["review"].get("reason"),"invalid case hold receipt")
                     return finish("HOLD_AGENT_REVIEW",reason=old["review"]["reason"])
         if seeded and not replay:
@@ -420,19 +428,26 @@ def run(path, report, folder, doc, out, finish, execute):
                     if isinstance(extra,str):
                         return finish(extra)
             if available and not extra:
+                if ordinary:
+                    available=impl.prepared_changes(root,plan,base,available)
+                    if not available:
+                        return finish("DIAGNOSE",reason="No single numerical change bound to the parent recipe")
                 choices=prepared_choices(cfg,available,seen,out["history"],issues,left,budget,int(reserve*10**9))
                 if not choices:
                     return finish("INSUFFICIENT_TIME",reason="No remaining verified candidate fits the original clock")
                 _,_,cost,_,target=choices[0]
-                if execute and cfg.get("research_agent") is True and trial.get("verification"):
+                if execute and (ordinary or (cfg.get("research_agent") is True and trial.get("verification"))):
                     if (report["binding"].get("trial_policy_sha256")!=wf.digest(cfg)
-                            or report["binding"].get("verification_sha256")!=wf.digest(verification_plan)):
+                            or (not ordinary and report["binding"].get("verification_sha256")!=wf.digest(verification_plan))):
                         return finish("REVISION_MISMATCH")
                     try:
                         frozen=report["binding"].get("repair_source")
                         source=(root/doc["paper_file"],frozen["paper_sha256"]) if frozen else None
+                        kwargs={}
+                        if ordinary:
+                            kwargs["native"]=impl.measurements(science,row,trial)
                         review=prepared_review.select(folder,doc,contract,base,out["history"],choices,
-                                                      available,vetoes,source)
+                                                      available,vetoes,source,**kwargs)
                     except (KeyError,ValueError,TypeError,RuntimeError,OSError) as exc:
                         if managed_job.remaining(end)<=0:
                             return finish("EXPIRED")
@@ -445,7 +460,7 @@ def run(path, report, folder, doc, out, finish, execute):
                         # Only these exact assets were rejected. No physical fit while
                         # verification is outstanding, and no bypass of a case HOLD.
                         available={}
-                        if not contrasts and (needs_verification or not report["binding"].get("repair_source")):
+                        if not contrasts and (ordinary or needs_verification or not report["binding"].get("repair_source")):
                             return finish("HOLD_AGENT_REVIEW",reason=review["review"]["reason"])
                     else:
                         target,cost=review["proposal"]["asset"],review["cost_ns"]
@@ -576,6 +591,29 @@ def run(path, report, folder, doc, out, finish, execute):
                     remaining_ns=end-row["finished_ns"],default_ns=budget,reserve_ns=int(reserve*10**9))
                 if method=="INSUFFICIENT_TIME":
                     return finish(method,reason="No applicable reviewed control fits the original clock")
+                if ordinary and point and method=="RESOLUTION_CHECK":
+                    if report["binding"].get("trial_policy_sha256")!=wf.digest(cfg):
+                        return finish("REVISION_MISMATCH",reason="Changed control policy")
+                    if not (execute or replay):
+                        return finish("RESEARCH_PENDING",reason="Review the reopened response and exact numerical change")
+                    try:
+                        decision=impl.review_control(root,folder,science,plan,base,row,out,note,point,
+                                                     contract,replay,budget)
+                    except (OSError,RuntimeError,ValueError,KeyError,TypeError,OverflowError) as exc:
+                        if not replay and managed_job.remaining(end)<=0:
+                            return finish("EXPIRED")
+                        return finish("REVISION_MISMATCH" if replay else "HOLD_AGENT_REVIEW",reason=str(exc)[:240])
+                    # Old executed controls replay only via their exact immutable decision below.
+                    if decision:
+                        note["numerical_review"]=decision
+                        review=decision["review"]
+                        proposal=decision["proposal"]
+                        out["research_summary"]=dict(proposal,review=review,reviewed=review["decision"]=="ACCEPT")
+                        if review["decision"]!="ACCEPT":
+                            return finish("HOLD_AGENT_REVIEW",reason=review["reason"])
+                        note["numerical_experiment"]=proposal
+                    elif not replay or cfg.get("diagnostic_proposals"):
+                        return finish("REVISION_MISMATCH",reason="Missing numerical control review")
                 if (discover and point and trial.get("verification") and (execute or replay)):
                     try:
                         point,method=impl.investigate(folder,doc,out,note,base,contract,replay,budget,int(reserve*10**9))
@@ -819,6 +857,8 @@ def run(path, report, folder, doc, out, finish, execute):
             try:
                 item = adaptive_repair.materialize(root,folder,doc,report,plan,base,point,
                                                    contract,note,not replay)
+                if note.get("numerical_review") and item["sha256"]!=note["numerical_review"]["proposal"]["asset"]:
+                    raise ValueError("review and materialized recipe differ")
             except (KeyError, ValueError, OSError, TypeError, RuntimeError) as exc:
                 out["agent_request"] = {"source":str(record),"next":"A04 复核模型绑定和原生重建回执"}
                 return finish("REVISION_MISMATCH" if replay else "BUILD_REQUIRED",reason=str(exc))
