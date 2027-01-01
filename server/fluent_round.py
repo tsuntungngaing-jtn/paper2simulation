@@ -169,6 +169,9 @@ def worker(mode):
                 settings.file.read_case_data(file_name=str(case))
                 observation = []
                 before = iteration_count(session, observation)
+                if (root/"contrast.json").exists():
+                    from .fluent_contrast import verify_methods
+                    identity["contrast"] = verify_methods(settings, read(root/"contrast.json"))
                 if duct:
                     duct231.endpoint_reports(settings)
                 from .native_reports import verify
@@ -197,6 +200,9 @@ def worker(mode):
                 session.tui.file.read_case(str(root/"current.cas.h5"))
             else:
                 settings.file.read_case(file_name=str(root/"current.cas.h5"))
+            if (root/"contrast.json").exists():
+                from .fluent_contrast import verify_methods
+                identity["contrast"] = verify_methods(settings, read(root/"contrast.json"))
             from .native_reports import verify
             verify(settings,plan)
         if "urf" in plan:

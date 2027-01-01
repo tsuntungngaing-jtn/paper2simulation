@@ -164,6 +164,9 @@ def review_key(directory,key,seen,vetoes):
 
 def check(root,doc,plan,base,rows,contract,record):
     """Recheck the new binding in the original writer transaction before owner.claim."""
+    if "contrast" in record:
+        from .fluent_contrast import check as check_contrast
+        return check_contrast(root,doc,plan,base,rows,contract,record)
     key=context(doc,contract,[base,*rows])
     change=record["change"]
     stamp=change["item"]["sha256"]
@@ -291,6 +294,9 @@ def propose(root,doc,plan,base,rows,contract,folder,out,vetoes,budget,execute,so
 def reopened(plan,row):
     """Rebind inherited input locators only after reading both actual discretization orders."""
     record=row["scheme_trial"]
+    if "contrast" in record:
+        from .fluent_contrast import reopened as read_contrast
+        return read_contrast(plan,row)
     change=record["change"]
     receipt=pair(row)
     require(receipt["orders"]==change["orders"] and row["input_sha256"]==change["item"]["sha256"]

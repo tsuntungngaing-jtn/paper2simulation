@@ -84,6 +84,9 @@ def perform(db, key, row, parent, storage, plan):
             row["time_contract"]=digest(plan["transient"])
         if local.stage(parent, folder, plan) != row["input_sha256"]:
             raise ValueError("input changed while staging")
+        contrast = row.get("scheme_trial", {}).get("contrast")
+        if contrast:
+            local.fr.publish(folder/"contrast.json", contrast)
         if time.time_ns() >= row["deadline_ns"]:
             raise TimeoutError("original case expired")
         mode = "independent" if row.get("workflow_owner") and row["solver"] == "comsol" else "solve"

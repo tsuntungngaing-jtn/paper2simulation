@@ -113,24 +113,25 @@ def candidate(root, doc, report, plan, point, *, physical=None):
     return {"model": expected, "version": version, "solver": "fluent", "solve": False, **extra}
 
 
-def command():
+def command(*, contrast=False):
     root = Path(__file__).resolve().parents[1]
     return [
         sys.executable,
         "-I",
         "-B",
         "-c",
-        "import sys;sys.path.insert(0,sys.argv[1]);from server.channel import entry;entry()",
+        "import sys;sys.path.insert(0,sys.argv[1]);from server." +
+        ("fluent_contrast" if contrast else "channel") + " import entry;entry()",
         str(root),
     ]
 
 
-def build(folder, deadline, tick=None):
+def build(folder, deadline, tick=None, *, contrast=False):
     from .windows_job import OwnedJob
 
     if time.time_ns() >= deadline:
         raise TimeoutError("expired before build")
-    job = OwnedJob(command(), str(folder), before_create=lambda: None)
+    job = OwnedJob(command(contrast=True) if contrast else command(), str(folder), before_create=lambda: None)
     from .clinic_guard import Guard
     guard=None
     observed = {job.pid}
@@ -249,7 +250,7 @@ def check(folder, cfg, job):
     return local_cases.fr._hash(case)
 
 
-def prepare(root, folder, doc, plan, base, point, cfg, contract):
+def authorize_build(root, path, doc, plan, base, cfg):
     env = os.environ
     if (
         env.get("PAPER2SIMU_EXECUTION_PROFILE") == local_cases.STRICT
@@ -259,7 +260,6 @@ def prepare(root, folder, doc, plan, base, point, cfg, contract):
         )
     ):
         raise ValueError("managed tasks retain their original route")
-    path = folder / ("build-" + digest([contract, point])[:24])
     path.mkdir(exist_ok=True)
     revision_assets.immutable(path / "input.json", encode(cfg).encode())
     fingerprint = local_cases.fr._hash(path / "input.json")
@@ -277,6 +277,11 @@ def prepare(root, folder, doc, plan, base, point, cfg, contract):
     case_revision.request(root, req, route, base, fingerprint)
     if route.get("version") != cfg["version"]:
         raise ValueError("original route changed")
+
+
+def prepare(root, folder, doc, plan, base, point, cfg, contract):
+    path = folder / ("build-" + digest([contract, point])[:24])
+    authorize_build(root, path, doc, plan, base, cfg)
     receipt = path / "prepared.json"
     if not receipt.exists() and not (path / "job.json").exists():
         with (path / "started.json").open("x", encoding="utf8") as f:

@@ -24,7 +24,7 @@ def response(trial):
                 elapsed_s=trial["elapsed_s"],selected=trial["selected_after"])
 
 
-def choose(folder, doc, contract, base, history, choices, prior, paper):
+def choose(folder, doc, contract, base, history, choices, prior, paper, *, faces=None):
     """An answer can only narrow the caller's currently affordable permitted pool."""
     end=base["deadline_ns"]
     tick=managed_job.ceiling(base)
@@ -43,6 +43,8 @@ def choose(folder, doc, contract, base, history, choices, prior, paper):
                 observations=observed.get("observations"),checks=observed["checks"],
                 metrics=doc["metrics"],regime=plan.get("regime"),options=offered,paper=paper,
                 retained_vetoes=prior,deadline_ns=end)
+    if faces is not None:
+        packet["saved_fields"]=faces
     key=wf.digest(packet)
     immutable(folder/("options-"+key+".json"),wf.encode(packet).encode())
     path=folder/("review-"+key+".json")
@@ -63,6 +65,12 @@ def choose(folder, doc, contract, base, history, choices, prior, paper):
             raise ValueError("unbound prepared response")
     saved=wf.read(path) if path.exists() else None
     context=""
+    if faces is not None:
+        context=("Each hash denotes one available numerical command on the original Case, not an existing "
+                 "solution. Compare all signed responses and measured zones. Propose a different direction "
+                 "after a plateau only with evidence. Missing momentum closure or uncertainty budgets are "
+                 "diagnostic gaps, not a veto on a discriminating test. Reject unsupported changes, changes "
+                 "to a prescribed method, repetition or fitting. Test a named frozen observable. ")
     if history[0].get("reason")=="LIMIT_UNCONFIRMED":
         context="The parent reached its iteration limit. No valid parent contrast exists. "
         context+=("Use each converged observation on its own asset. Require an independent numerical "
@@ -132,7 +140,7 @@ def receipt(folder,contract,seen,asset=None):
     return record
 
 
-def select(folder,doc,contract,base,history,choices,eligible,vetoes,source=None):
+def select(folder,doc,contract,base,history,choices,eligible,vetoes,source=None,*,faces=None):
     seen=[t["asset"] for t in history[1:]]
     existing,contract=_latest(folder,contract,seen)
     if existing:
@@ -156,7 +164,8 @@ def select(folder,doc,contract,base,history,choices,eligible,vetoes,source=None)
         paper=[dict(page=i,text=s) for i,s in enumerate(pages(raw,path.suffix.lower()==".pdf"),1) if s.strip()]
     # A local veto removes one option. A global veto stops the case.
     while options:
-        result=choose(folder,doc,contract,base,history,options,vetoes,paper)
+        result=choose(folder,doc,contract,base,history,options,vetoes,paper,
+                      **({"faces":faces} if faces is not None else {}))
         asset=result["proposal"]["asset"]
         _,cost=options.pop(asset)
         if result["review"]["decision"]!="VETO":

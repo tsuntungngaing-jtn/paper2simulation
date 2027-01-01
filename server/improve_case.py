@@ -197,6 +197,11 @@ def run(path, execute=False, *, supplement=None):
     auto = (report.get("binding",{}).get("repair_source") and cfg
             and not cfg.get("prepared") and not doc.get("calibration_plan"))
     schemes=trial_policy.enabled(doc) and cfg.get("response_schemes") and "numerical_verification" in doc
+    if (not (cfg.get("corrections") or auto or schemes) and report["verdict"]=="REVIEW"
+            and trial_policy.enabled(doc) and doc.get("numerical_verification") and doc.get("plan")):
+        from .fluent_contrast import applicable
+        plans=local_cases.selected(root/doc["plan"])
+        schemes=len(plans)==1 and applicable(doc,plans[0])
     if (cfg.get("corrections") or auto or schemes) and report["verdict"] in ("FAILED","REVIEW"):
         from . import corrective
         try:

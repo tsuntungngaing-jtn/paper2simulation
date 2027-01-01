@@ -205,7 +205,11 @@ def run(path, report, folder, doc, out, finish, execute):
     from . import physics_agent
     physics = physics_agent.active(root,cfg)
     schemes=bool(enabled(doc) and cfg.get("response_schemes") and base["solver"]=="fluent")
-    auto = not (cfg.get("corrections") or schemes)
+    from . import fluent_contrast
+    contrasts=(fluent_contrast.applicable(doc,plan) and not base.get("workflow_owner")
+               and not base.get("s09_profile") and base["state"]=="CLOSED"
+               and (cfg.get("corrections") or cfg.get("prepared") or not report["binding"].get("repair_source")))
+    auto = not (cfg.get("corrections") or schemes or contrasts)
     discover = physics and auto and cfg.get("pivot_strategy")=="physics-discovery-v1"
     study = bool(doc.get("study") and "construction" in doc and plan["solver"]=="fluent")
     learning = bool("construction" in doc and plan["solver"]=="fluent"
@@ -214,7 +218,7 @@ def run(path, report, folder, doc, out, finish, execute):
     cap = plan.get("iterations")
     pool = candidates(root,doc,plan,base)
     seeds = set(pool)
-    seeded = bool(schemes or (seeds and enabled(doc) and not auto))
+    seeded = bool(schemes or contrasts or (seeds and enabled(doc) and not auto))
     point = {k:v["value"] for k,v in report["binding"].get("adjustable",{}).items()} if auto or seeded else {}
     generated_plans = {}
     study_plans = {}
@@ -224,10 +228,12 @@ def run(path, report, folder, doc, out, finish, execute):
         from . import implementation_controls as impl
         point.update(impl.initial(doc))
     contract = wf.digest([report["binding"],first,end,binding,cfg,req])
-    if schemes:
-        for previous in rows:
+    if schemes or contrasts:
+        for i,previous in enumerate(rows):
             if "scheme_trial" in previous:
                 record=previous["scheme_trial"]
+                if "contrast" in record:
+                    fluent_contrast.check(root,doc,plan,base,rows[:i],contract,record,replay=True)
                 item=record["change"]["item"]
                 require(previous["input_sha256"]==item["sha256"] and item["sha256"] not in pool,
                         "different recorded scheme")
@@ -281,7 +287,8 @@ def run(path, report, folder, doc, out, finish, execute):
             try:
                 if "scheme_trial" in row:
                     review=row["scheme_trial"]["review"]
-                    require(review["proposal"]["asset"]==stamp and review["review"]["decision"]=="ACCEPT",
+                    chosen=wf.digest(row["scheme_trial"]["contrast"]) if "contrast" in row["scheme_trial"] else stamp
+                    require(review["proposal"]["asset"]==chosen and review["review"]["decision"]=="ACCEPT",
                             "unbound recorded scheme review")
                 else:
                     review=receipt(folder,contract,seen[:-1],stamp)
@@ -374,9 +381,11 @@ def run(path, report, folder, doc, out, finish, execute):
             issues.insert(0,"metric")
         guard = (path,wf.digest(doc),binding,list(seen))
         input_pins={}
+        reviewing=seeded and cfg.get("research_agent") is True and out["history"][0].get("reason")!="LIMIT_UNCONFIRMED"
         available={h:entry for h,entry in pool.items() if h not in seen and h not in vetoes
                    and permitted(verification_plan,h,entry[1],trial.get("verification"),history=out["history"],
-                                 prepared_metrics=doc["metrics"] if initial_limit else (),input_pins=input_pins)}
+                                 prepared_metrics=doc["metrics"] if initial_limit or reviewing else (),
+                                 input_pins=input_pins)}
         def supplement():
             from .fluent_scheme import propose
             require(report["binding"].get("trial_policy_sha256")==wf.digest(cfg)
@@ -402,7 +411,7 @@ def run(path, report, folder, doc, out, finish, execute):
                     require(old["review"].get("reason"),"invalid case hold receipt")
                     return finish("HOLD_AGENT_REVIEW",reason=old["review"]["reason"])
         if seeded and not replay:
-            if schemes:
+            if schemes and not contrasts:
                 used={r["scheme_trial"]["change"]["field"] for r in rows if "scheme_trial" in r}
                 ready=any(k not in used and (root/v["case"]).is_file()
                           for k,v in cfg["response_schemes"].items())
@@ -436,13 +445,30 @@ def run(path, report, folder, doc, out, finish, execute):
                         # Only these exact assets were rejected. No physical fit while
                         # verification is outstanding, and no bypass of a case HOLD.
                         available={}
-                        if needs_verification or not report["binding"].get("repair_source"):
+                        if not contrasts and (needs_verification or not report["binding"].get("repair_source")):
                             return finish("HOLD_AGENT_REVIEW",reason=review["review"]["reason"])
                     else:
                         target,cost=review["proposal"]["asset"],review["cost_ns"]
                         guard+=(folder,contract,review)
                 if available:
                     selection=target,cost
+            if (contrasts and not available and not error and not extra
+                    and (needs_verification or cfg.get("prepared") or not report["binding"].get("repair_source"))):
+                if not execute:
+                    return finish("RESEARCH_PENDING",reason="Review a response-driven numerical contrast")
+                if not req.get("stop_receipt") or not managed_job.stop_path(root,req["stop_receipt"]).is_file():
+                    return finish("STOP_RECEIPT_UNAVAILABLE")
+                if wf.read(path)!=doc:
+                    return finish("INPUT_CHANGED")
+                frozen=report["binding"].get("repair_source")
+                source=(root/doc["paper_file"],frozen["paper_sha256"]) if frozen else None
+                extra=fluent_contrast.propose(root,doc,plan,base,rows,contract,out,vetoes,budget,source)
+                if isinstance(extra,str):
+                    verdict=(out.get("prepared_review") or {}).get("review",{})
+                    reason=verdict.get("reason") if verdict.get("decision") in ("VETO","HOLD") else None
+                    return finish(extra,reason=reason or trial["verification"]["next_action"])
+                out["research_summary"]=dict(reviewed=True,experiment=extra["experiment"],
+                                             asset=extra["change"]["item"]["sha256"])
         extending = seeded and (replay or not available) and not needs_verification and not extra
         if replay and seeded and not extending:
             return finish("REVISION_MISMATCH",reason="Unable to reconstruct research extension")

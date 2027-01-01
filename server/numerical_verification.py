@@ -34,6 +34,8 @@ def decision(out,spec,error):
     out["budget"]=rule
     require(text_fields(spec,"method_source","applicability","limitations","qoi_reason","next_check"),
             "document method, regime, exceptions, target relevance and next check")
+    if not rule:
+        out["diagnostic"]="unbudgeted measurement"
     require(rule.get("kind") in ("paper","standard","propagation","approved_accuracy","analytic_bound")
             and text_fields(rule,"source","derivation","scope") and rule.get("unit")==out["unit"],
             "no applicable, separately sourced numerical error budget")
@@ -427,6 +429,16 @@ def assess(doc,row,events,scores,history=()):
         inventory=result["inventory"]=requirements(doc)
         equations=result["equations"]=inventory["equations"]
         checks=result["checks"]
+        diagnostics=[]
+        if "contrast" in row.get("scheme_trial",{}) and history and history[0]["asset"]==row["revision_of"]:
+            # Only signed responses on the same baseline. Never count a change
+            # of interpolation as a mesh refinement or a convergence certificate.
+            for qoi,metric in doc["metrics"].items():
+                a,b=history[0]["scores"][qoi],scores[qoi]
+                if all(v.get("status") in ("PASS","FAIL") for v in (a,b)):
+                    checks["scheme/"+qoi]=dict(axis="scheme",qoi=qoi,status="OBSERVED",
+                        parent=row["revision_of"],unit=metric["unit"],
+                        delta=si.number(b["actual"])-si.number(a["actual"]))
         for field,spec in doc.get("improvement",{}).get("response_schemes",{}).items():
             qoi=spec["qoi"]
             # Only a matched response is an observation, never a grid certificate.
@@ -468,6 +480,8 @@ def assess(doc,row,events,scores,history=()):
                             reason+=(" Bound pressure-drop uncertainty separately using both frozen tap reports "
                                      "and their common reference.")
                 gaps.append(name+": "+reason)
+                if item.get("diagnostic"):
+                    diagnostics.append(gaps[-1])
 
         conditions=plan.get("conditions",{})
         if not conditions or not any(c.get("role")=="input" for c in conditions.values()):
@@ -498,6 +512,8 @@ def assess(doc,row,events,scores,history=()):
             if not any(b.get("equation")==equation for b in balances.values()):
                 checks.setdefault("balance/"+equation,dict(status=UNKNOWN,missing="missing balance"))
                 gaps.append("missing "+equation+" balance")
+                if equation=="momentum":
+                    diagnostics.append(gaps[-1])
         for name,spec in balances.items():
             def control(out,spec,read):
                 for key in [*spec["outward"].values(),spec["storage"],spec["source"]]:
@@ -545,6 +561,7 @@ def assess(doc,row,events,scores,history=()):
                 gaps.append("bound iterative error for "+qoi+"; solver return alone is inconclusive")
             if not tests:
                 gaps.append("estimate numerical error for "+qoi)
+                diagnostics.append(gaps[-1])
             for label,spec in tests.items():
                 def target(out,spec):
                     require(spec["definition"]==metric["definition"] and
@@ -558,6 +575,7 @@ def assess(doc,row,events,scores,history=()):
             if tests and not any(t.get("method") in ("analytic","manufactured","reference","gci")
                     or (t.get("method")=="richardson" and t.get("axis")=="space") for t in tests.values()):
                 gaps.append("no independent spatial or total-error estimate for "+qoi)
+                diagnostics.append(gaps[-1])
             if doc.get("analysis_type")=="transient" and not any(t.get("axis")=="time" or
                     t.get("method") in ("analytic","manufactured","reference") for t in tests.values()):
                 gaps.append("verify internal time discretization for "+qoi)
@@ -583,6 +601,8 @@ def assess(doc,row,events,scores,history=()):
                 gaps.append("numerical bound spans frozen score boundary: "+qoi)
         if not doc["metrics"] or set(values)!=set(doc["metrics"]):
             gaps.append("incomplete reopened target quantities")
+        if diagnostics:
+            result["diagnostics"]=diagnostics
         result["status"]=CONFLICT if any(c["status"]==CONFLICT for c in checks.values()) else (
             UNKNOWN if gaps else SUPPORTED)
     except ERRORS as exc:
@@ -882,6 +902,21 @@ def permitted(plan,stamp,item,verification,*,history=(),prepared_metrics=(),inpu
         return check.get("axis")=="scheme" and check.get("qoi")==proposal.get("qoi") and check.get("status")==UNKNOWN
     if verification["status"]==SUPPORTED:
         return proposal.get("axis") in AXES
+    # A missing budget does not invalidate a measured response. Let the
+    # independent reviewer consider a frozen numerical experiment even when
+    # its question isn't a failed check on the most recent mesh.
+    if (verification["status"]==UNKNOWN and verification.get("diagnostics")==verification.get("gaps")
+            and verification.get("diagnostics") and history and history[-1].get("verification")==verification
+            and text_fields(proposal,"addresses") and proposal["addresses"] not in verification["checks"]
+            and prepared_metrics and proposal.get("qoi") in prepared_metrics
+            and item.get("domain")=="numerics" and proposal.get("axis") in NUMERICAL
+            and item.get("parent_sha256")==history[0]["asset"] and item.get("sha256")==stamp
+            and not any(t["asset"]==stamp for t in history)
+            and verification.get("termination")=="CONVERGED" and verification.get("reopen")=="VERIFIED"
+            and verification.get("sample",{}).get("asset")==history[-1]["asset"]):
+        from .science_workflow import digest
+        if verification["binding"]["verification"]==digest(plan):
+            return True
     if proposal.get("addresses") not in verification["checks"]:
         return bool(history and history[-1].get("verification")==verification
                     and sibling_gap(plan,stamp,item,history))
