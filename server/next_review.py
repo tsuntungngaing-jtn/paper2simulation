@@ -223,6 +223,21 @@ def _invalid(answer,fields,diagnostic,prior):
             return "IDENTICAL_HYPOTHESES"
 
 
+def _diagnostic_lead(packet):
+    """Project the actionable gap without changing a signed assessment or review key."""
+    evidence=packet.get("verification") or {}
+    gaps=evidence.get("gaps") or []
+    advisory=evidence.get("diagnostics") or []
+    if (packet.get("state")!="DIAGNOSE" or not gaps or gaps[0] not in advisory
+            or packet.get("reason")!=evidence.get("next_action")):
+        return
+    for gap in gaps:
+        if gap not in advisory:
+            return "Check saved fields and source definitions first. "+gap
+    return ("Review saved responses and any independently supported contrast. "
+            "Only diagnostic gaps remain in the numerical assessment. No accuracy certification.")
+
+
 def dispatch(packet,doc,*,proposal=None,save_proposal=None):
     """Two isolated, non-executing consultations. Never feed replies to the release path."""
     from . import research_agent
@@ -272,6 +287,11 @@ def dispatch(packet,doc,*,proposal=None,save_proposal=None):
                      "a boundary setpoint, a face average and uncertainty of a difference. "
                      "These hypotheses cannot change the frozen case or authorize an input fit.")
         if "numerical_followup" in packet:
+            if _diagnostic_lead(packet):
+                prompt+=(" The first recorded gap is advisory. Separate verification.diagnostics "
+                         "from other gaps and prioritize unresolved bindings or conflicts. "
+                         "Keep diagnostic gaps visible without requiring an unrequested budget. "
+                         "Do not infer accuracy, physical eligibility or permission from them.")
             prompt+=(" Use the latest independently reopened evidence and prior prediction. Identify the "
                      "unresolved check and affected quantity. Compare a saved-field diagnostic with an "
                      "independent numerical mechanism, predict the response and specify a falsifier. "
@@ -433,6 +453,10 @@ def attach(folder,doc,report,out,execute,*,task=None):
         packet["research"]=dict(state=status if packet["watch_end_tick"] else "CLOCK_UNVERIFIED")
     packet["record"]=request.name
     out["next_review"]=packet
+    # FYP displays the correction reason. Keep the original request and any cached opinions intact.
+    lead=_diagnostic_lead(packet)
+    if lead and out.get("reason")==packet["reason"]:
+        out["reason"]=lead
     if "numerical_followup" in packet and "research_summary" in out:
         out["research_summary"]=dict(out["research_summary"],numerical_followup=packet["research"])
     if "untried" in packet:

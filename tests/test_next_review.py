@@ -8,6 +8,73 @@ from server import next_review as nr, research_agent, campaign, science_workflow
 from server.trial_policy import VERSION,continuation
 
 
+@pytest.mark.parametrize("fault",["profile","budget_only","veto","explicit","expiry"])
+def test_first_diagnostic_cannot_mask_the_actual_fyp_gap(tmp_path,monkeypatch,fault):
+    """Synthetic saved Fluent data through assessment, consultation and the FYP projection."""
+    from server import fyp, windows_job, numerical_verification as nv
+    from test_numerical_verification import fixture, signal, review
+    doc,row,events=fixture("fluent")
+    plan=doc["numerical_verification"]
+    doc.update(improvement=dict(trial_policy=VERSION,research_agent=True),revision=dict(authorized=True))
+    plan["conditions"]["cold"].pop("budget")
+    if fault=="profile":
+        plan["flow"]=dict(uniform_inlet=True)
+        for key in ("profile","transverse"):
+            plan["conditions"][key]=dict(role="response",observed="face_"+key,unit="m/s")
+            plan["signals"]["face_"+key]=dict(signal("m/s","inlet"),expression=key,
+                    source="fluent_saved_face",normal="inward")
+        plan["balances"]["power"]["budget"].pop("target")
+    if fault=="explicit":
+        plan["conditions"]["cold"]["budget"]=dict(kind="unverified")
+    now=time.time_ns()
+    end=now if fault=="expiry" else now+10**11
+    row.update(first_submit_ns=end-14400*10**9,deadline_ns=end,empty_observed_ns=now-1,
+               job_root_pid=12,job_created=34)
+    monkeypatch.setattr(windows_job,"process_identity",lambda _:None)
+    proof=review(doc,row,events)
+    assert proof["status"]==nv.UNKNOWN and "no applicable" in proof["gaps"][0]
+    original=wf.digest(proof)
+    report=dict(submitted=1,deadline_ns=end,watch_end_tick=time.perf_counter_ns()+10**11,
+                binding=dict(trial_policy_sha256=wf.digest(doc["improvement"])))
+    history=[dict(verification=proof,decision="VERIFY",asset="grid",events=events,finished_ns=now-2)]
+    calls=[]
+    def consult(payload,until,**kw):
+        calls.append((payload["role"],kw["prompt"]))
+        return dict.fromkeys(kw["schema"]["required"],"fixture")
+    monkeypatch.setattr(research_agent,"consult",consult)
+    records=[]
+    for _ in range(2):
+        out=dict(state="DIAGNOSE",verification=proof,history=history,reason=proof["next_action"])
+        if fault=="veto":
+            out.update(state="HOLD_AGENT_REVIEW",reason="independent veto")
+        if fault=="expiry":
+            out.update(state="EXPIRED",reason="original deadline")
+        nr.attach(tmp_path,doc,report,out,True)
+        packet=out["next_review"]
+        key=wf.digest({k:v for k,v in packet.items() if k not in ("record","research","remaining_s")})
+        assert packet["record"]=="next-review-"+key+".json"
+        records.append(key)
+        event=fyp.decide(row,[],dict(improvement=out),now,doc=doc)
+        assert not event["physical_pass"] and not packet["execution_authorized"]
+        assert event["action"]==("EXPIRED_UNMET" if fault=="expiry" else "BLOCKED_REDIAGNOSE")
+        assert event["deadline_ns"]==end and event["complete"]==(fault=="expiry")
+        if fault=="profile":
+            assert "condition/profile" in event["missing"] and "no applicable" not in event["missing"]
+            assert "balance/power: 'target'" in proof["gaps"]
+        elif fault=="budget_only":
+            assert "diagnostic" in event["missing"] and "no applicable" not in event["missing"]
+        elif fault=="explicit":
+            assert event["missing"]==proof["next_action"]
+        elif fault=="veto":
+            assert event["missing"]=="independent veto"
+        else:
+            assert not calls
+    assert records[0]==records[1] and wf.digest(proof)==original
+    if fault!="expiry":
+        assert [r for r,_ in calls]==["propose","review"]
+        assert all(("diagnostic gaps" in p)==(fault in ("profile","budget_only")) for _,p in calls)
+
+
 @pytest.mark.parametrize("fault",[None,"foreign","wrong-plan","missing-reopen","unknown-count","invalid-sample"])
 def test_limit_preserves_only_bound_diagnostics(tmp_path,monkeypatch,fault):
     from server import managed_job,managed_workflow,numerical_verification as nv,saved_face_review as faces
