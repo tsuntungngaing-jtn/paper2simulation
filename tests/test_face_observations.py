@@ -265,10 +265,20 @@ def ordinary_archive(root, fault=None):
     return owner.task
 
 
-def test_ordinary_saved_faces_after_expiry_are_read_only(tmp_path):
+@pytest.fixture
+def ordinary_task(tmp_path,monkeypatch):
+    import os
+    from server import saved_face_review
+    if os.name!="nt":
+        # POSIX CI can exercise the sealed artifacts, not Windows sharing modes.
+        monkeypatch.setattr(saved_face_review,"lock_input",lambda p:p.open("rb"))
+    return ordinary_archive(tmp_path.resolve()/"case")
+
+
+def test_ordinary_saved_faces_after_expiry_are_read_only(tmp_path,ordinary_task):
     from server import case_flow, next_review, setting_review, science_workflow as wf
     from server.saved_face_review import measured
-    task=ordinary_archive(tmp_path.resolve()/"case")
+    task=ordinary_task
     def hashes():
         return {p:hashlib.sha256(p.read_bytes()).digest() for p in task.parent.rglob("*") if p.is_file()}
     before=hashes()
@@ -288,9 +298,9 @@ def test_ordinary_saved_faces_after_expiry_are_read_only(tmp_path):
     assert hashes()==before
 
 
-def test_ordinary_review_uses_saved_fields_once_and_preserves_gaps(tmp_path,monkeypatch):
+def test_ordinary_review_uses_saved_fields_once_and_preserves_gaps(ordinary_task,monkeypatch):
     from server import next_review, research_agent, science_workflow as wf
-    task=ordinary_archive(tmp_path.resolve())
+    task=ordinary_task
     doc,rows,history,_,report=next_review.sealed_history(task)
     folder=next(task.parent.glob(".paper2simu-science/*"))
     before=wf.digest(history)
