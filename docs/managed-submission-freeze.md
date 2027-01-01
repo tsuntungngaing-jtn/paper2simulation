@@ -9,7 +9,7 @@
 | PC7 Fluent | 47752 | 21:24:29.1011609 | 原窗口经 Dot 转交的首投回执，MCP SDK 1.30.0 |
 | PC9 COMSOL | 47736 | 21:32:06.8795791 | 脱敏首投回执，记录当时已有一次提交，状态 RUNNING |
 
-这两条记录支持入口实际到达首投。它们没有给出最终收敛、独立重开、清场或科研达标结论。历史 PID 不作为操作标识。两机后续状态以原机持久账及原生回执为准。
+这两条首投记录支持入口实际到达首投。后续补件确认 PC9 的 47736 在求解返回后、同进程保存重载比对时失败，退出码 1，残留 0，未达独立重开。历史 PID 不作为操作标识。两机后续状态以原机持久账及原生回执为准。
 
 ## 复用方式与职责
 
@@ -34,6 +34,9 @@
 | `server/windows_job.py` | `49e5c0ebbaf9ad00176b3dd70d685389f3e5b97b2b08c0e1c6393103a8de6efd` |
 | `server/clinic_guard.py` | `6c89cece70a409934027199f868ceb10de3e14b0f05d5f0b2706b1e3f57966c1` |
 | `server/case_revision.py` | `94ec6b3453e617d9af2bdbf323719889dbe91dc3f0f2775f13a482734f56bfa8` |
+| `scripts/NativeComsol.java` | `f1b10564e7421c3775ab5c49be8b175ec78556c976c11c9cc63f3a3e579aed57` |
+
+另按同一基线校验 Service.drive、普通与比较实验首投分支及 Java 建模至 RETURNED 的片段。保存后比对、只读补证与科研分析不改变上述调用。
 
 运行 `python -B -m pytest -q tests/test_managed_submission_freeze.py`。Windows 上用现有合成工作进程运行 `python -B -m pytest -q tests_windows/test_win_managed_workflow.py tests_windows/test_win_fyp_migration.py`，覆盖 MCP 请求、重复驱动、Guard、重开及同钟接续。合成程序不证明真实商业软件的科学结果。
 

@@ -70,3 +70,18 @@ def test_managed_submission_freeze(filename):
     source = (Path(__file__).resolve().parents[1] / filename).read_text(encoding="utf-8")
     actual = hashlib.sha256(section(source, names).encode()).hexdigest()
     assert actual == expected, "Submission boundary changed. See docs/managed-submission-freeze.md."
+
+
+@pytest.mark.parametrize("file,start,end,expected", [
+    ("server/managed_workflow.py", "    def drive(self,owner):", "    def work(self,operation):",
+     "c6e02d7424e00fab86ac4b88625385b5e7bb4d375ffbada3ba5412cd5fcf7191"),
+    ("server/managed_workflow.py", '        if "comparison_fyp_sha256" in owner.cfg and not rows:',
+     "        current=campaign.ledger_rows(task)",
+     "b9e044e9a15677c52ddf9a99784bbedb08d2bfb0966d3231ee350f1d4f30daf8"),
+    ("scripts/NativeComsol.java", "            NativeRecipe.build(m);", '            expect("SAVE " + key);',
+     "8b9641b8bdaad9295139fe04562a76d4e01a0e1fccae9126f557c85c88db6cb8"),
+])
+def test_submit_sections(file,start,end,expected):
+    source=(Path(__file__).resolve().parents[1]/file).read_text(encoding="utf8")
+    i=source.index(start)
+    assert hashlib.sha256(source[i:source.index(end,i)].encode()).hexdigest()==expected
