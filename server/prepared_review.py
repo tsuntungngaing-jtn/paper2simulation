@@ -46,6 +46,14 @@ def choose(folder, doc, contract, base, history, choices, prior, paper, *, faces
                 retained_vetoes=prior,deadline_ns=end)
     if faces is not None:
         packet["saved_fields"]=faces
+    if native is not None and native.get("asset")==base.get("input_sha256"):
+        # Optional evidence from the original job only. Unsupported solver logs
+        # leave the measured count unknown and the original review path usable.
+        from .comsol_trace import add_trace
+        try:
+            add_trace(packet,base)
+        except (ValueError,KeyError,TypeError,OSError):
+            pass
     key=wf.digest(packet)
     immutable(folder/("options-"+key+".json"),wf.encode(packet).encode())
     path=folder/("review-"+key+".json")
@@ -72,6 +80,9 @@ def choose(folder, doc, contract, base, history, choices, prior, paper, *, faces
                  "definitions and prior responses. SOLVER_RETURNED alone does not prove convergence. "
                  "Hold on unresolved required evidence or an operating mismatch. Do not require "
                  "unrequested error budgets or grid independence. ")
+        if "solver_trace" in packet:
+            context+=("Use solver_trace for the observed outer iterations and last group estimates. "
+                      "Keep convergence, interface sign and section integration as separate questions. ")
     if faces is not None:
         context=("Each hash denotes one available numerical command on the original Case, not an existing "
                  "solution. Compare all signed responses and measured zones. Propose a different direction "

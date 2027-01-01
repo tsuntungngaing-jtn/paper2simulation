@@ -265,6 +265,11 @@ def dispatch(packet,doc,*,proposal=None,save_proposal=None):
             +("Propose one falsifiable next check using the observed rejection and saved evidence. Identify missing data."
               if role=="propose" else "Independently challenge the proposed check. Identify confounding and unsupported changes."))
         no_parent=bool(packet.get("trials") and packet["trials"][0].get("termination")=="LIMIT_UNCONFIRMED")
+        if "solver_trace" in packet and "prior_review" in packet:
+            prompt+=(" Reassess the existing HOLD against solver_trace, stopping settings, CFL, "
+                     "last group estimates and independent observations. Separate evidence of "
+                     "iteration from convergence and remaining physical or extraction uncertainties. "
+                     "The original HOLD remains binding. No release or alteration of the original decision.")
         if packet.get("termination")=="LIMIT_UNCONFIRMED":
             prompt+=(" Treat the capped trial only as convergence and cost evidence. "
                      "Use earlier converged trials for saved-field checks on their own assets. "
