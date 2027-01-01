@@ -80,29 +80,41 @@ public final class NativeComsol {
         return List.of(p[0][i]+0.0,p[1][i]+0.0,p[2][i]+0.0);
     }
 
+    private static boolean meshMismatch(String reason,String type,int index,int expected,int observed) {
+        System.err.println("mesh mismatch="+reason+" type="+type+" index="+index+
+            " expected="+expected+" observed="+observed);
+        return false;
+    }
+
     static boolean sameVolumes(com.comsol.model.MeshSequence mesh,com.comsol.model.XmeshInfo x,String g) {
         double[][] vertices=mesh.getVertex(), nodes=x.nodes(g).gCoords();
         var vertex=new HashMap<List<Double>,Integer>();
         for (int i=0;i<vertices[0].length;i++)
-            if (vertex.put(xyz(vertices,i),i)!=null) return false;
+            if (vertex.put(xyz(vertices,i),i)!=null) return meshMismatch("duplicate_vertex","vertex",i,1,2);
         int[] ids=new int[nodes[0].length];
         for (int i=0;i<ids.length;i++) ids[i]=vertex.getOrDefault(xyz(nodes,i),-1);
         boolean found=false;
         var xtypes=Arrays.asList(x.meshTypes(g));
         var types=Arrays.asList(mesh.getTypes());
+        System.err.println("component types="+types+" extended types="+xtypes+" vertices="+vertex.size()+
+            " solutionNodes="+ids.length+" exactCoordinateHits="+Arrays.stream(ids).filter(i->i>=0).count());
         for (String type:VOLUMES) {
             int n=types.contains(type)?mesh.getNumElem(type):0;
             int[][] ext=xtypes.contains(type)?x.elements(type,g).nodes():new int[0][];
-            if (n!=(ext.length==0?0:ext[0].length)) return false;
+            int countExt=ext.length==0?0:ext[0].length;
+            if (n!=countExt) return meshMismatch("element_count",type,-1,n,countExt);
             if (n==0) continue;
             found=true;
             int[][] conn=mesh.getElem(type);
+            System.err.println("type="+type+" elements="+n+" componentCorners="+conn.length+
+                " extendedLocalNodes="+ext.length);
             var cells=new HashSet<java.nio.IntBuffer>();
             for (int j=0;j<n;j++) {
                 int[] corners=new int[conn.length];
                 for (int k=0;k<conn.length;k++) corners[k]=conn[k][j];
                 Arrays.sort(corners);
-                if (!cells.add(java.nio.IntBuffer.wrap(corners))) return false;
+                if (!cells.add(java.nio.IntBuffer.wrap(corners)))
+                    return meshMismatch("duplicate_cell",type,j,1,2);
             }
             int[] corners=new int[conn.length];
             for (int j=0;j<n;j++) {
@@ -110,18 +122,19 @@ public final class NativeComsol {
                 for (int[] local:ext) {
                     int p=local[j];
                     if (p==-1) continue;
-                    if (p<0 || p>=ids.length) return false;
+                    if (p<0 || p>=ids.length) return meshMismatch("invalid_node_index",type,j,ids.length,p);
                     int v=ids[p];
                     if (v<0) continue; // e.g. a higher-order edge node
-                    if (count==corners.length) return false;
+                    if (count==corners.length) return meshMismatch("excess_corner_hits",type,j,corners.length,count+1);
                     corners[count++]=v;
                 }
-                if (count!=corners.length) return false;
+                if (count!=corners.length) return meshMismatch("missing_corner_hits",type,j,corners.length,count);
                 Arrays.sort(corners);
-                if (!cells.remove(java.nio.IntBuffer.wrap(corners))) return false;
+                if (!cells.remove(java.nio.IntBuffer.wrap(corners)))
+                    return meshMismatch("unmatched_connectivity",type,j,1,0);
             }
         }
-        return found;
+        return found || meshMismatch("no_volume_elements","volume",-1,1,0);
     }
 
     static com.comsol.model.MeshSequence solvedMesh(Model m, String component, String geom) {
@@ -153,7 +166,24 @@ public final class NativeComsol {
             var candidate=comp.mesh(name);
             System.err.println("component mesh="+name+" geometry="+candidate.geom());
             if (!geom.equals(candidate.geom()) || !name.equals(candidate.tag())) continue;
-            if (!sameVolumes(candidate,x,geom)) continue;
+            if (!sameVolumes(candidate,x,geom)) {
+                // Inspect only after rejection. A different multigrid case can never supply a match.
+                try {
+                    for (String type:candidate.getTypes()) if (VOLUMES.contains(type)) {
+                        var counts=new TreeMap<Integer,Integer>();
+                        for (int id:candidate.getElemEntity(type)) counts.merge(id,1,Integer::sum);
+                        System.err.println("component entities type="+type+" counts="+counts);
+                    }
+                    for (String level:x.meshCases()) {
+                        var layer=sol.xmeshInfo(level);
+                        System.err.println("diagnostic mesh case="+level+" dofs="+layer.nDofs()+
+                            " geometries="+Arrays.toString(layer.geoms()));
+                    }
+                } catch (RuntimeException ex) {
+                    System.err.println("additional mesh diagnostics unavailable="+ex.getClass().getName());
+                }
+                continue;
+            }
             if (match!=null) throw new IllegalStateException("ambiguous solution mesh");
             match=candidate;
         }
