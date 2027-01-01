@@ -220,6 +220,104 @@ class Compare(unittest.TestCase):
                 self.assertEqual(replay["case"]["deadline_ns"],out["case"]["deadline_ns"])
             launch.assert_called_once()
 
+    def test_failed_save_checkpoint(self):
+        """Real Windows ownership/guard + comparison replay, synthetic JVMs only."""
+        import asyncio, contextlib, io, time
+        from server import managed_workflow as m, comsol_checkpoint as cp
+        file=self.root/"host.json"
+        self.frozen()
+        child=fx.fixtures.COMSOL.replace("w.worker('solve')",
+            "with patch('server.managed_job.compile_reader'):\n        w.worker('independent')")
+        java=fx.fixtures.JAVA.split('pathlib.Path("edited.mph")')[0]+"""
+pathlib.Path("solved-before-results.mph").write_bytes(b"synthetic checkpoint")
+print("java.io.IOException: saved result differs: mesh_element_count",file=sys.stderr)
+sys.exit(1)
+"""
+        cmd=[sys.executable,"-I","-B","-c",child,str(fx.fixtures.ROOT),java]
+        with (patch.object(m.standalone,"discover",return_value=self.root),
+              patch.object(m.standalone,"version",return_value=(6,3,0,290)),
+              patch.object(m.standalone,"observe",return_value=dict(processes=[],load=1,freeKiB=10**8)),
+              patch.object(m,"boot_marker",return_value=dict(record=1,started_ns=1)),
+              patch.object(local,"command",return_value=cmd) as launch):
+            wf.run(self.task,False,True)
+            key=m.prepare(self.task,file)
+            service=m.Service(file,key)
+            self.addCleanup(service.disconnect)
+            api=m.create(service)
+            def drive():
+                asyncio.run(api.call_tool("workflow_run",dict(operation_id="p008",enrollment_sha256=key)))
+                return service.future.result(timeout=20)
+            first=drive()
+            self.assertEqual(first["state"],"HOLD_RECONCILE",first)
+            row,=m.campaign.ledger_rows(self.task)
+            self.assertEqual(row["state"],"FAILED",row)
+            folder=Path(row["ready"]["folder"])
+            receipt={k:row[k] for k in ("operation_id","paper","case_id","job_root_pid","job_created",
+                "state","terminal_sha256","first_submit_ns","deadline_ns","input_sha256","failed_checkpoint",
+                "returned","exit_code","submissions","active_at_close","finished_ns")}
+            receipt.update(task_sha256=m.sha(self.task),experiment_id=self.folder.name,
+                fyp_sha256=m.sha(self.folder/"fyp.json"),metrics_sha256=wf.digest(wf.read(self.task)["metrics"]),
+                native_sha256={"native.log":m.sha(folder/"native.log")},
+                actual_model_files_sha256=[dict(file=n,sha256=m.sha(folder/n)) for n in (cp.BEFORE,cp.AFTER)])
+            proof=self.root/"evidence.json"
+            def read():
+                proof.write_text(json.dumps(receipt))
+                out=io.StringIO()
+                with patch.object(sys,"argv",["checkpoint",str(proof),m.sha(proof)]),contextlib.redirect_stdout(out):
+                    cp.main()
+                return json.loads(out.getvalue())
+            # Exercise the actual worker and JVM membership handshake with a stand-in executable.
+            program="""import sys,os,pathlib,json,time
+from pathlib import Path
+Path('reader.json').write_text(json.dumps(dict(pid=os.getpid())))
+while not Path('member.json').exists():time.sleep(.01)
+for name in ['checkpoint.tsv','saved.tsv']:
+    Path(name).write_text(sys.argv[1])
+"""
+            facts=dict(solver="sol1",component="c",geometry="g",mesh="mesh",dofs=7,vector="a",
+                       coordinates="b",quality="volcircum",connectivity_tet="c",entities_tet="{1=3}")
+            values="".join(f"fact.{k}\t{v}\n" for k,v in facts.items())
+            values+="volume.mesh_cells_tet\t3\n"
+            for name in ("recipe","volume"):
+                values+=f"{name}.mesh_element_count\t3\n{name}.mesh_min_quality\t0.5\n"
+            values+="recipe.heat_W\t2.0\n"
+            mock=[sys.executable,"-I","-B","-c","import subprocess,sys;sys.exit(subprocess.call(sys.argv[1:]))",
+                  sys.executable,"-I","-B","-c",program,values]
+            with (tempfile.TemporaryDirectory() as d,patched_checkout(Path(d),self.archive),
+                  patch.dict(os.environ,P2S_ENROLLMENT=str(file),P2S_ENROLLMENT_SHA256=key),
+                  patch.object(cp,"command",return_value=mock) as reader):
+                receipt["job_created"]+=1
+                with self.assertRaisesRegex(ValueError,"different failed"):
+                    read()
+                receipt["job_created"]=row["job_created"]
+                pair=receipt["actual_model_files_sha256"]
+                saved=pair[1]["sha256"]
+                pair[1]["sha256"]="b"*64
+                with self.assertRaisesRegex(ValueError,"unbound model"):
+                    read()
+                pair[1]["sha256"]=saved
+                reader.assert_not_called()
+                result=read()
+                self.assertEqual(result["checkpoint_read"],"MATCHED_READS_ONLY")
+                self.assertFalse(result["retry_authorized"])
+                self.assertEqual(result["score"],"NOT_RUN")
+                self.assertEqual(read(),result)
+                reader.assert_called_once()
+                self.assertEqual(drive()["state"],"HOLD_RECONCILE")
+                self.assertEqual(m.campaign.ledger_rows(self.task),[row])
+                changed=Path(result["folder"])/"saved.tsv"
+                changed.write_text(values.replace("heat_W\t2.0","heat_W\t3.0"))
+                with self.assertRaisesRegex(ValueError,"changed checkpoint read"):
+                    read()
+                with patch.object(time,"time_ns",return_value=row["deadline_ns"]+1):
+                    with self.assertRaisesRegex(ValueError,"expired"):
+                        read()
+                    end=drive()
+                    self.assertEqual(end["state"],"EXPIRED_UNMET",end)
+                    self.assertFalse(end["case"]["physical_pass"])
+                reader.assert_called_once()
+                launch.assert_called_once()
+
     def test_fyp_compare_mcp(self):
         self.managed_comparison(False)
 

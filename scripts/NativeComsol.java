@@ -55,7 +55,7 @@ public final class NativeComsol {
         throw new IllegalStateException("expected one attached solver");
     }
 
-    private static SortedMap<String,Double> read(Model model) {
+    static SortedMap<String,Double> read(Model model) {
         if (model.sol(solver(model)).isEmpty()) throw new IllegalStateException("empty solution");
         NativeRecipe.verifyTree(model);
         SortedMap<String,Double> values = new TreeMap<>(NativeRecipe.extract(model));
@@ -65,6 +65,63 @@ public final class NativeComsol {
                 !Double.isFinite(entry.getValue())) throw new IllegalStateException("invalid result");
         }
         return values;
+    }
+
+    // Explicit opt-in for 3D recipes. Never infer the solved mesh from a
+    // mutable selection on the meshing sequence or change an existing metric.
+    static com.comsol.model.MeshSequence solvedMesh(Model m, String component, String geom) {
+        var sol=m.sol(solver(m));
+        if (sol.isEmpty() || sol.getSize()[1]!=1 || !sol.isRealU())
+            throw new IllegalStateException("expected a single real solution");
+        String tag=sol.getMesh(geom);
+        var mesh=m.component(component).mesh(tag);
+        if (!geom.equals(mesh.geom()) || !tag.equals(mesh.tag()))
+            throw new IllegalStateException("solution mesh mismatch");
+        return mesh;
+    }
+
+    static SortedMap<String,Double> volumeMesh(Model m, String component, String geom, String measure) {
+        var mesh=solvedMesh(m,component,geom);
+        var stats=mesh.stat();
+        stats.selection().geom(3);
+        stats.selection().all();
+        stats.setQualityMeasure(measure);
+        if (!measure.equals(stats.getQualityMeasure())) throw new IllegalStateException("quality measure");
+        var out=new TreeMap<String,Double>();
+        int total=0;
+        double quality=Double.POSITIVE_INFINITY;
+        for (String type:mesh.getTypes()) {
+            if (!Arrays.asList("tet","prism","pyr","hex").contains(type)) continue;
+            int n=mesh.getNumElem(type);
+            if (n==0) continue;
+            if (stats.getNumElem(type)!=n || n<0) throw new IllegalStateException("volume selection mismatch");
+            total=Math.addExact(total,n);
+            out.put("mesh_cells_"+type,(double)n);
+            quality=Math.min(quality,stats.getMinQuality(type));
+        }
+        if (total==0 || !Double.isFinite(quality)) throw new IllegalStateException("missing volume mesh");
+        out.put("mesh_element_count",(double)total);
+        out.put("mesh_min_quality",quality);
+        return out;
+    }
+
+    static String compareSaved(SortedMap<String,Double> first, SortedMap<String,Double> second)
+            throws IOException {
+        if (!first.keySet().equals(second.keySet())) throw new IOException("result keys changed");
+        StringBuilder csv=new StringBuilder("quantity,computed,reopened\n");
+        String error=null;
+        for (var e:first.entrySet()) {
+            double a=e.getValue(), b=second.get(e.getKey());
+            if (!Double.isFinite(a) || !Double.isFinite(b)
+                    || Math.abs(a-b)>1e-10*Math.max(1.0,Math.abs(a))) {
+                String detail="saved result differs: "+e.getKey()+" computed="+a+" reopened="+b;
+                System.err.println(detail);
+                if (error==null) error=detail;
+            }
+            csv.append(e.getKey()).append(',').append(a).append(',').append(b).append('\n');
+        }
+        if (error!=null) throw new IOException(error);
+        return csv.toString();
     }
 
     // A new study uses only the last field of a separately verified source.
@@ -523,15 +580,7 @@ public final class NativeComsol {
             try {
                 if (tx!=null) tx.verify(reopened,tx.target);
                 var second = read(reopened);
-                if (!first.keySet().equals(second.keySet())) throw new IOException("result keys changed");
-                StringBuilder csv = new StringBuilder("quantity,computed,reopened\n");
-                for (var e : first.entrySet()) {
-                    double a = e.getValue(), b = second.get(e.getKey());
-                    if (Math.abs(a-b) > 1e-10*Math.max(1.0, Math.abs(a)))
-                        throw new IOException("saved result differs: " + e.getKey());
-                    csv.append(e.getKey()).append(',').append(a).append(',').append(b).append('\n');
-                }
-                Files.writeString(out.resolve("results.csv"),csv,StandardOpenOption.CREATE_NEW);
+                Files.writeString(out.resolve("results.csv"),compareSaved(first,second),StandardOpenOption.CREATE_NEW);
                 // The delivered MPH is never modified by this independent edit check.
                 Path edited = NativeRecipe.checkEdit(reopened, out).toRealPath();
                 if (!edited.startsWith(out) || Files.isSameFile(mph,edited))
