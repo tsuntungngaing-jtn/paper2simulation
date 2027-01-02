@@ -122,6 +122,27 @@ def _water(model, plan, physics):
     return physical
 
 
+def _friction_query(name, spec):
+    """Route a declared convention without inferring or converting a coefficient."""
+    if not isinstance(spec, dict):
+        return None
+    unit = str(spec.get("unit", "")).strip().lower()
+    text = (str(name)+" "+str(spec.get("definition", ""))).casefold().replace("_", " ")
+    if unit not in ("", "1", "-", "dimensionless", "无量纲") or re.search(
+            r"permeab|porous|darcy(?:['’]s)?\s+(?:law|number|velocity)|渗透|多孔|达西定律|达西数", text):
+        return None
+    label = re.search(r"\b(darcy|fanning)\b", text)
+    if not label:
+        return None
+    explicit = re.search(r"\bfriction[ -]+(?:factor|coefficient)\b|摩阻系数|摩擦因子", text)
+    # A dimensionless convention name may be accompanied only by a formula.
+    if explicit or (unit and str(name).casefold() == label[1]
+                    and re.search(r"\bd\s*h\b", text) and re.search(r"\b(?:dp|p)\b|δp", text)
+                    and re.search(r"(?:rho|ρ)\s*\*?\s*u\w*\s*(?:\^2|\*\*2|²)", text)):
+        return label[1].title()+" friction factor"
+    return None
+
+
 def leads(doc, packet, base=None):
     """Match physical observables, not paper identifiers or answer text."""
     from .portable_cards import curated
@@ -131,6 +152,11 @@ def leads(doc, packet, base=None):
     text = " ".join(str(k)+" "+str(v.get("definition","") if isinstance(v,dict) else "")
                     for k,v in metrics.items()).lower().replace("_"," ")
     queries = []
+    for name, spec in metrics.items():
+        friction = _friction_query(name, spec)
+        if friction:
+            queries.append(friction)
+            break  # Darcy and Fanning share one comparison card.
     if re.search(r"\bdp\b|pressure (drop|loss)|delta p|压降|压损", text):
         queries += ["pressure drop", "manifold"]
     if re.search(r"\bheat w\b|\bnet h w\b|热量|heat (rate|balance)", text):

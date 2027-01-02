@@ -85,8 +85,8 @@ def operating_conditions():
             for i in range(count)}
 
 
-@pytest.mark.parametrize("topology", [False, True, "mixed"])
-def test_bound_fluent_leads(monkeypatch, tmp_path, topology):
+@pytest.mark.parametrize("topology", [False, True, "mixed", "friction"])
+def test_bound_review_leads(monkeypatch, tmp_path, topology):
     from server import portable_cards
     queries, calls = [], []
     def lookup(query):
@@ -94,7 +94,16 @@ def test_bound_fluent_leads(monkeypatch, tmp_path, topology):
         return curated(query)
     monkeypatch.setattr(portable_cards, "curated", lookup)
     doc = fluent_doc()
-    if topology:
+    expected = ["PC9K2E","PC9K3E","WaterViscosity","FaceFlux"]
+    expected_queries = ["pressure drop","manifold","water viscosity","Fluent 24.2 SV_FLUX"]
+    solver = "fluent"
+    if topology == "friction":
+        # Frozen metric shape, synthetic source and simulated research answers.
+        doc = dict(metrics={"Darcy":dict(unit="1", reference=0.105, source="figure",
+            definition="2 Dh (areaMean(p,25 feeds)-areaMean(p,25 exits))/(rho Utarget^2 0.010 m); "
+                       "verify actual Re via integrated inlet volume flux; strict relative error <0.15")})
+        expected, expected_queries, solver = ["PC9K1E"], ["Darcy friction factor"], "comsol"
+    elif topology:
         doc["model"] = {"required":["water"],"built":{"water":True}}
         doc["numerical_verification"]["conditions"] = {
             key: {"applicability":"Steady single-phase incompressible water SST and copper conjugate heat transfer"}
@@ -102,12 +111,12 @@ def test_bound_fluent_leads(monkeypatch, tmp_path, topology):
         if topology == "mixed":
             doc["numerical_verification"]["conditions"] = operating_conditions()
     original = wf.digest(doc)
-    base = dict(solver="fluent", version=None, deadline_ns=time.time_ns()+10**11,
+    base = dict(solver=solver, version=None, deadline_ns=time.time_ns()+10**11,
                 watch_end_tick=time.perf_counter_ns()+10**11)
     def consult(payload, *args, **kwargs):
         calls.append(payload["role"])
         refs = payload["review_only"]
-        assert [r["id"] for r in refs] == ["PC9K2E","PC9K3E","WaterViscosity","FaceFlux"]
+        assert [r["id"] for r in refs] == expected
         assert all(r["use"] == "review_only" and len(r["source_sha256"]) == 64 for r in refs)
         if "diagnosis" in payload:
             return dict.fromkeys(kwargs["schema"]["required"], "check stations")
@@ -117,17 +126,36 @@ def test_bound_fluent_leads(monkeypatch, tmp_path, topology):
                     falsifier="unchanged", evidence="ports", next_check="distribution")
     monkeypatch.setattr(research_agent,"consult",consult)
     assert next_review.dispatch(base,doc)["state"] == "REVIEWED"
-    assert queries == ["pressure drop","manifold","water viscosity","Fluent 24.2 SV_FLUX"]
+    assert queries == expected_queries
     trial = dict(asset="b", decision="VERIFY", selected_after=None, elapsed_s=1, events={},
                  verification={"checks":{}})
     args = (tmp_path,doc,"contract",base,[trial],{"a":({"source":"test"},1)}, {}, {})
     saved = prepared_review.choose(*args)
     assert saved["review"]["decision"] == "HOLD"
     packet = wf.read(tmp_path / ("options-"+saved["request"]+".json"))
-    assert wf.digest(packet) == saved["request"] and len(packet["review_only"]) == 4
+    assert wf.digest(packet) == saved["request"] and len(packet["review_only"]) == len(expected)
     assert prepared_review.choose(*args) == saved
     assert calls == ["propose","review"] * 2
     assert wf.digest(doc) == original
+
+
+@pytest.mark.parametrize("name,definition,unit,hit", [
+    ("f", "Fanning friction factor", "1", True),
+    ("Darcy_Weisbach_friction_factor", "", "1", True),
+    ("摩阻系数", "Fanning", "1", True),
+    ("Darcy", "Darcy law for porous media", "1", False),
+    ("Darcy_number", "correlation with friction factor", "1", False),
+    ("Darcy", "permeability", "m²", False),
+    ("Darcy", "达西渗透率", "1", False),
+    ("Darcy", "", "1", False),
+    ("Fanning", "unknown", "1", False),
+    ("f", "2 Dh dp/(rho U^2 L)", "1", False),
+    ("Darcy", "2 Dh dp/(rho U^2 L)", "m²", False),
+    ("Darcy", "2 Dh dp/(rho U^2 L)", "1", True),
+])
+def test_friction_scope(name,definition,unit,hit):
+    metrics = {name:dict(definition=definition,unit=unit), "other":dict(definition="friction factor")}
+    assert ("PC9K1E" in {r["id"] for r in leads({"metrics":metrics},{})}) == hit
 
 
 @pytest.mark.parametrize("role", ["input","realization","response","unknown"])
