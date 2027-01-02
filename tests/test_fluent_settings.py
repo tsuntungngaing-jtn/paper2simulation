@@ -374,7 +374,7 @@ def test_setting_is_not_field(fault,monkeypatch):
         plan["builds"]["grid"]["settings"]["cold"]["locator"]=TEMP.replace("temperature","unknown")
     if fault=="duplicate":
         threads+=THREADS
-    def read(path,digest):
+    def read(path,digest,reader_version=None):
         assert digest=="abc"
         if fault=="unbound":
             raise ValueError("wrong checkpoint")
@@ -388,17 +388,23 @@ def test_setting_is_not_field(fault,monkeypatch):
         assert review(d,row,e)["status"]==nv.CONFLICT
 
 
-def test_file_and_zone_binding(tmp_path):
+@pytest.mark.parametrize("version",["24.2","25.2"])
+def test_file_and_zone_binding(tmp_path,version):
     h5py=pytest.importorskip("h5py")
     path=tmp_path/"result.cas.h5"
     with h5py.File(path,"w") as h:
-        h["settings/Version"]=[b"24.2"]
+        h["settings/Version"]=[version.encode()]
         h["settings/Solver"]=[b"ANSYS_FLUENT"]
         h["settings/Thread Variables"]=[THREADS.encode()]
         h["settings/Rampant Variables"]=[b"(temperature/solve? #t)"]
         h["meshes/1/faces/zoneTopology/id"]=[19,23,42]
         h["meshes/1/faces/zoneTopology/name"]=[b"feed;drain;hot"]
-    assert cas.read_case(path,cas.fr._hash(path))==(THREADS,ZONES,True)
+    assert cas.read_case(path,cas.fr._hash(path),version)==(THREADS,ZONES,True)
+    if version=="25.2":
+        with pytest.raises(ValueError,match="version"):
+            cas.read_case(path,cas.fr._hash(path))
+    with pytest.raises(ValueError,match="version"):
+        cas.read_case(path,cas.fr._hash(path),"24.2" if version=="25.2" else "25.2")
     with pytest.raises(ValueError,match="changed native"):
         cas.read_case(path,"different")
 

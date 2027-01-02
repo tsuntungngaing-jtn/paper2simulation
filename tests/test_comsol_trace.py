@@ -27,7 +27,7 @@ def test_reject_ambiguous_traces(progress):
         trace.parse(progress,SETTINGS*2,SETTINGS)
 
 
-@pytest.mark.parametrize("fault",["none","comparison","formal","saved-cfl","other-experiment","other-fyp","log","reader","task","owner","approval","expiry","other-job"])
+@pytest.mark.parametrize("fault",["none","comparison","formal","saved-cfl","context","other-experiment","other-fyp","log","reader","task","owner","approval","expiry","other-job"])
 def test_bound_comsol_trace(tmp_path,monkeypatch,capsys,fault):
     def store(path,raw):
         path.write_bytes(raw)
@@ -89,7 +89,8 @@ def test_bound_comsol_trace(tmp_path,monkeypatch,capsys,fault):
                          {"candidate":(0,dict(source="paper"),None)},{},native=evidence)
     # Original HOLD predates the parser.
     with monkeypatch.context() as m:
-        m.setattr(trace,"add_trace",lambda *_:None)
+        if fault!="context":
+            m.setattr(trace,"add_trace",lambda *_:None)
         old=select("old")
     key=old["request"]
     review=root/("review-"+key+".json")
@@ -110,7 +111,26 @@ def test_bound_comsol_trace(tmp_path,monkeypatch,capsys,fault):
     if fault=="other-job": receipt["case_event"]["job_root_pid"]=17
     token=managed_job.binding.set(owner)
     try:
-        if fault=="saved-cfl":
+        if fault=="context":
+            row["guard"]=dict(job_root_pid=5,deadline_ns=end,state="DISARMED",receipt=dict(reason="DISARMED"))
+            receipt["stop_context"]=True
+            result=trace.supplement(owner,receipt,reconsider=True)
+            assert not result["execution_authorized"]
+            fresh=select("old")
+            packet=wf.read(root/("options-"+fresh["request"]+".json"))
+            context=packet["reconsideration"]["stop_context"]
+            assert context["outer"][-1]==packet["solver_trace"]["last"]
+            assert len(context["outer"])==2 and context["stop_reason"]=="UNKNOWN"
+            assert context["guard"]=="DISARMED"
+            assert context["convergence"]=="NOT_CERTIFIED"
+            assert fresh["review"]["decision"]=="HOLD" and calls==["propose","review"]*2
+            assert select("old")==fresh
+            with pytest.raises(ValueError,match="no new bound evidence"):
+                trace.verify_evidence(row,packet,dict(packet["reconsideration"],prior_request=fresh["request"]))
+            context["outer"][0]["cfl"]=2
+            with pytest.raises(ValueError):
+                trace.verify_evidence(row,wf.read(root/("options-"+key+".json")),packet["reconsideration"])
+        elif fault=="saved-cfl":
             from server import comsol_checkpoint as checkpoint
             owner.root=root.parent.parent
             row["finished_ns"]=time.time_ns()-1

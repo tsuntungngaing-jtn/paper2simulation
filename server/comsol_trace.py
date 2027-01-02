@@ -25,7 +25,7 @@ def _numbers(line):
     return values
 
 
-def parse(progress,native,independent):
+def parse(progress,native,independent,*,outer=False):
     """Count completed outer groups. Inner Newton counters and CFL alone are insufficient."""
     settings=re.compile(r"^(?:.*\s)?(s\d+)(?:\.(se\d+))?\s+(stol|segterm|ntolfact)\s*=\s*(\S+)\s*$")
     def reads(raw):
@@ -52,12 +52,14 @@ def parse(progress,native,independent):
             rows[-1]["cfl"],=_numbers(lines[i+1])
     require(rows and all("cfl" in r and len(r["estimates"])==len(rows[0]["estimates"]) for r in rows),
             "incomplete segregated trace")
+    if outer:
+        return rows
     return dict(actual_iterations=len(rows),iteration_kind="segregated outer iterations",
                 solver=s,group=seg,stol=float(tol),segterm=term,ntolfact=float(factor),
                 last=rows[-1],trace_sha256=wf.digest(rows),convergence="NOT_CERTIFIED")
 
 
-def read(row,expected=None):
+def read(row,expected=None,*,outer=False):
     """Only the original Job directory. Hash side logs at read time, separately from the terminal."""
     from . import windows_job
     from .fyp_legacy import direct
@@ -77,6 +79,8 @@ def read(row,expected=None):
         require(hashes["NativeRecipe.java"]==row["input_sha256"] and
                 hashes["independent.tsv"]==row["independent_sha256"]==managed_job.verify_reader(row)
                 and (expected is None or hashes==expected),"different recipe, reader or solver trace")
+    if outer:
+        return parse(raw["progress.log"],raw["native.log"],raw["independent.log"],outer=True)
     return dict(parse(raw["progress.log"],raw["native.log"],raw["independent.log"]),
                 hashes=hashes,operation_id=row["operation_id"],job=row["job_root_pid"],
                 terminal_sha256=row["terminal_sha256"],independent_sha256=row["independent_sha256"])
@@ -132,6 +136,22 @@ def _derived(row,specs,*,measured=None):
     return result
 
 
+def stop_context(row,trace):
+    """Reconstruct observations from the same audited Job. Never infer a stopping test."""
+    rows=read(row,trace["hashes"],outer=True)
+    require(wf.digest(rows)==trace["trace_sha256"] and rows[-1]==trace["last"]
+            and len(rows)==trace["actual_iterations"],"different outer history")
+    guard=row.get("guard",{})
+    state="UNKNOWN"
+    if guard:
+        require(guard["job_root_pid"]==row["job_root_pid"] and guard["deadline_ns"]==row["deadline_ns"]
+                and guard["state"]==guard["receipt"]["reason"]=="DISARMED","different terminal guard")
+        state=guard["state"]
+    return dict(outer=rows,guard=state,active_at_close=row["active_at_close"],
+                terminal_sha256=row["terminal_sha256"],stop_reason="UNKNOWN",
+                effective_tolerance="UNKNOWN",convergence="NOT_CERTIFIED")
+
+
 def verify_evidence(row,packet,data):
     obs=packet["observations"]
     require(row["solver"]=="comsol" and row["state"]=="CLOSED" and row["submissions"]==1
@@ -153,9 +173,14 @@ def verify_evidence(row,packet,data):
             all(fields.get(k)==v for k,v in previous.get("fields",{}).items()),"changed field contrast")
     if "solver_trace" in data:
         require(data["solver_trace"]==read(row,data["solver_trace"]["hashes"]),"changed trace")
-    require(set(data)<= {"fields","prior_request","prior_review","solver_trace","saved_cfl"}
+    context=data.get("stop_context")
+    if "stop_context" in data:
+        require(context==stop_context(row,data["solver_trace"]),"changed stopping evidence")
+    require(not previous.get("stop_context") or context==previous["stop_context"],"lost stopping evidence")
+    require(set(data)<= {"fields","prior_request","prior_review","solver_trace","saved_cfl","stop_context"}
             and (not packet.get("solver_trace") or data.get("solver_trace")==packet["solver_trace"])
-            and (fields!=previous.get("fields",{}) or data.get("solver_trace")!=packet.get("solver_trace")),
+            and (fields!=previous.get("fields",{}) or data.get("solver_trace")!=packet.get("solver_trace")
+                 or context!=previous.get("stop_context")),
             "no new bound evidence")
 
 
@@ -224,6 +249,9 @@ def supplement(owner,receipt,*,reconsider=False):
             check()
         if measured is not None:
             data["saved_cfl"]=measured
+        if receipt.get("stop_context") is True or packet.get("reconsideration",{}).get("stop_context"):
+            require("solver_trace" in data,"missing original solver trace")
+            data["stop_context"]=stop_context(row,data["solver_trace"])
         fields.update(_derived(row,specs,measured=measured))
         verify_evidence(row,packet,data)
         check()

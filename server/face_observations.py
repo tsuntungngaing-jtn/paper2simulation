@@ -1,4 +1,4 @@
-"""Diagnostics from one sealed, stationary, single-phase Fluent 23.1 or 24.2 pair.
+"""Diagnostics from one sealed, stationary, single-phase Fluent 23.1, 24.2 or 25.2 pair.
 
 The caller audits the Job and independent reader. No field sampled here
 replaces a frozen native report, a pressure tap, or a numerical error budget.
@@ -64,10 +64,10 @@ def _zones(case, mesh, reader_version):
         _need(isinstance(ds,h5py.Dataset) and not (ds.external or ds.is_virtual),"external case metadata")
         return unique(ds[:]).decode("utf8")
     version=text("settings/Version")
-    _need(version in ("23.1","23.1.0","24.2") and text("settings/Solver")=="ANSYS_FLUENT",
+    _need(version in ("23.1","23.1.0","24.2","25.2","25.2.0") and text("settings/Solver")=="ANSYS_FLUENT",
           "unverified Fluent case format")
-    if reader_version is not None:
-        release="23.1.0" if version=="23.1" else version
+    if reader_version is not None or version in ("25.2","25.2.0"):
+        release={"23.1":"23.1.0","25.2.0":"25.2"}.get(version,version)
         _need(reader_version in ALIASES[release],"different Fluent reader version")
     threads=text("settings/Thread Variables")
     topology=_local(mesh,"faces/zoneTopology")

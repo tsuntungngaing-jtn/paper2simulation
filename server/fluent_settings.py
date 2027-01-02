@@ -1,4 +1,4 @@
-"""Read constant SI boundary settings from the sealed Fluent 24.2 CAS, never a field mean."""
+"""Read constant SI boundary settings from the sealed Fluent 24.2 or 25.2 CAS."""
 from pathlib import Path
 import math
 import re
@@ -49,7 +49,7 @@ def constant(threads,zones,locator,unit,energy):
                 expression=line.strip(),locator=locator,modes=modes,energy=energy)
 
 
-def read_case(path,stamp):
+def read_case(path,stamp,reader_version=None):
     import h5py
     if path.resolve(strict=True)!=path or fr._hash(path)!=stamp:
         raise ValueError("changed native CAS")
@@ -65,8 +65,12 @@ def read_case(path,stamp):
             return part[:]
         def text(key):
             return unique(array("settings/"+key)).decode("utf8")
-        if text("Version")!="24.2" or text("Solver")!="ANSYS_FLUENT":
+        from .clinic_urf import ALIASES
+        version=text("Version")
+        if version not in ("24.2","25.2","25.2.0") or text("Solver")!="ANSYS_FLUENT":
             raise ValueError("unverified native format")
+        if (version!="24.2" or reader_version is not None) and reader_version not in ALIASES[version.removesuffix(".0")]:
+            raise ValueError("different Fluent reader version")
         prefix="meshes/1/faces/zoneTopology/"
         names=unique(array(prefix+"name")).decode("utf8").split(";")
         zones=list(zip(map(int,array(prefix+"id")),names,strict=True))
@@ -276,7 +280,7 @@ def study_build(plan,row):
     """Use frozen locators only. Read compiled values from this revision's own CAS."""
     asset=row["input_sha256"]
     slots=plan["builds"][row["revision_of"]]["settings"]
-    case=read_case(Path(row["folder"])/"current.cas.h5",asset)
+    case=read_case(Path(row["folder"])/"current.cas.h5",asset,row.get("readback",{}).get("version"))
     settings={}
     for name,spec in plan["conditions"].items():
         if spec.get("role")!="input":
@@ -309,7 +313,7 @@ def bind(plan,row,observed):
                 raise ValueError("setting and condition units differ")
             if case is None:
                 stamp=row["saved"]["result.cas.h5"]
-                case=read_case(Path(row["folder"])/"result.cas.h5",stamp)
+                case=read_case(Path(row["folder"])/"result.cas.h5",stamp,row["readback"].get("version"))
             threads,zones,energy=case
             item=constant(threads,zones,setting["locator"],setting["unit"],energy)
             declared=plan.get("signals",{}).get(key)

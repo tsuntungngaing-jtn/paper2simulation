@@ -82,6 +82,13 @@ def test_outward_and_local_decomposition(tmp_path,version):
     assert len(list(tmp_path.iterdir()))==2
 
 
+def test_252_saved_face_version(tmp_path):
+    row=pair(tmp_path,version="25.2")
+    assert not reconstruct(dict(row,readback=dict(version="25.2.0")))["gaps"]
+    with pytest.raises(ValueError):
+        reconstruct(dict(row,readback=dict(version="24.2")))
+
+
 def test_saved_face_release_must_match_reader(tmp_path):
     with pytest.raises(ValueError,match="case format"):
         reconstruct(pair(tmp_path,version="unknown"))
