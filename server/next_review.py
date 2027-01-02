@@ -241,6 +241,8 @@ def _diagnostic_lead(packet):
 def dispatch(packet,doc,*,proposal=None,save_proposal=None):
     """Two isolated, non-executing consultations. Never feed replies to the release path."""
     from . import research_agent
+    from .review_knowledge import GUIDANCE, leads
+    references=leads(doc,packet)
     end=packet["deadline_ns"]
     fields=["hypothesis","evidence","prediction","falsifier","next_check","reason"]
     diagnostic={h for h,v in packet.get("untried",{}).items() if v.get("diagnostic_only")}
@@ -324,6 +326,9 @@ def dispatch(packet,doc,*,proposal=None,save_proposal=None):
             answer=proposal
         else:
             payload=dict(role=role,diagnosis=packet,metrics=doc.get("metrics",{}),prior=list(results))
+            if references:
+                payload["review_only"]=references
+                prompt+=GUIDANCE
             try:
                 answer=research_agent.consult(payload,until,prompt=prompt,schema=schema,watch_end_tick=tick)
             except TimeoutError:

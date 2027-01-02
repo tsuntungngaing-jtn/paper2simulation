@@ -59,6 +59,10 @@ def choose(folder, doc, contract, base, history, choices, prior, paper, *, faces
             add_trace(packet,base)
         except (ValueError,KeyError,TypeError,OSError):
             pass
+    from .review_knowledge import GUIDANCE, leads
+    references=leads(doc,packet,base)
+    if references:
+        packet["review_only"]=references
     key=wf.digest(packet)
     immutable(folder/("options-"+key+".json"),wf.encode(packet).encode())
     path=folder/("review-"+key+".json")
@@ -70,6 +74,8 @@ def choose(folder, doc, contract, base, history, choices, prior, paper, *, faces
         reserve=min(v["cost_ns"] for v in offered.values())
         if min(managed_job.remaining(end),tick-time.perf_counter_ns())<=reserve:
             raise TimeoutError("no time for review plus a full trial")
+        if references:
+            prompt+=GUIDANCE
         answer=research_agent.consult(dict(packet,role=role,**extra),end-reserve,
             prompt=RULES+" All fields must be nonblank strings. "+prompt,schema=schema,watch_end_tick=tick-reserve)
         if min(managed_job.remaining(end),tick-time.perf_counter_ns())<=reserve:

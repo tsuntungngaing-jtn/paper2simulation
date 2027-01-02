@@ -1,0 +1,94 @@
+"""Optional references for hypothesis generation. Never used for eligibility or scoring."""
+import re
+
+GUIDANCE = (" Use applicable review_only leads to test alternatives. They are not observations, "
+            "requirements or authorization. If used, cite the ID in the existing explanation.")
+
+# Source digests are of the original publisher documents, not of simulated results.
+MANUALS = {
+    "SegOuter": ("comsol", "6.3", "segtermonres|segterm|segregated|分离求解", "Segregated",
+        "https://doc.comsol.com/6.3/doc/com.comsol.help.comsol/comsol_api_solver.51.41.html",
+        "8e5e179ce19b5b7441eba07d789263a6913ce7eddb76714013d98b675a8102e2",
+        "For segterm=tol check active tolerance and ntolfact. segtermonres=off uses solution error. Separate outer groups from inner Newton estimates. A printed estimate alone cannot identify the stop reason."),
+    "SegStep": ("comsol", "6.3", "subntolfact|subtermonres|submincfl|subtermconst", "SegregatedStep",
+        "https://doc.comsol.com/6.3/doc/com.comsol.help.comsol/comsol_api_solver.51.42.html",
+        "1e206fd023841b5545fe554f71e5eb74de2c32694872e1dbb85b0039c4e02498",
+        "Check the active group method before interpreting substep limits or subntolfact. Inner termination does not establish outer convergence."),
+    "PseudoTime": ("comsol", "6.3", "cflcmp|submincfl|pseudo time|伪时间", "About the Stationary Solver",
+        "https://doc.comsol.com/6.3/doc/com.comsol.help.comsol/comsol_ref_solver.36.118.html",
+        "033c020017b9a0cc4191e3883c31897c2283c62d5080e7229f662f4df566d49e",
+        "Compare the complete outer error sequence with the normalized pseudo-time CFL progression. A rounded ratio of one or final CFLCMP matching its target cannot alone certify convergence."),
+    "HeatBalance": ("comsol", "6.3", "net_h_w|heat_w|heat balance|热量|热平衡", "Heat and Energy Balance",
+        "https://doc.comsol.com/6.3/doc/com.comsol.help.heat/heat_ug_theory.07.110.html",
+        "5608f3d9f8523878f5571335e1b91f034f90c33d3b5b359e71459ca46d207882",
+        "Keep the original control volume and sign. Separate port enthalpy, conduction, wall input and losses. Check heated footprint versus exposed area and heater setpoint versus actual surface temperature. Internal interfaces cancel across adjacent volumes."),
+    "FaceFlux": ("fluent", "24.2", "sv_flux|mass-weighted average|质量加权平均", "25.3 Surface Integration",
+        "https://ansyshelp.ansys.com/public/Views/Secured/corp/v242/en/flu_th/flu_th_SurfaceIntegration.html",
+        "c91c18c8131b0b1690708915b1ac001d78f0ac1f9130c64a17568f8b2c75a792",
+        "Distinguish area averages, mass-weighted averages and signed net transport. Check face normals and reverse flow. Preserve the original pressure stations and static or total definition."),
+    "WaterViscosity": ("", "", "water viscosity|水黏度|水粘度", "IAPWS R12-08 pp. 5–9",
+        "https://iapws.org/technical-guidance/release/viscosity.download",
+        "6e89cafb61618f38aeca88a5740181948db7300d2b4beafbb4228bb164657bef",
+        "For ordinary liquid water at ambient conditions, compare local temperature and density against the implemented viscosity. A negligible viscosity change weakens a thermal explanation for changed pressure loss. Do not replace frozen properties."),
+}
+
+
+def reference(key):
+    solver, version, _, locator, url, sha, summary = MANUALS[key]
+    return dict(id=key, source_id=url, locator=locator, source_sha256=sha,
+                book=f"{solver.upper()} {version}".strip() or "IAPWS",
+                summary=summary, use="review_only", status="candidate", pack="PortableCFD",
+                relation="direct", path=[])
+
+
+def manuals(question):
+    text = question.casefold()
+    versions = set(re.findall(r"(?<!\d)(?:2\d|6)\.\d+(?!\d)", text))
+    versions.update(y+"."+r for y,r in re.findall(r"20(\d\d)\s*r([12])", text))
+    return [reference(key) for key,(solver,version,pattern,*_) in MANUALS.items()
+            if (not solver or (solver in text and versions == {version}
+                and not ("comsol" in text and "fluent" in text)))
+            and re.search(pattern, text)]
+
+
+def leads(doc, packet, base=None):
+    """Match physical observables, not paper identifiers or answer text."""
+    from .portable_cards import curated
+    metrics = doc.get("metrics") or {}
+    if not isinstance(metrics, dict):
+        return []
+    text = " ".join(str(k)+" "+str(v.get("definition","") if isinstance(v,dict) else "")
+                    for k,v in metrics.items()).lower().replace("_"," ")
+    queries = []
+    if re.search(r"\bdp\b|pressure (drop|loss)|delta p|压降|压损", text):
+        queries += ["pressure drop", "manifold"]
+    if re.search(r"\bheat w\b|\bnet h w\b|热量|heat (rate|balance)", text):
+        queries.append("bulk temperature")
+    if re.search(r"water viscosity|水[黏粘]度", text) or (
+            "pressure drop" in queries and re.search(r"\bwater\b|水", str(doc.get("physics", "")), re.I)):
+        queries.append("water viscosity")
+    plan = doc.get("numerical_verification")
+    version = (base or {}).get("version") or (plan.get("version") if isinstance(plan, dict) else None)
+    solver = str((base or {}).get("solver") or doc.get("solver") or "").lower()
+    trace = packet.get("solver_trace")
+    if trace and solver in ("", "comsol"):
+        queries.append("COMSOL 6.3 segterm subntolfact CFLCMP")
+    if "bulk temperature" in queries and solver in ("", "comsol"):
+        queries.append("COMSOL 6.3 heat balance")
+    if "pressure drop" in queries and solver in ("", "fluent") and re.fullmatch(r"24\.2(?:\.\d+)*", str(version)):
+        queries.append("Fluent 24.2 SV_FLUX")
+    result = []
+    for query in queries:
+        try:
+            for hit in curated(query) or []:
+                if hit["book"] == "COMSOL 6.3":
+                    if version and not re.fullmatch(r"6\.3(?:\.\d+)*", str(version)):
+                        continue
+                    if not version and not trace:
+                        continue
+                    if not version:
+                        hit = dict(hit, applicability="Only if COMSOL 6.3 is confirmed")
+                result.append(hit)
+        except (OSError, ValueError, TypeError, KeyError, StopIteration, AttributeError):
+            continue  # An unavailable optional pack must not stop a review.
+    return result
