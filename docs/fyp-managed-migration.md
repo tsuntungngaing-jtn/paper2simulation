@@ -28,6 +28,35 @@ superseding decisions with the prior record digest. Follow the [signed incident 
 or the specifically authorized [personal procedure](managed-workflow.md#personal-research-workstations).
 Neither certifies exit or success. The next unsubmitted case remains in its original round.
 
+## Independent experiment on a receiving host
+
+For a released selection use the ordinary managed FYP register on the receiving
+host. Use its one existing workspace and fresh sibling round directories. Keep
+the old experiment on the source host. The experiment identity is the new
+round_id plus the new operation_id. Do not put comparison experiment_id in
+the native plan, claim never_submitted, or import an old owner or ledger.
+
+In the existing authorized selection include handoff with absolute paths
+release, acceptance, board and lock, plus doi and board_sha256. The trusted
+host selection pins the coordinator's independently read back board export.
+It includes spreadsheet_id, ordered tasks (A:R), handoffs (A:N), release_sha256
+and acceptance_sha256. Use the supplied export digest from the coordinator.
+Do not derive authority from a self-authored snapshot. This is an offline
+binding of the recorded allocation, with no live cross-machine lock.
+
+For each selected item keep the original case_id, reference, task and task_sha256.
+Include admission = host-transfer-v1, paired_operation_id from the matching
+release row and frozen_file pointing to the original selected case bytes.
+The standard reviewed reference digest still binds the compiled metric set.
+The transfer checks file hashes, without translating vendor-specific metrics.
+Register a contiguous batch in order. For a later batch include handoff.previous_round
+pointing to the preceding receiving round's fyp.json in the same workspace.
+The normal local owner registry, terminal evidence and ordered dispatch apply.
+
+Run python -B -m server.fyp_managed SELECTION_JSON REVIEWED_SHA256 and use
+the ordinary managed profile and queue described in managed-workflow.md.
+Keep the receipt files available on re-entry. Reuse the identical register.
+
 ## Independent managed successor
 
 Finish the entire original selection first. In a fresh sibling root use a new round ID, reviewed

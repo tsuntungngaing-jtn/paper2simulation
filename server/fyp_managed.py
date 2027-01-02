@@ -37,6 +37,9 @@ def validate(file, frozen, owner=None):
     require(cases and len({k.casefold() for k in cases}) == len(cases), "duplicate selection")
     ids, operations, jobs = set(), set(), set()
     legacy_jobs = []
+    if "handoff" in frozen or any(c.get("admission")=="host-transfer-v1" for c in cases.values()):
+        from .fyp_transfer import check
+        check(parent, frozen)
     for name, case in cases.items():
         require(Path(name).name == name and name not in (".",".."), "invalid case directory")
         task = direct(parent/name/case["task"])
@@ -56,6 +59,12 @@ def validate(file, frozen, owner=None):
                 "missing frozen reference")
         if owner and name == owner.root.name:
             require(task == owner.task and identity == owner.identity, "wrong enrollment")
+        if case.get("admission")=="host-transfer-v1":
+            if owner is None:
+                require(not (parent/".fyp.sqlite3").exists()
+                        and not (task.parent/".paper2simu-local").exists()
+                        and not campaign.ledger_rows(task), "transfer requires a new local experiment")
+            continue
         if case.get("admission")=="managed-successor-v1":
             from .fyp_incident import managed_predecessor
             managed_predecessor(parent,frozen,name,case,task,owner is None)
@@ -134,7 +143,7 @@ def claim_round(parent, frozen, pin):
             if "case_id" in case:
                 case_key=wf.digest(["case",frozen["paper"].strip().casefold(),case["case_id"].strip().casefold()])
                 db.execute("INSERT OR IGNORE INTO owners VALUES(?,?)",(case_key,pin))
-                if case.get("admission")=="first-managed-v1":
+                if case.get("admission") in ("first-managed-v1","host-transfer-v1"):
                     require(db.execute("SELECT pin FROM owners WHERE id=?",(case_key,)).fetchone()==(pin,),
                             "case already registered; reconcile prior history")
         for kind, value in keys:
