@@ -76,7 +76,16 @@ def fluent_doc():
                 numerical_verification={"version":"Fluent 24.2.0"})
 
 
-@pytest.mark.parametrize("topology", [False, True])
+def operating_conditions():
+    # Redacted field histogram. Response names are synthetic.
+    scope = "Steady single-phase incompressible water SST and copper conjugate heat transfer"
+    return {f"{role}{i}": ({"role":role} if role == "response" else
+                           {"role":role, "applicability":scope})
+            for role, count in (("response",36), ("input",4), ("realization",6))
+            for i in range(count)}
+
+
+@pytest.mark.parametrize("topology", [False, True, "mixed"])
 def test_bound_fluent_leads(monkeypatch, tmp_path, topology):
     from server import portable_cards
     queries, calls = [], []
@@ -90,6 +99,9 @@ def test_bound_fluent_leads(monkeypatch, tmp_path, topology):
         doc["numerical_verification"]["conditions"] = {
             key: {"applicability":"Steady single-phase incompressible water SST and copper conjugate heat transfer"}
             for key in ("pressure", "mass")}
+        if topology == "mixed":
+            doc["numerical_verification"]["conditions"] = operating_conditions()
+    original = wf.digest(doc)
     base = dict(solver="fluent", version=None, deadline_ns=time.time_ns()+10**11,
                 watch_end_tick=time.perf_counter_ns()+10**11)
     def consult(payload, *args, **kwargs):
@@ -115,6 +127,34 @@ def test_bound_fluent_leads(monkeypatch, tmp_path, topology):
     assert wf.digest(packet) == saved["request"] and len(packet["review_only"]) == 4
     assert prepared_review.choose(*args) == saved
     assert calls == ["propose","review"] * 2
+    assert wf.digest(doc) == original
+
+
+@pytest.mark.parametrize("role", ["input","realization","response","unknown"])
+@pytest.mark.parametrize("scope", [None,"Steady single-phase incompressible air SST","unknown"])
+def test_optional_response_never_overrides_material_conflicts(role,scope):
+    doc = fluent_doc()
+    doc["model"] = {"required":["water"],"built":{"water":True}}
+    conditions = doc["numerical_verification"]["conditions"] = operating_conditions()
+    conditions["response35"] = {"role":role}
+    if scope is not None:
+        conditions["response35"]["applicability"] = scope
+    assert len(conditions) == 46
+    expected = role == "response" and scope is None
+    for base in (None, {"solver":"fluent"}):
+        assert ("WaterViscosity" in {r["id"] for r in leads(doc,{},base)}) == expected
+
+
+@pytest.mark.parametrize("labeled", [False, True])
+def test_responses_cannot_establish_water(labeled):
+    doc = fluent_doc()
+    doc["model"] = {"required":["water"],"built":{"water":True}}
+    conditions = doc["numerical_verification"]["conditions"] = operating_conditions()
+    for spec in conditions.values():
+        spec["role"] = "response"
+        if not labeled:
+            spec.pop("applicability",None)
+    assert "WaterViscosity" not in {r["id"] for r in leads(doc,{})}
 
 
 @pytest.mark.parametrize("required,built,other", [

@@ -101,11 +101,25 @@ def _water(model, plan, physics):
     conditions = plan.get("conditions")
     if not isinstance(conditions, dict) or not conditions:
         return bool(names)
-    return all(isinstance(item, dict) and isinstance(item.get("applicability"), str)
-               and re.fullmatch(r"steady\s+single-phase\s+incompressible\s+water\s+SST"
-                                r"(?:\s+and\s+(?!air\b)[\w-]+\s+conjugate\s+heat\s+transfer)?\.?",
-                                item["applicability"].strip(), re.I)
-               for item in conditions.values())
+    # Observations need no applicability label (numerical_verification.condition).
+    # A supplied label still has to agree. Responses alone cannot identify the fluid.
+    physical = False
+    legacy = all(isinstance(item, dict) and "role" not in item for item in conditions.values())
+    for item in conditions.values():
+        if not isinstance(item, dict):
+            return False
+        role, scope = item.get("role"), item.get("applicability")
+        if role == "response":
+            if scope is None or (isinstance(scope, str) and not scope.strip()):
+                continue
+        elif legacy or role in ("input", "realization"):
+            physical = True
+        if not isinstance(scope, str) or not re.fullmatch(
+                r"steady\s+single-phase\s+incompressible\s+water\s+SST"
+                r"(?:\s+and\s+(?!air\b)[\w-]+\s+conjugate\s+heat\s+transfer)?\.?",
+                scope.strip(), re.I):
+            return False
+    return physical
 
 
 def leads(doc, packet, base=None):
