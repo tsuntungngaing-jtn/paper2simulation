@@ -253,6 +253,17 @@ these as mixed-version results. The original archive, owner, inputs, clock,
 prior decisions and scientific vetoes still apply. This does not authorize
 a fresh launch on a different build or an extension.
 
+On Windows a comparison driver waiting at BLOCKED_REDIAGNOSE can print
+`IDLE_WAIT` with its operation, PID, deadline and a one-use handoff token.
+To return the idle driver before an upgrade, use the current Windows session
+and `python scripts/managed_queue.py --handoff PROFILE SHA256 WAIT_TOKEN`.
+This optional command only signals the matching wait. HANDOFF_REQUESTED
+does not confirm exit. Wait for WAIT_RELEASED with the same token and the
+original driver to exit (code 3), then resume the original ordered profile
+arguments with the corrective release. No solver, reader or review is
+interrupted. Expiry takes precedence. Earlier drivers without IDLE_WAIT
+cannot be handed off this way. Leave their files and processes intact.
+
 Use `python scripts/case_flow.py compare TASK` to check the original grant.
 COMPARISON_READY has no clock. With execution authority, use one route:
 

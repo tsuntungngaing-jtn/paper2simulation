@@ -1,7 +1,7 @@
 """Drive the original enrolled MCP services in frozen order on the approved host."""
 import argparse
 import asyncio
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -260,6 +260,45 @@ async def observe_queue(profiles):
     return dict(head=current,cases=observations,execution_performed=False)
 
 
+def _wait_name(entry,token):
+    profile,pin,operation=entry
+    return "Local\\Paper2SimuWait-"+wf.digest([str(profile),pin,operation,token])
+
+
+def request_handoff(profile,pin,token):
+    """Signal one live idle wait. This command never constructs an MCP client."""
+    from server.windows_job import win32event as api, win32con, pywintypes
+    comparison=comparison_selection([(profile,pin)])
+    require(comparison,"comparison profile required")
+    entry,=comparison[0].values()
+    require(time.time_ns()<int(token.split("-",1)[0]),"expired wait")
+    try:
+        with closing(api.OpenSemaphore(win32con.SEMAPHORE_MODIFY_STATE,False,_wait_name(entry,token))) as handle:
+            api.ReleaseSemaphore(handle,1)
+    except pywintypes.error as exc:
+        raise ValueError("no matching idle wait or already requested") from exc
+    print(json.dumps(dict(state="HANDOFF_REQUESTED",operation=entry[2],handoff=token)),flush=True)
+
+
+@contextmanager
+def _idle_wait(entry,deadline):
+    if entry is None or os.name!="nt":
+        yield None
+        return
+    from server.windows_job import win32event as api, pywintypes
+    token=str(deadline)+"-"+os.urandom(16).hex()
+    try:
+        handle=api.CreateSemaphore(None,0,1,_wait_name(entry,token))
+    except pywintypes.error:
+        # Optional local signalling must never prevent ordinary expiry or wakeup.
+        yield None
+        return
+    with closing(handle):
+        info=dict(operation=entry[2],pid=os.getpid(),deadline_ns=deadline,handoff=token)
+        print(json.dumps(dict(info,state="IDLE_WAIT")),flush=True)
+        yield lambda: info if api.WaitForSingleObject(handle,0)==api.WAIT_OBJECT_0 else None
+
+
 async def supervise(profiles, *, once=False, registered=None):
     comparison=comparison_selection(profiles) if registered is None else None
     notified=None
@@ -315,19 +354,29 @@ async def supervise(profiles, *, once=False, registered=None):
             record=result.get("request") or {}
             evidence=record["evidence_key"] if "evidence_key" in record else progress.evidence_key(task)
         # No mutex, licence or worker held. No repeated diagnoses or new clock.
-        while time.time_ns()<deadline and (comparison or head(*spec)==name):
-            if watch:
-                observed=progress.evidence_key(task)
-                if observed!=evidence and notified!=(name,observed):
-                    notified=(name,observed)
+        entry=entries[name] if watch and result["state"]=="BLOCKED_REDIAGNOSE" else None
+        released=None
+        with _idle_wait(entry,deadline) as poll:
+            while time.time_ns()<deadline and (comparison or head(*spec)==name):
+                if poll and (released:=poll()):
                     break
-            await asyncio.sleep(min(60,max(0,(deadline-time.time_ns())/1e9)))
+                if watch:
+                    observed=progress.evidence_key(task)
+                    if observed!=evidence and notified!=(name,observed):
+                        notified=(name,observed)
+                        break
+                await asyncio.sleep(min(60,max(0,(deadline-time.time_ns())/1e9)))
+        if released and time.time_ns()<deadline:
+            print(json.dumps(dict(released,state="WAIT_RELEASED")),flush=True)
+            return 3
     return 0
 
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     mode=cli.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--handoff",nargs=3,metavar=("PROFILE","SHA256","WAIT_TOKEN"),
+                      help="Request that a waiting comparison driver return without advancing the queue")
     mode.add_argument("--profile",nargs=2,metavar=("FILE","SHA256"),action="append")
     mode.add_argument("--selection",nargs=2,metavar=("FILE","SHA256"),
                       help="Auto-register the host's already authorized ordered selection")
@@ -347,6 +396,15 @@ if __name__ == "__main__":
                           help="Host-authorized, single ordinary incident only. Never launches a solver.")
     options = cli.parse_args()
     registered=None
+    if options.handoff:
+        if any((options.once,options.status_only,options.drill,options.incident_review,
+                options.incident_accept,options.personal_archive)):
+            cli.error("--handoff is a standalone request")
+        try:
+            request_handoff(*options.handoff)
+        except (ValueError,OSError,ImportError) as exc:
+            cli.error(str(exc))
+        raise SystemExit(0)
     if options.drill and not (options.selection or options.comparison_task):
         cli.error("--drill applies only to automatic registration")
     if options.selection or options.comparison_task:

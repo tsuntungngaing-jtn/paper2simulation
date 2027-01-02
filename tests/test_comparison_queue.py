@@ -226,3 +226,85 @@ def test_no_new_launch_before_an_already_reserved_successor(tmp_path,monkeypatch
         return dict(state="NO_MANAGED_REQUEST",case_complete=False)
     monkeypatch.setattr(runner,"invoke",invoke)
     assert asyncio.run(runner.supervise(profiles))==3
+
+
+def test_isolated_release_does_not_wake_current_wait(tmp_path,monkeypatch):
+    profile,key=register(tmp_path,"first")
+    current=tmp_path/"old"
+    current.mkdir()
+    monkeypatch.setattr(runner.progress,"__file__",str(current/"server"/"workflow_progress.py"))
+    (current/"RELEASE_MANIFEST.json").write_text("old")
+    end=1+local_cases.FOUR_HOURS_NS
+    tick=SimpleNamespace(now=end-90*10**9)
+    monkeypatch.setattr(runner,"time",SimpleNamespace(time_ns=lambda:tick.now))
+    calls=[]
+    async def invoke(*entry):
+        calls.append(tick.now)
+        if tick.now>=end:
+            return finish((profile,key),"EXPIRED_UNMET")
+        return dict(state="BLOCKED_REDIAGNOSE",control=dict(step="REDIAGNOSE",deadline_ns=end))
+    async def sleep(seconds):
+        (tmp_path/"RELEASE_MANIFEST.json").write_text("new")
+        tick.now+=round(seconds*10**9)
+    monkeypatch.setattr(runner,"invoke",invoke)
+    monkeypatch.setattr(runner.asyncio,"sleep",sleep)
+    assert asyncio.run(runner.supervise([(profile,key)]))==0
+    assert calls==[end-90*10**9,end]
+
+
+@pytest.mark.skipif(runner.os.name!="nt",reason="Windows session-local semaphore")
+def test_idle_comparison_yield_cli(tmp_path,monkeypatch,capsys):
+    import subprocess,sys,time
+    first=register(tmp_path,"first")
+    other=register(tmp_path,"other")
+    end=time.time_ns()+local_cases.FOUR_HOURS_NS
+    calls=[]
+    token=None
+    def send(entry):
+        return subprocess.run([sys.executable,"-B",runner.__file__,"--handoff",*entry,token],
+                              capture_output=True,timeout=30,encoding="utf8",errors="replace")
+    async def invoke(*entry):
+        calls.append(entry)
+        assert len(calls)==1
+        return dict(state="BLOCKED_REDIAGNOSE",control=dict(step="REDIAGNOSE",deadline_ns=end))
+    async def sleep(seconds):
+        nonlocal token
+        assert token is None
+        token=json.loads(capsys.readouterr().out.splitlines()[-1])["handoff"]
+        assert send(other).returncode!=0
+        assert send((first[0],other[1])).returncode!=0
+        request=send(first)
+        assert request.returncode==0,request.stderr
+        assert json.loads(request.stdout)["state"]=="HANDOFF_REQUESTED"
+        assert send(first).returncode!=0
+    monkeypatch.setattr(runner,"invoke",invoke)
+    monkeypatch.setattr(runner.asyncio,"sleep",sleep)
+    assert asyncio.run(runner.supervise([first,other]))==3
+    ack=json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert ack["state"]=="WAIT_RELEASED" and ack["deadline_ns"]==end and ack["operation"]=="op-first"
+    assert len(calls)==1 and send(first).returncode!=0 and runner.sha(first[0])==first[1]
+    assert not list(tmp_path.rglob("*.sqlite3"))
+
+
+@pytest.mark.skipif(runner.os.name!="nt",reason="Windows session-local semaphore")
+def test_pending_handoff_cannot_displace_expiry(tmp_path,monkeypatch,capsys):
+    first=register(tmp_path,"first")
+    end=1+local_cases.FOUR_HOURS_NS
+    tick=SimpleNamespace(now=end-10**9)
+    monkeypatch.setattr(runner,"time",SimpleNamespace(time_ns=lambda:tick.now))
+    calls=[]
+    async def invoke(*entry):
+        calls.append(tick.now)
+        if tick.now>=end:
+            return finish(first,"EXPIRED_UNMET")
+        return dict(state="BLOCKED_REDIAGNOSE",control=dict(step="HOLD_EVIDENCE",deadline_ns=end))
+    async def sleep(seconds):
+        token=json.loads(capsys.readouterr().out.splitlines()[-1])["handoff"]
+        runner.request_handoff(*first,token)
+        tick.now=end
+        with pytest.raises(ValueError,match="expired wait"):
+            runner.request_handoff(*first,token)
+    monkeypatch.setattr(runner,"invoke",invoke)
+    monkeypatch.setattr(runner.asyncio,"sleep",sleep)
+    assert asyncio.run(runner.supervise([first]))==0
+    assert calls==[end-10**9,end] and "WAIT_RELEASED" not in capsys.readouterr().out
