@@ -34,6 +34,33 @@ def test_grouped_volume():
         choose(prog,dict(inlet_area_m2=2e-7))
 
 
+def test_w10_pressure_reopened():
+    # PCB 35912, independently reopened at 569 steps. Replay the two raw reports.
+    spec=dict(formula="delta_p",reference=185,unit="Pa",source="Fig5a water at Re 223",
+              definition="Area mean static pressure over inlet less outlet, Pa, whole straight channel.")
+    raw=[{"pin":[147.8463581552296,"Pa"]},{"pout":[0.0,"Pa"]}]
+    row=dict(solver="fluent",state="CLOSED",exit_code=0,active_at_close=0,submissions=1,
+             readback=dict(raw=raw,iteration_evidence="MEASURED_ZERO",additional_iterations=0,
+                           iterations_before=569,iterations_after=569))
+    def pressure():
+        return checked_scores(dict(metrics={"dp":spec}),row,dict(iteration_source="session-v1",
+                              save="VERIFIED",termination="CONVERGED"))[0]["dp"]
+    result=pressure()
+    assert result["status"]=="FAIL" and result["actual"]==147.8463581552296
+    assert float(result["error"])==pytest.approx(0.2008304964582184)
+    for bad in ([0,"K"],[0,"kPa"],[0,""],[0,1],[0,False],[0,0.0],[0,"Pa",0],
+                [float("inf"),"Pa"],[float("nan"),"Pa"],[True,"Pa"]):
+        raw[1]["pout"]=bad
+        assert pressure()["status"]=="MISSING"
+    raw[1]["pout"]=[0,0]
+    assert pressure()["actual"]==result["actual"]
+    raw.append(None)
+    assert pressure()["status"]=="MISSING"
+    raw.pop()
+    raw.append({"pin":[147.8463581552296,"Pa"]})
+    assert pressure()["status"]=="MISSING"
+
+
 def test_paper_measures():
     raw=dict(tbase=330,tin=290,bulk=310,tmin=325,tmax=335,qheater=20,pin=4300,
              pout=300,heatarea=2e-5,pairarea=2e-4,fluidvolume=5e-8)

@@ -98,9 +98,13 @@ def study_value(raw, spec):
         if spread < 0:
             raise ValueError("reversed temperature extrema")
         return spread
-    dp = read("pin")-read("pout")
     if name == "delta_p":
-        return dp
+        # Fluent may attach the SI unit instead of a zero report group ID.
+        from .response_evidence import scalar
+        if isinstance(raw,list) and not all(isinstance(entry,dict) for entry in raw):
+            raise ValueError("invalid pressure report rows")
+        return scalar(raw,"pin","Pa")-scalar(raw,"pout","Pa")
+    dp = read("pin")-read("pout")
     water=spec["water"]
     rho,mu,cp,k=(positive(float(number(water[x]))) for x in ("rho","mu","cp","k"))
     u=positive(float(number(spec["velocity_m_s"])))
