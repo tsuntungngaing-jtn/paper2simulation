@@ -107,7 +107,7 @@ def command(install,native):
             str(Path(__file__).resolve().parents[1]),str(install),str(native)]
 
 
-def collect(owner,row,scope,folder,native,check):
+def collect(owner,row,scope,folder,native,check,*,cfl=False):
     from .case_revision import RemainingWatch
     from .clinic_guard import Guard
     busy=standalone.resources(standalone.observe())
@@ -120,7 +120,12 @@ def collect(owner,row,scope,folder,native,check):
         def reserve():
             check()
             fr.publish(folder/"intent.json",scope)
-        job=windows_job.OwnedJob(command(owner.cfg["solver_root"],native),str(folder),before_create=reserve)
+        launch=command
+        outputs=("checkpoint.tsv","saved.tsv")
+        if cfl:
+            from .saved_cfl import command as launch
+            outputs=("cfl.tsv","message.txt")
+        job=windows_job.OwnedJob(launch(owner.cfg["solver_root"],native),str(folder),before_create=reserve)
         locks.callback(job.close)
         try:
             watch=RemainingWatch(job,info)
@@ -160,7 +165,7 @@ def collect(owner,row,scope,folder,native,check):
                     guard.close()
                 finally:
                     terminal.update(guard=info["guard"],finished=time.time_ns())
-                    terminal["hashes"]={n:sha(folder/n) for n in ("checkpoint.tsv","saved.tsv")
+                    terminal["hashes"]={n:sha(folder/n) for n in outputs
                                         if (folder/n).is_file()}
                     fr.publish(folder/"terminal.json",terminal)
 

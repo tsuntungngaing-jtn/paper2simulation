@@ -361,3 +361,15 @@ The next eligible correction cycle consults both roles on the original candidate
 HOLD persists unless the new decision changes it. ACCEPT still needs the ordinary release
 checks. Retry the same request after interruption. Further evidence refers to the most
 recent held request. No second owner, new clock or resubmission of the baseline.
+
+For a missing CFLCMP only, an original ratio contrast with CFLCMP first and the
+original submincfl quantity second can use the same --reconsider command. This
+starts a guarded read-only JVM on the sealed model.mph if no reader receipt
+exists. It needs the original verified solver_trace (or its original log hashes).
+No supplied CFL value, alternate path or dataset is accepted. The reader requires
+one stationary state and checks the solution datasets, the target, and any
+available embedded iteration history. A missing message leaves history UNKNOWN.
+The ratio is arithmetic only. It does not replace the logged pseudo-time ratio.
+The product of stol and ntolfact is diagnostic. Automatic effective tolerances,
+the actual stop reason and convergence remain unconfirmed. A failed reader
+leaves its terminal evidence in saved-cfl and cannot authorize a trial.

@@ -27,12 +27,15 @@ def test_reject_ambiguous_traces(progress):
         trace.parse(progress,SETTINGS*2,SETTINGS)
 
 
-@pytest.mark.parametrize("fault",["none","comparison","formal","other-experiment","other-fyp","log","reader","task","owner","approval","expiry","other-job"])
+@pytest.mark.parametrize("fault",["none","comparison","formal","saved-cfl","other-experiment","other-fyp","log","reader","task","owner","approval","expiry","other-job"])
 def test_bound_comsol_trace(tmp_path,monkeypatch,capsys,fault):
     def store(path,raw):
         path.write_bytes(raw)
         return hashlib.sha256(raw).hexdigest()
     root=tmp_path.resolve()
+    if fault=="saved-cfl":
+        root=root/".paper2simu-local"/"job"
+        root.mkdir(parents=True)
     native=root/"java"
     native.mkdir()
     clock=time.time_ns()
@@ -41,11 +44,12 @@ def test_bound_comsol_trace(tmp_path,monkeypatch,capsys,fault):
     doc=dict(metrics={},revision=dict(authorized=True),improvement=dict(
         trial_policy="response-v1",research_agent=True))
     pin=store(task,wf.encode(doc).encode())
+    field="seg_submincfl" if fault=="saved-cfl" else "x"
     logs={name:store((root if name=="NativeRecipe.java" else native)/name,raw) for name,raw in {
-        "independent.tsv":b"8\nx\t1\n","progress.log":block(1)+block(2),
+        "independent.tsv":f"8\n{field}\t1\n".encode(),"progress.log":block(1)+block(2),
         "independent.log":SETTINGS,"native.log":SETTINGS*2,"NativeRecipe.java":b"fixture"}.items()}
     asset=logs["NativeRecipe.java"]
-    qty=dict(x=dict(computed=1.,reopened=1.))
+    qty={field:dict(computed=1.,reopened=1.)}
     row=dict(operation_id="op",state="CLOSED",job_root_pid=5,independent_pid=8,
         terminal_sha256="terminal",independent_sha256=logs["independent.tsv"],folder=str(root),
         workflow_owner="key",first_submit_ns=end-14400*10**9,deadline_ns=end,
@@ -106,7 +110,52 @@ def test_bound_comsol_trace(tmp_path,monkeypatch,capsys,fault):
     if fault=="other-job": receipt["case_event"]["job_root_pid"]=17
     token=managed_job.binding.set(owner)
     try:
-        if fault=="formal":
+        if fault=="saved-cfl":
+            from server import comsol_checkpoint as checkpoint
+            owner.root=root.parent.parent
+            row["finished_ns"]=time.time_ns()-1
+            row["readback"]["mph_sha256"]=store(native/"model.mph",b"model")
+            # Compile/launch is simulated. Exercise the real guarded terminal and receipt consumers.
+            reads=[]
+            def collect(owner,row,scope,folder,native,check,*,cfl):
+                assert cfl
+                check()
+                reads.append(scope)
+                folder.mkdir()
+                def emit(name,data):
+                    store(folder/name,wf.encode(data).encode())
+                emit("intent.json",scope)
+                emit("reader.json",dict(pid=11))
+                emit("member.json",dict(pid=11))
+                guard=dict(pid=12,token="test",deadline_ns=end,end_tick=row["watch_end_tick"])
+                ack=dict(guard,reason="DISARMED",terminated=None)
+                emit("guard-test.json",ack)
+                hashes={"message.txt":store(folder/"message.txt",block(1)+block(2)),
+                    "cfl.tsv":store(folder/"cfl.tsv",b"11\tsol1\ts1\tse1\nstat\t0.001\ttol\t1\t1\n"
+                        b"first\tsol1\tCFLCMP\t10000\nsecond\tsol1\tCFLCMP\t10000\n")}
+                emit("terminal.json",dict(scope=scope,root=10,reader=11,exit_code=0,active=0,
+                    empty=time.time_ns(),finished=time.time_ns(),hashes=hashes,
+                    guard=dict(guard,job_root_pid=10,state="DISARMED",receipt=ack)))
+            monkeypatch.setattr(checkpoint,"collect",collect)
+            # The original held packet did not yet contain a trace.
+            receipt.update(contrasts=[dict(op="ratio",names=["CFLCMP",field])])
+            for _ in range(2):
+                assert trace.supplement(owner,receipt,reconsider=True)["new_submissions"]==0
+            assert len(reads)==1
+            fresh=select("old")
+            packet=wf.read(root/("options-"+fresh["request"]+".json"))
+            extra=packet["reconsideration"]["saved_cfl"]
+            assert extra["outer_history"]=="MATCH" and extra["stop_reason"]=="UNKNOWN"
+            assert extra["CFLCMP"]==10000 and extra["convergence"]=="NOT_CERTIFIED"
+            assert calls==["propose","review"]*2 and select("old")==fresh
+            assert fresh["review"]["decision"]=="HOLD" and "CFLCMP" not in qty
+            for file in (native/"model.mph",root/"saved-cfl"/"cfl.tsv",root/"saved-cfl"/"message.txt"):
+                before=file.read_bytes()
+                file.write_bytes(b"other")
+                with pytest.raises(ValueError):
+                    trace.verify_evidence(row,wf.read(root/("options-"+key+".json")),packet["reconsideration"])
+                file.write_bytes(before)
+        elif fault=="formal":
             # A diagnostic second opinion remains read-only until explicitly offered.
             assert trace.supplement(owner,receipt)["execution_authorized"] is False
             assert select("old")==old
@@ -146,3 +195,21 @@ def test_bound_comsol_trace(tmp_path,monkeypatch,capsys,fault):
         assert all(k.read_bytes()==v for k,v in frozen.items())
     finally:
         managed_job.binding.reset(token)
+
+
+def test_subsequent_reader_checks_dataset_trace_and_identity():
+    from server.saved_cfl import decode
+    history=block(1)+block(2)
+    t=trace.parse(history,SETTINGS*2,SETTINGS)
+    raw=(b"11\tsol1\ts1\tse1\nstat\t0.001\ttol\t1\t10000\n"
+         b"first\tsol1\tCFLCMP\t10000\nsecond\tsol1\tCFLCMP\t10000\n")
+    assert decode(raw,b"",11,t)["outer_history"]=="UNKNOWN"
+    for data,message,pid in [(raw,history,10),(raw,block(1),11),
+                             (raw.replace(b"second\tsol1",b"second\tsol2"),history,11),
+                             (raw.replace(b"second",b"first"),history,11),
+                             (raw.replace(b"0.001",b"0.01"),history,11),
+                             (raw.replace(b"CFLCMP",b"other"),history,11),
+                             (raw.replace(b"CFLCMP\t10000",b"CFLCMP\tNaN"),history,11),
+                             (raw.replace(b"CFLCMP\t10000",b"CFLCMP\t100",1),history,11)]:
+        with pytest.raises(ValueError):
+            decode(data,message,pid,t)

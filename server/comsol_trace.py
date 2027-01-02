@@ -95,12 +95,15 @@ def add_trace(packet,row,expected=None):
     last["actual_iterations"]=trace["actual_iterations"]
 
 
-def _derived(row,specs):
+def _derived(row,specs,*,measured=None):
     """Only arithmetic on original, independently reopened named quantities."""
     from .comsol_java import consistent
     require(isinstance(specs,list) and managed_job.verify_reader(row)==row["independent_sha256"],
             "different independent measurements")
     values=row["readback"]["quantities"]
+    if measured is not None:
+        require("CFLCMP" not in values,"cannot replace original measurement")
+        values=dict(values,CFLCMP=None)
     result={}
     for spec in specs:
         op,names=spec["op"],spec["names"]
@@ -111,9 +114,15 @@ def _derived(row,specs):
             names=sorted(names)
         numbers=[]
         for k in names:
+            if k=="CFLCMP" and measured is not None:
+                numbers.append(measured["CFLCMP"])
+                continue
             pair=values[k]
             require(consistent(pair["computed"],pair["reopened"]),"changed reopened field")
             numbers.append(float(pair["reopened"]))
+        if measured is not None and "CFLCMP" in names:
+            require(op=="ratio" and names[0]=="CFLCMP" and names[1].endswith("submincfl")
+                    and consistent(numbers[1],measured["submincfl"]),"different CFL target")
         require(op!="ratio" or numbers[1]!=0,"undefined ratio")
         value=(math.fsum(numbers) if op=="sum" else numbers[0]-numbers[1] if op=="difference"
                else numbers[0]/numbers[1])
@@ -134,11 +143,17 @@ def verify_evidence(row,packet,data):
             and packet["deadline_ns"]==row["deadline_ns"],"different held measurements")
     fields=data["fields"]
     previous=packet.get("reconsideration",{})
-    require(fields==_derived(row,list(fields.values())) and
+    measured=data.get("saved_cfl")
+    if measured is not None:
+        from .saved_cfl import evidence
+        require(measured==evidence(row,data["solver_trace"])
+                and any("CFLCMP" in item["names"] for item in fields.values()),"changed saved CFL")
+    require(not previous.get("saved_cfl") or previous["saved_cfl"]==measured,"lost saved CFL")
+    require(fields==_derived(row,list(fields.values()),measured=measured) and
             all(fields.get(k)==v for k,v in previous.get("fields",{}).items()),"changed field contrast")
     if "solver_trace" in data:
         require(data["solver_trace"]==read(row,data["solver_trace"]["hashes"]),"changed trace")
-    require(set(data)<= {"fields","prior_request","prior_review","solver_trace"}
+    require(set(data)<= {"fields","prior_request","prior_review","solver_trace","saved_cfl"}
             and (not packet.get("solver_trace") or data.get("solver_trace")==packet["solver_trace"])
             and (fields!=previous.get("fields",{}) or data.get("solver_trace")!=packet.get("solver_trace")),
             "no new bound evidence")
@@ -187,14 +202,29 @@ def supplement(owner,receipt,*,reconsider=False):
         from .implementation_controls import ordinary
         require(ordinary(doc),"different control route")
         fields=dict(packet.get("reconsideration",{}).get("fields",{}))
-        fields.update(_derived(row,receipt.get("contrasts",[])))
+        specs=receipt.get("contrasts",[])
+        measured=packet.get("reconsideration",{}).get("saved_cfl")
         data=dict(prior_request=key,prior_review=record["review"],fields=fields)
         if packet.get("solver_trace"):
             data["solver_trace"]=packet["solver_trace"]
-        elif not receipt.get("contrasts") and receipt.get("logs"):
+        elif receipt.get("logs") and (not specs or any("CFLCMP" in spec["names"] for spec in specs)):
             enriched=dict(packet,attempts=[dict(packet["attempts"][0])])
             add_trace(enriched,row,receipt["logs"]["hashes"])
             data["solver_trace"]=enriched["solver_trace"]
+        if measured is None and "CFLCMP" not in row["readback"]["quantities"] and any(
+                "CFLCMP" in spec["names"] for spec in specs):
+            from .saved_cfl import evidence
+            require("solver_trace" in data and all(
+                spec["op"]=="ratio" and len(spec["names"])==2 and spec["names"][0]=="CFLCMP"
+                and spec["names"][1] in row["readback"]["quantities"]
+                and spec["names"][1].endswith("submincfl") for spec in specs
+                if "CFLCMP" in spec["names"]),"expected CFL ratio and original solver trace")
+            require(data["solver_trace"]==read(row,data["solver_trace"]["hashes"]),"changed trace")
+            measured=evidence(row,data["solver_trace"],owner=owner,check=check)
+            check()
+        if measured is not None:
+            data["saved_cfl"]=measured
+        fields.update(_derived(row,specs,measured=measured))
         verify_evidence(row,packet,data)
         check()
         path=folder/("evidence-"+key+".json")
