@@ -76,7 +76,8 @@ def fluent_doc():
                 numerical_verification={"version":"Fluent 24.2.0"})
 
 
-def test_bound_fluent_leads(monkeypatch, tmp_path):
+@pytest.mark.parametrize("topology", [False, True])
+def test_bound_fluent_leads(monkeypatch, tmp_path, topology):
     from server import portable_cards
     queries, calls = [], []
     def lookup(query):
@@ -84,6 +85,11 @@ def test_bound_fluent_leads(monkeypatch, tmp_path):
         return curated(query)
     monkeypatch.setattr(portable_cards, "curated", lookup)
     doc = fluent_doc()
+    if topology:
+        doc["model"] = {"required":["water"],"built":{"water":True}}
+        doc["numerical_verification"]["conditions"] = {
+            key: {"applicability":"Steady single-phase incompressible water SST and copper conjugate heat transfer"}
+            for key in ("pressure", "mass")}
     base = dict(solver="fluent", version=None, deadline_ns=time.time_ns()+10**11,
                 watch_end_tick=time.perf_counter_ns()+10**11)
     def consult(payload, *args, **kwargs):
@@ -109,6 +115,22 @@ def test_bound_fluent_leads(monkeypatch, tmp_path):
     assert wf.digest(packet) == saved["request"] and len(packet["review_only"]) == 4
     assert prepared_review.choose(*args) == saved
     assert calls == ["propose","review"] * 2
+
+
+@pytest.mark.parametrize("required,built,other", [
+    ([],True,""), (["water"],False,""), (["water"],True,"Steady single-phase incompressible air SST"),
+    (["water"],True,"Steady single-phase incompressible water-glycol SST"),
+    (["water"],True,"water-a1"), (["water"],True,"see water SST reference"),
+    (["water","air"],True,""), (["water"],True,None)])
+def test_unconfirmed_topology(required,built,other):
+    doc = fluent_doc()
+    doc["model"] = {"required":required,"built":{"water":built,"air":"air" in required}}
+    conditions = doc["numerical_verification"]["conditions"] = {}
+    if other is not None:
+        conditions["mass"] = {"applicability":"Steady single-phase incompressible water SST"}
+    if other:
+        conditions["pressure"] = {"applicability":other}
+    assert "WaterViscosity" not in {r["id"] for r in leads(doc,{})}
 
 
 @pytest.mark.parametrize("version,solver,base", [

@@ -68,9 +68,9 @@ def _fluent_242(*records):
     return solvers == {"fluent"} and bool(versions) and len(versions - {None}) <= 1
 
 
-def _water(*records):
+def _water(model, plan, physics):
     names = []
-    for record in records:
+    for record in (model, plan, physics):
         if not isinstance(record, dict):
             continue
         for scope in (record, record.get("built"), record.get("materials"), record.get("flow")):
@@ -87,7 +87,25 @@ def _water(*records):
                 for label in labels:
                     if isinstance(label, str) and label.strip():
                         names.append(label.strip().casefold())
-    return bool(names) and set(names) <= {"water", "water-liquid", "liquid water", "水", "液态水"}
+    if names and not set(names) <= {"water", "water-liquid", "liquid water", "水", "液态水"}:
+        return False
+    # A built region is a topology claim, not a fluid name. Cross-check it
+    # against the frozen operating conditions, never against a file or zone alias.
+    if not isinstance(model, dict) or not isinstance(plan, dict):
+        return bool(names)
+    required, built = model.get("required"), model.get("built")
+    if not isinstance(required, list) or "water" not in required:
+        return bool(names)
+    if not isinstance(built, dict) or not built.get("water") or "air" in required or built.get("air"):
+        return False
+    conditions = plan.get("conditions")
+    if not isinstance(conditions, dict) or not conditions:
+        return bool(names)
+    return all(isinstance(item, dict) and isinstance(item.get("applicability"), str)
+               and re.fullmatch(r"steady\s+single-phase\s+incompressible\s+water\s+SST"
+                                r"(?:\s+and\s+(?!air\b)[\w-]+\s+conjugate\s+heat\s+transfer)?\.?",
+                                item["applicability"].strip(), re.I)
+               for item in conditions.values())
 
 
 def leads(doc, packet, base=None):
