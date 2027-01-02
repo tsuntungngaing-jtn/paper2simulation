@@ -95,7 +95,56 @@ def add_trace(packet,row,expected=None):
     last["actual_iterations"]=trace["actual_iterations"]
 
 
-def supplement(owner,receipt):
+def _derived(row,specs):
+    """Only arithmetic on original, independently reopened named quantities."""
+    from .comsol_java import consistent
+    require(isinstance(specs,list) and managed_job.verify_reader(row)==row["independent_sha256"],
+            "different independent measurements")
+    values=row["readback"]["quantities"]
+    result={}
+    for spec in specs:
+        op,names=spec["op"],spec["names"]
+        require(isinstance(names,list) and len(names)>=2 and len(set(names))==len(names)
+                and all(k in values for k in names) and (op=="sum" or
+                (op in ("difference","ratio") and len(names)==2)), "invalid saved-field contrast")
+        if op=="sum":
+            names=sorted(names)
+        numbers=[]
+        for k in names:
+            pair=values[k]
+            require(consistent(pair["computed"],pair["reopened"]),"changed reopened field")
+            numbers.append(float(pair["reopened"]))
+        require(op!="ratio" or numbers[1]!=0,"undefined ratio")
+        value=(math.fsum(numbers) if op=="sum" else numbers[0]-numbers[1] if op=="difference"
+               else numbers[0]/numbers[1])
+        require(math.isfinite(value),"nonfinite contrast")
+        item=dict(op=op,names=names,values=numbers,result=value)
+        result[wf.digest(item)]=item
+    return result
+
+
+def verify_evidence(row,packet,data):
+    obs=packet["observations"]
+    require(row["solver"]=="comsol" and row["state"]=="CLOSED" and row["submissions"]==1
+            and row["exit_code"]==row["active_at_close"]==0 and row.get("workflow_owner")
+            and row.get("independent_sha256") and row.get("terminal_sha256")
+            and obs["asset"]==row["input_sha256"] and obs["quantities"]==row["readback"]["quantities"]
+            and all(obs[k]==row[k] for k in ("operation_id","terminal_sha256","independent_sha256"))
+            and data["prior_request"]==wf.digest(packet) and data["prior_review"]["decision"]=="HOLD"
+            and packet["deadline_ns"]==row["deadline_ns"],"different held measurements")
+    fields=data["fields"]
+    previous=packet.get("reconsideration",{})
+    require(fields==_derived(row,list(fields.values())) and
+            all(fields.get(k)==v for k,v in previous.get("fields",{}).items()),"changed field contrast")
+    if "solver_trace" in data:
+        require(data["solver_trace"]==read(row,data["solver_trace"]["hashes"]),"changed trace")
+    require(set(data)<= {"fields","prior_request","prior_review","solver_trace"}
+            and (not packet.get("solver_trace") or data.get("solver_trace")==packet["solver_trace"])
+            and (fields!=previous.get("fields",{}) or data.get("solver_trace")!=packet.get("solver_trace")),
+            "no new bound evidence")
+
+
+def supplement(owner,receipt,*,reconsider=False):
     """Append a non-executing second opinion to a held, independently reopened baseline."""
     from . import campaign, managed_workflow as mw, next_review, prepared_review
     from .clinic_approval import sha
@@ -125,7 +174,7 @@ def supplement(owner,receipt):
     require(re.fullmatch("[0-9a-f]{64}",key),"invalid review digest")
     packet=wf.read(direct(folder/("options-"+key+".json")))
     require(wf.digest(packet)==key and len(packet["attempts"])==1 and
-            packet["deadline_ns"]==row["deadline_ns"] and "solver_trace" not in packet,
+            packet["deadline_ns"]==row["deadline_ns"] and (reconsider or "solver_trace" not in packet),
             "changed review request")
     record=prepared_review.receipt(folder,packet["contract"],[])
     require(record and record["request"]==key and record["review"]["decision"]=="HOLD"
@@ -134,6 +183,25 @@ def supplement(owner,receipt):
                 sha(direct(folder/("review-"+key+".json"))),
                 sha(direct(prepared_review.decision_file(folder,packet["contract"],[])))),
             "not the original held review")
+    if reconsider:
+        from .implementation_controls import ordinary
+        require(ordinary(doc),"different control route")
+        fields=dict(packet.get("reconsideration",{}).get("fields",{}))
+        fields.update(_derived(row,receipt.get("contrasts",[])))
+        data=dict(prior_request=key,prior_review=record["review"],fields=fields)
+        if packet.get("solver_trace"):
+            data["solver_trace"]=packet["solver_trace"]
+        elif not receipt.get("contrasts") and receipt.get("logs"):
+            enriched=dict(packet,attempts=[dict(packet["attempts"][0])])
+            add_trace(enriched,row,receipt["logs"]["hashes"])
+            data["solver_trace"]=enriched["solver_trace"]
+        verify_evidence(row,packet,data)
+        check()
+        path=folder/("evidence-"+key+".json")
+        require(path.resolve()==path,"indirect reconsideration")
+        immutable(path,wf.encode(data).encode())
+        return dict(record=path.name,original_review="HOLD",execution_authorized=False,
+                    new_submissions=0,next_action="workflow_run")
     add_trace(packet,row,receipt["logs"]["hashes"])
     packet.update(state="DIAGNOSE",prior_request=key,prior_review=record["review"],
                   watch_end_tick=row["watch_end_tick"],execution_authorized=False)
@@ -161,6 +229,8 @@ def main():
     args=argparse.ArgumentParser(description=__doc__)
     args.add_argument("receipt",type=Path)
     args.add_argument("sha256")
+    args.add_argument("--reconsider",action="store_true",
+                      help="Attach new evidence for formal review on the next workflow_run")
     args=args.parse_args()
     data=args.receipt.read_bytes()
     require(hashlib.sha256(data).hexdigest()==args.sha256,"different trace receipt")
@@ -169,7 +239,7 @@ def main():
                      receipt["binding"]["operation"]) as owner, standalone.exclusive():
         token=managed_job.binding.set(owner)
         try:
-            print(json.dumps(supplement(owner,receipt),allow_nan=False))
+            print(json.dumps(supplement(owner,receipt,reconsider=args.reconsider),allow_nan=False))
         finally:
             managed_job.binding.reset(token)
 

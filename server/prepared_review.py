@@ -24,7 +24,7 @@ def response(trial):
                 elapsed_s=trial["elapsed_s"],selected=trial["selected_after"])
 
 
-def choose(folder, doc, contract, base, history, choices, prior, paper, *, faces=None, native=None):
+def choose(folder, doc, contract, base, history, choices, prior, paper, *, faces=None, native=None, renewed=None):
     """An answer can only narrow the caller's currently affordable permitted pool."""
     end=base["deadline_ns"]
     tick=managed_job.ceiling(base)
@@ -46,7 +46,12 @@ def choose(folder, doc, contract, base, history, choices, prior, paper, *, faces
                 retained_vetoes=prior,deadline_ns=end)
     if faces is not None:
         packet["saved_fields"]=faces
-    if native is not None and native.get("asset")==base.get("input_sha256"):
+    if renewed:
+        packet["reconsideration"]=renewed
+        if "solver_trace" in renewed:
+            packet["solver_trace"]=renewed["solver_trace"]
+            packet["attempts"][-1]["actual_iterations"]=renewed["solver_trace"]["actual_iterations"]
+    elif native is not None and native.get("asset")==base.get("input_sha256"):
         # Optional evidence from the original job only. Unsupported solver logs
         # leave the measured count unknown and the original review path usable.
         from .comsol_trace import add_trace
@@ -105,6 +110,10 @@ def choose(folder, doc, contract, base, history, choices, prior, paper, *, faces
         if "solver_trace" in packet:
             context+=("Use solver_trace for the observed outer iterations and last group estimates. "
                       "Keep convergence, interface sign and section integration as separate questions. ")
+    if renewed:
+        context+=("Reassess the previous HOLD only against the new evidence. Explain whether it "
+                  "resolves the original objection. Check units, location and applicability of "
+                  "derived quantities. Retain HOLD for unresolved objections. Evidence is not consent. ")
     if faces is not None:
         context=("Each hash denotes one available numerical command on the original Case, not an existing "
                  "solution. Compare all signed responses and measured zones. Propose a different direction "
@@ -146,7 +155,8 @@ def decision_file(folder,contract,seen):
 
 
 def _latest(folder,contract,seen):
-    """Only a local VETO can have an append-only successor at the same trial history."""
+    """Follow immutable decisions, including same-asset reviews after bound evidence."""
+    renewal=None
     previous=None
     while (path:=decision_file(folder,contract,seen)).exists():
         record=wf.read(path)
@@ -164,11 +174,34 @@ def _latest(folder,contract,seen):
                 or record["cost_ns"]!=packet["options"][chosen]["cost_ns"] or record["vetoes"]!=expected
                 or (previous and any(retained.get(h)!=v for h,v in previous["vetoes"].items()))):
             raise ValueError("altered prepared research decision")
+        if renewal is not None and (packet.get("reconsideration")!=renewal
+                or chosen!=previous["proposal"]["asset"] or set(packet["options"])!={chosen}):
+            raise ValueError("changed reconsideration")
+        renewal=None
+        if review["decision"]=="HOLD" and not seen:
+            evidence=pending(folder,record)
+            if evidence:
+                child=wf.digest(["after-evidence",contract,record,evidence])
+                if decision_file(folder,child,seen).exists():
+                    renewal=evidence
+                    previous=record
+                    contract=child
+                    continue
         if review["decision"]!="VETO":
             return record,contract
         previous=record
         contract=wf.digest(["after-prepared-veto",contract,record])
     return previous,contract
+
+
+def pending(folder,record):
+    path=folder/("evidence-"+record["request"]+".json")
+    if path.exists():
+        from .fyp_legacy import direct
+        data=wf.read(direct(path))
+        if data["prior_request"]!=record["request"] or data["prior_review"]!=record["review"]:
+            raise ValueError("different held request")
+        return data
 
 
 def receipt(folder,contract,seen,asset=None):
@@ -188,7 +221,18 @@ def select(folder,doc,contract,base,history,choices,eligible,vetoes,source=None,
             if packet.get("observations")!=native:
                 raise ValueError("different sealed COMSOL observations for the same attempt")
     options={h:(eligible[h][1],cost) for _,_,cost,_,h in choices if h not in vetoes}
-    if existing:
+    renewed=None
+    if existing and not seen and native is not None and existing["review"]["decision"]=="HOLD":
+        renewed=pending(folder,existing)
+        if renewed:
+            from .comsol_trace import verify_evidence
+            h=existing["proposal"]["asset"]
+            if h not in options:
+                return existing
+            verify_evidence(base,packet,renewed)
+            options={h:options[h]}
+            contract=wf.digest(["after-evidence",contract,existing,renewed])
+    if existing and not renewed:
         if existing["review"]["decision"]=="ACCEPT":
             h=existing["proposal"]["asset"]
             if h not in options or options[h][1]!=existing["cost_ns"]:
@@ -208,7 +252,8 @@ def select(folder,doc,contract,base,history,choices,eligible,vetoes,source=None,
     while options:
         result=choose(folder,doc,contract,base,history,options,vetoes,paper,
                       **({"faces":faces} if faces is not None else {}),
-                      **({"native":native} if native is not None else {}))
+                      **({"native":native} if native is not None else {}),
+                      **({"renewed":renewed} if renewed else {}))
         asset=result["proposal"]["asset"]
         _,cost=options.pop(asset)
         if result["review"]["decision"]!="VETO":

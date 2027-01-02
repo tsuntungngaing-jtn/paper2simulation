@@ -231,3 +231,148 @@ def test_cached_no_trial_only_wakes_on_exact_untried_binding(tmp_path,monkeypatc
     progress.checkpoint(owner,"HOLD_EVIDENCE",**held)
     assert progress.receipt(owner)["control_reassessment"]==token
     assert len(list(tmp_path.glob("prior-*.json")))==1
+
+
+@pytest.mark.parametrize("decision",["ACCEPT","HOLD","VETO"])
+def test_held_control_new_bound_contrast(tmp_path,monkeypatch,decision):
+    from types import SimpleNamespace
+    from server import campaign,comsol_trace,managed_job,managed_workflow as mw,prepared_review
+    doc,row,out,note,review=fixture(tmp_path)
+    doc.update(revision=dict(authorized=True,reason="resolution"))
+    row.update(workflow_owner="owner",operation_id="operation",terminal_sha256=sha(b"closed"))
+    row["readback"]["quantities"]["base"]=dict(computed=390,reopened=390)
+    reader=tmp_path/"native"/"independent.tsv"
+    reader.write_bytes(reader.read_bytes()+b"base\t390\n")
+    row["independent_sha256"]=sha(reader.read_bytes())
+    task=tmp_path/"task.json"
+    task.write_bytes(wf.encode(doc).encode())
+    owner=SimpleNamespace(task=task,folder=tmp_path,key="owner",check=lambda *_:None,
+                          cfg=dict(action="RUN_AND_REVIEW",fyp_sha256="profile"))
+    monkeypatch.setattr(campaign,"ledger_rows",lambda _:[row])
+    monkeypatch.setattr(mw,"boot_marker",lambda:dict(started_ns=1))
+    calls=[]
+    def ask(ctx,*args,**kwargs):
+        calls.append(ctx["role"])
+        asset,=ctx["options"]
+        more=ctx.get("reconsideration")
+        if more:
+            assert more["prior_review"]["decision"]=="HOLD"
+            contrast,=more["fields"].values()
+            assert contrast["result"]==10
+        if ctx["role"]=="review":
+            return dict(asset=asset,decision=decision if more else "HOLD",reason="check spread")
+        return dict(asset=asset,hypothesis="gradient",alternative="end losses",prediction="peak falls",
+                    evidence="Table A",falsifier="peak rises",next_check="inspect heat flux")
+    monkeypatch.setattr(research_agent,"consult",ask)
+    point,_=controls.choose(doc,out,note)
+    old=review(point)
+    assert old==review(point)
+    key=old["request"]
+    record=tmp_path/("review-"+key+".json")
+    receipt=dict(binding=dict(operation="operation",recipe_sha256=row["input_sha256"],
+        task_sha256=sha(task.read_bytes()),fyp_sha256="profile"),case_event=dict(row),
+        sent=dict(request=key),saved=dict(asset=old["proposal"]["asset"]),
+        review_record_sha256=sha(record.read_bytes()),
+        contrasts=[dict(op="difference",names=["peak","base"])])
+    token=managed_job.binding.set(owner)
+    try:
+        for bad in ([],[dict(op="difference",names=["missing","base"])],
+                    [dict(op="ratio",names=["peak","peak"])]):
+            with pytest.raises(ValueError):
+                comsol_trace.supplement(owner,dict(receipt,contrasts=bad),reconsider=True)
+        for _ in range(2):
+            result=comsol_trace.supplement(owner,receipt,reconsider=True)
+            assert not result["execution_authorized"] and result["new_submissions"]==0
+        assert calls==["propose","review"]
+        assert prepared_review.receipt(tmp_path,wf.digest(doc),[])==old
+        new=review(point)
+        assert new["review"]["decision"]==decision and new["request"]!=key
+        assert review(point)==new
+        assert calls==["propose","review"]*2
+        if decision=="ACCEPT":
+            assert review(point,True)==new
+        else:
+            with pytest.raises(ValueError):
+                review(point,True)
+        assert row==receipt["case_event"] and sha(record.read_bytes())==receipt["review_record_sha256"]
+    finally:
+        managed_job.binding.reset(token)
+
+
+def test_control_reconsideration_reaches_revision_once(tmp_path,monkeypatch):
+    """Real control selection, materialization and release verification. Simulated solver and owner."""
+    from types import SimpleNamespace
+    from server import (adaptive_repair,case_revision,comsol_trace,corrective,managed_job,
+                        managed_workflow as mw,campaign)
+    root=tmp_path.resolve()
+    doc,row,_,note,_=fixture(root)
+    identity=dict(operation_id="sim",case_id="A",paper="paper",solver="comsol")
+    plan=dict(identity,recipe="base.java")
+    doc.update(identity,plan="plan.json",revision=dict(authorized=True,reason="test",stop_receipt="stop.json"))
+    task=root/"task.json"
+    for name,obj in (("plan.json",plan),("task.json",doc),("stop.json",{})):
+        (root/name).write_bytes(wf.encode(obj).encode())
+    binding=dict(trial_policy_sha256=wf.digest(doc["improvement"]),asset_sha256=row["input_sha256"],
+                 adjustable={},repair_source=dict(paper_sha256=note["paper_sha256"]))
+    (root/"submitted.json").write_bytes(wf.encode(binding).encode())
+    row.update(identity,workflow_owner="key",terminal_sha256=sha(b"closed"),science_snapshot_sha256=wf.digest(binding),
+               plan_sha256=mw.lc.fr.content_digest(plan),started_ns=row["first_submit_ns"])
+    row["readback"]["quantities"]["base"]=dict(computed=390,reopened=390)
+    reader=root/"native"/"independent.tsv"
+    reader.write_bytes(reader.read_bytes()+b"base\t390\n")
+    row["independent_sha256"]=sha(reader.read_bytes())
+    rows=[row]
+    report=dict(queue=[dict(domain="numerics")],binding=binding)
+    owner=SimpleNamespace(task=task,folder=root,key="key",check=lambda *_:None,
+                          cfg=dict(action="RUN_AND_REVIEW",fyp_sha256="profile"))
+    monkeypatch.setattr(campaign,"ledger_rows",lambda _:list(rows))
+    monkeypatch.setattr(mw,"boot_marker",lambda:dict(started_ns=1))
+    monkeypatch.setattr(improve_case,"history",lambda *a:(row,rows[1:]))
+    monkeypatch.setattr(adaptive_repair,"scope",lambda *a:binding["repair_source"])
+    monkeypatch.setattr(adaptive_repair,"inspect_result",lambda *a:dict(note,fields={},locked={},
+                        asset=row["input_sha256"],scores=a[-1]["scores"],failures=[],domains=["numerics"]))
+    calls=[]
+    def ask(ctx,*args,**kwargs):
+        calls.append(ctx["role"])
+        asset,=ctx["options"]
+        if ctx["role"]=="review":
+            return dict(asset=asset,decision="ACCEPT" if "reconsideration" in ctx else "HOLD",reason="spread")
+        return dict(asset=asset,hypothesis="gradient",alternative="end losses",prediction="peak falls",
+                    evidence="Table A",falsifier="peak rises",next_check="inspect heat flux")
+    monkeypatch.setattr(research_agent,"consult",ask)
+    def release(path,execute,child,correction,contract):
+        changed=wf.read(path)
+        stamp=changed["case_sha256"]
+        assert execute and len(rows)==1
+        corrective.verify_release(root,row,child,changed,stamp,correction,[])
+        assert stamp==doc["improvement"]["diagnostic_proposals"][0]["sha256"]
+        quantities=dict(row["readback"]["quantities"],peak=dict(computed=305,reopened=305))
+        rows.append(dict(row,revision_of=row["input_sha256"],input_sha256=stamp,metrics=doc["metrics"],
+                         correction_contract=contract,plan_sha256=mw.lc.fr.content_digest(changed),
+                         readback=dict(row["readback"],quantities=quantities),revision_submit_ns=time.time_ns(),
+                         finished_ns=time.time_ns(),job_root_pid=10))
+        return dict(state="CLOSED",new_submissions=1)
+    monkeypatch.setattr(case_revision,"run",release)
+    def run():
+        out=dict(history=[],best=None,new_submissions=0)
+        return corrective.run(task,report,root,doc,out,lambda state,**kw:dict(out,state=state,**kw),True)
+    result=run()
+    assert result["state"]=="HOLD_AGENT_REVIEW",result["state"]
+    frozen,=root.glob("review-*.json")
+    record=wf.read(frozen)
+    receipt=dict(binding=dict(operation="sim",recipe_sha256=row["input_sha256"],
+        task_sha256=sha(task.read_bytes()),fyp_sha256="profile"),case_event=dict(row),
+        sent=dict(request=record["request"]),saved=dict(asset=record["proposal"]["asset"]),
+        review_record_sha256=sha(frozen.read_bytes()),contrasts=[dict(op="difference",names=["peak","base"])])
+    token=managed_job.binding.set(owner)
+    try:
+        comsol_trace.supplement(owner,receipt,reconsider=True)
+    finally:
+        managed_job.binding.reset(token)
+    result=run()
+    assert result["new_submissions"]==1,(result["state"],result.get("reason"))
+    again=run()
+    assert result["state"]==again["state"]=="CONDITIONAL_PASS",(result["state"],again["state"],again.get("reason"))
+    assert again["new_submissions"]==0
+    assert len(rows)==2 and calls==["propose","review"]*2
+    assert row["deadline_ns"]==rows[-1]["deadline_ns"] and record==wf.read(frozen)

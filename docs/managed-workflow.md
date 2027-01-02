@@ -341,3 +341,23 @@ Never select the first .dat. FlexNet -13 means the queried file lacks SERVER lin
 For an unserved license omit lmstat. Confirm the local entitlement through vendor records
 and retain the actual authorized worker's checkout result or first vendor error.
 No probe grants resource admission or substitutes for the host mutex.
+
+### Reconsidering a held COMSOL numerical control
+
+For an active, independently reopened ordinary response-v1 baseline with a saved HOLD,
+the existing owner can run
+`python -B -m server.comsol_trace receipt.json <receipt-sha256> --reconsider`
+in the original enrollment environment, then resume the normal `workflow_run`.
+The default trace consultation stays read-only. The flag attaches evidence only.
+A new solver trace uses the existing trace receipt. For saved quantities use the same
+binding, case_event, sent.request, saved.asset and review_record_sha256 with
+`"contrasts":[{"op":"difference","names":["hot_K","base_K"]}]` instead of logs.
+Use actual independent quantity names. Sum takes distinct terms, difference and ratio
+use the stated order. Only derived arithmetic on the original readings is supported.
+The two research roles assess units, physical meaning and whether the objection is resolved.
+A missing receipt, a veto or expiration cannot be turned into an approval.
+
+The next eligible correction cycle consults both roles on the original candidate only.
+HOLD persists unless the new decision changes it. ACCEPT still needs the ordinary release
+checks. Retry the same request after interruption. Further evidence refers to the most
+recent held request. No second owner, new clock or resubmission of the baseline.

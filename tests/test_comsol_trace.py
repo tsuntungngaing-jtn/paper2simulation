@@ -27,7 +27,7 @@ def test_reject_ambiguous_traces(progress):
         trace.parse(progress,SETTINGS*2,SETTINGS)
 
 
-@pytest.mark.parametrize("fault",["none","comparison","other-experiment","other-fyp","log","reader","task","owner","approval","expiry","other-job"])
+@pytest.mark.parametrize("fault",["none","comparison","formal","other-experiment","other-fyp","log","reader","task","owner","approval","expiry","other-job"])
 def test_bound_comsol_trace(tmp_path,monkeypatch,capsys,fault):
     def store(path,raw):
         path.write_bytes(raw)
@@ -38,7 +38,8 @@ def test_bound_comsol_trace(tmp_path,monkeypatch,capsys,fault):
     clock=time.time_ns()
     end=clock+100*10**9
     task=root/"task.json"
-    doc=dict(metrics={},revision=dict(authorized=True))
+    doc=dict(metrics={},revision=dict(authorized=True),improvement=dict(
+        trial_policy="response-v1",research_agent=True))
     pin=store(task,wf.encode(doc).encode())
     logs={name:store((root if name=="NativeRecipe.java" else native)/name,raw) for name,raw in {
         "independent.tsv":b"8\nx\t1\n","progress.log":block(1)+block(2),
@@ -105,7 +106,19 @@ def test_bound_comsol_trace(tmp_path,monkeypatch,capsys,fault):
     if fault=="other-job": receipt["case_event"]["job_root_pid"]=17
     token=managed_job.binding.set(owner)
     try:
-        if fault in ("none","comparison"):
+        if fault=="formal":
+            # A diagnostic second opinion remains read-only until explicitly offered.
+            assert trace.supplement(owner,receipt)["execution_authorized"] is False
+            assert select("old")==old
+            assert not trace.supplement(owner,receipt,reconsider=True)["execution_authorized"]
+            assert pr.receipt(root,"old",[])==old
+            fresh=select("old")
+            assert fresh["request"]!=key and fresh["review"]["decision"]=="HOLD"
+            assert select("old")==fresh
+            assert calls==["propose","review"]*3
+            with pytest.raises(ValueError):
+                trace.supplement(owner,receipt,reconsider=True)
+        elif fault in ("none","comparison"):
             from server import standalone
             path=root/"redacted.json"
             checksum=store(path,wf.encode(receipt).encode())

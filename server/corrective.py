@@ -414,7 +414,8 @@ def run(path, report, folder, doc, out, finish, execute):
                 available={h:v for h,v in available.items() if h not in vetoes}
                 if replay and old["review"]["decision"]!="VETO":
                     return finish("REVISION_MISMATCH",reason="Generated trial conflicts with a prepared receipt")
-                if old["review"]["decision"]=="HOLD" or (
+                if (old["review"]["decision"]=="HOLD" and not (
+                        ordinary and not seen and execute and prepared_review.pending(folder,old))) or (
                         ordinary and old["review"]["decision"]=="VETO" and not available and not replay):
                     require(old["review"].get("reason"),"invalid case hold receipt")
                     return finish("HOLD_AGENT_REVIEW",reason=old["review"]["reason"])
