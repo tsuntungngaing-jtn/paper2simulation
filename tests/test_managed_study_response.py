@@ -164,7 +164,7 @@ def test_new_build_reads_both_settings(monkeypatch,input_value,expected):
                folder=".",saved={"result.cas.h5":"saved"})
     row["readback"].update(pid=10)
     seen=[]
-    def read(path,stamp):
+    def read(path,stamp,reader_version=None):
         seen.append((path.name,stamp))
         return (THREADS.replace(". 90)",f". {input_value})") if stamp=="new" else THREADS),ZONES,True
     monkeypatch.setattr(fluent_settings,"read_case",read)

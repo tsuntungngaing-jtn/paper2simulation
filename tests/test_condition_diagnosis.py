@@ -24,7 +24,7 @@ def test_outlet_setting_does_not_bound_a_pressure_difference(monkeypatch,face):
     raw.update(drop=115,setting_exit=78)
     if face:
         raw["tap"]=.25
-    monkeypatch.setattr(fluent_settings,"read_case",lambda p,h:(THREADS.replace("101","0"),ZONES,True))
+    monkeypatch.setattr(fluent_settings,"read_case",lambda p,h,reader_version=None:(THREADS.replace("101","0"),ZONES,True))
     report=review(doc,row,events)
     check=report["checks"]["condition/exit"]
     assert check["status"]==report["status"]==nv.UNKNOWN
