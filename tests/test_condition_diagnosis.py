@@ -72,3 +72,77 @@ def test_physical_alternative_for_evidence_design_only(fault):
     assert nv.diagnostic_candidate(plan,"alt",item,last,history=history)==(fault=="none")
     assert not nv.permitted(plan,"alt",item,last,history=history)
     assert wf.digest(history)==before and last["status"]==nv.UNKNOWN
+
+
+@pytest.mark.parametrize("fault",["first","paired","diagnostics","conflict","wrong-setting","missing",
+    "confounded","veto","unknown","parent","wrong-plan","unreviewed","used","gci","no-agent"])
+def test_frozen_geometry_review_is_not_an_accuracy_certificate(fault,tmp_path,monkeypatch):
+    from server import next_review, science_review
+    from test_numerical_verification import slab
+    doc,row,events=fixture("fluent")
+    plan=doc["numerical_verification"]=slab("grid","child","alt")
+    plan["conditions"]["cold"].pop("budget")
+    plan["balances"]["power"].pop("budget")
+    plan["equations"].append("momentum")
+    plan["signals"]["size"]=signal("m","grid",factor="space")
+    plan["axes"]={"space":"size"}
+    spec=criterion("accuracy/bulk/refine","K",.1,definition="mean",window="steady",
+                   method="sensitivity",axis="space",series=["grid","child"])
+    spec.pop("budget")
+    plan["accuracy"]["bulk"]={} if fault=="diagnostics" else {"refine":spec}
+    item=dict(sha256="alt",origin="NEW_FROM_PAPER",domain="geometry",source="drawing",parent_sha256="grid")
+    plan["experiments"]=dict(alt=dict(axis="geometry",domain="geometry",addresses="condition/section",
+        qoi="bulk",source="drawing",veto=False,hypothesis="unresolved section",alternative="contact resistance",
+        prediction="mean falls",falsifier="mean rises",review="independent"))
+    doc["improvement"]=dict(research_agent=fault!="no-agent",trial_policy="response-v1",corrections=[item])
+    if fault=="gci": spec["method"]="gci"
+    if fault=="conflict": plan["conditions"]["cold"]["budget"]=criterion("condition/cold","K",0)["budget"]
+    if fault=="parent": item["parent_sha256"]="other"
+    if fault=="unreviewed": plan["experiments"]["alt"].pop("review")
+    history=[]
+    for i,asset in enumerate(["grid"] if fault=="first" else ["grid","child"]):
+        row.update(input_sha256=asset,terminal_sha256="terminal"+asset)
+        row["readback"]["raw"].update(size=2-i,bulk=120-i)
+        events["job_key"]=["fixture",asset]
+        if fault=="wrong-setting": row["readback"]["raw"]["setpoint"]=92
+        if fault=="conflict": row["readback"]["raw"]["wall"]=92
+        if fault=="missing": row["readback"]["raw"].pop("wall",None)
+        if fault=="confounded": plan["builds"]["child"]["fixed"]="another"
+        if fault=="unknown": events["termination"]="UNKNOWN"
+        scores=science_review.evaluate(doc["metrics"],row)
+        v=nv.assess(doc,row,events,scores,history)
+        history.append(dict(asset=asset,decision="VERIFY",verification=v,events=dict(events),
+                            elapsed_s=1,selected_after=None))
+    if fault=="wrong-plan": plan["review"]="changed"
+    if fault=="used": history.append(dict(history[-1],asset="alt"))
+    before=wf.digest(history)
+    result=next_review.untried(doc,history,["alt"] if fault=="veto" else [])
+    if fault=="used":
+        assert not result
+        return
+    if fault=="paired":
+        assert v["checks"]["accuracy/bulk/refine"]["missing"]=="unverified operating conditions or balance"
+    assert result["alt"]["eligible_for_review"]==(fault in ("first","paired","diagnostics"))
+    assert not nv.permitted(plan,"alt",item,v,history=history)
+    assert not nv.supported(history[-1]) and wf.digest(history)==before
+
+    if fault=="paired":
+        import time
+        from server import prepared_review as pr
+        calls=[]
+        def answer(packet,*args,**kw):
+            calls.append(packet["role"])
+            assert list(packet["options"])==["alt"] and packet["checks"]==v["checks"]
+            if packet["role"]=="review":
+                return dict(asset="alt",decision="HOLD",reason="inspect section first")
+            return dict(asset="alt",hypothesis="section loss",alternative="contact resistance",
+                        prediction="mean falls",falsifier="mean rises",evidence="drawing",next_check="section")
+        monkeypatch.setattr(pr.research_agent,"consult",answer)
+        monkeypatch.setattr(pr.managed_job,"ceiling",lambda base:time.perf_counter_ns()+10**11)
+        monkeypatch.setattr(pr.managed_job,"remaining",lambda end:10**11)
+        pool={"alt":(0,item,{})}
+        choices=next_review.prepared_choices(doc["improvement"],pool,[],history,[],10**11,10**9,0)
+        for _ in range(2):
+            record=pr.select(tmp_path,doc,"contract",dict(deadline_ns=10**11),history,choices,pool,{})
+            assert record["review"]["decision"]=="HOLD"
+        assert calls==["propose","review"]

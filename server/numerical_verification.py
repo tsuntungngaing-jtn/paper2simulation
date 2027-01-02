@@ -851,6 +851,34 @@ def _initial_limit_option(plan,stamp,item,proposal,history,input_pins=None):
         return False
 
 
+def _geometry_review(history):
+    """Optional sensitivity gaps can inform a geometry review, never certify a comparison."""
+    for trial in history:
+        v=trial.get("verification") or {}
+        if (v.get("status") not in (SUPPORTED,UNKNOWN) or v.get("termination")!="CONVERGED"
+                or v.get("reopen")!="VERIFIED" or trial.get("decision") in ("INVALID","HOLD","SUPERSEDED")
+                or trial.get("reason") or not v.get("sample")):
+            return False
+        pending=set(v.get("gaps",()))-set(v.get("diagnostics",()))
+        for key,c in v["checks"].items():
+            # A field response may differ from the imposed value. A contradictory
+            # prescription, recipe or effective setting is a different problem.
+            if c.get("role")=="input" and c.get("diagnostic"):
+                errors=c.get("stage_errors",())
+                if len(errors)<3 or any(errors[:3]):
+                    return False
+            if not key.startswith("accuracy/") or c.get("method")!="sensitivity":
+                continue
+            missing=c.get("missing")
+            if (missing=="need comparable observations" or
+                    (missing=="unverified operating conditions or balance"
+                     and c.get("classification")=="SENSITIVITY")):
+                pending.discard(key+": "+missing)
+        if pending:
+            return False
+    return True
+
+
 def permitted(plan,stamp,item,verification,*,history=(),prepared_metrics=(),input_pins=None):
     """An untrusted trial cannot license a fit. Use separately reviewed, frozen experiments."""
     if not verification:
@@ -902,6 +930,11 @@ def permitted(plan,stamp,item,verification,*,history=(),prepared_metrics=(),inpu
         return check.get("axis")=="scheme" and check.get("qoi")==proposal.get("qoi") and check.get("status")==UNKNOWN
     if verification["status"]==SUPPORTED:
         return proposal.get("axis") in AXES
+    if (prepared_metrics and item.get("domain")=="geometry" and proposal.get("qoi") in prepared_metrics
+            and proposal.get("addresses") not in verification["checks"]
+            and diagnostic_candidate(plan,stamp,item,verification,history=history)
+            and _geometry_review(history)):
+        return True
     # A missing budget does not invalidate a measured response. Let the
     # independent reviewer consider a frozen numerical experiment even when
     # its question isn't a failed check on the most recent mesh.
