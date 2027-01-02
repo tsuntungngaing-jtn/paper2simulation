@@ -121,7 +121,7 @@ def read_from(plan,row,observed,*,saved_faces=None):
                 value=-raw if original["normal"]=="inward" else raw
                 observed[key]=dict(spec,native_value=raw,reopened=value)
             else:
-                value=si.number(scalar(rb["raw"],key))
+                value=si.number(scalar(rb["raw"],key,unit))
                 observed[key]=dict(spec,reopened=value)
         else:
             raise ValueError("no independent report adapter")

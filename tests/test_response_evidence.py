@@ -1,5 +1,47 @@
 """Independent analysis tests. No native sessions or submission path."""
-from server.response_evidence import compare, scoped_conditions, evaluate, prediction, design
+import pytest
+
+from server.response_evidence import compare, scoped_conditions, evaluate, prediction, design, scalar
+
+
+def test_fluent_aggregate_reports():
+    for value in (300, [300.], [300., 0], [300., "K"]):
+        assert scalar([{"tin": value}], "tin") == 300
+    assert scalar({"muin":[0.0008538,"kg/(m s)"]}, "muin","Pa*s") == 0.0008538
+    assert scalar({"nusselt":[8.903134554002445,""]}, "nusselt") == 8.903134554002445
+    assert scalar({"hconv":[3614.672628924993,"W/(m^2 K)"]}, "hconv") == 3614.672628924993
+    result = compare({"inlet_k":[{"value":300}]}, {}, {"inlet_k":300},
+                     ["tin"], [{"tin":[299.9999999999999,"K"]}], {}, True)
+    assert result["checks"]["inlet_k"]["saved"] == 299.9999999999999
+    assert result["status"] == "REVIEW"  # still missing frozen metrics
+
+
+@pytest.mark.parametrize("value", [[300,"Pa"], [300,""], [300,"C"], [300,"unknown"],
+    [300,1], [300,0.0], [300,False], [300,301,"K"], [300,"K",0], [],
+    [[300],"K"], [True,"K"], ["300","K"], [float("nan"),"K"], [float("inf"),"K"]])
+def test_reject_ambiguous_aggregate(value):
+    with pytest.raises(ValueError):
+        scalar({"tin":value},"tin")
+
+
+def test_bound_fluent_signal_unit():
+    from server.numerical_verification import read_from
+    spec = dict(source="native",selection="inlet",window="steady",unit="K",expression="T")
+    plan = dict(signals={"custom":spec},version="25.2",dataset="saved",solution="final")
+    raw = [{"custom":[300., "K"]}]
+    observed = {}
+    read = read_from(plan,dict(solver="fluent",readback=dict(raw=raw)),observed)
+    with pytest.raises(ValueError):
+        scalar(raw,"custom")
+    assert read("custom","K") == observed["custom"]["reopened"] == 300
+    raw[0]["custom"][1] = "Pa"
+    with pytest.raises(ValueError):
+        read("custom","K")
+    raw.append({"custom":[300., "K"]})
+    with pytest.raises(ValueError):
+        read("custom","K")
+    with pytest.raises(ValueError):
+        scalar({"custom":[300,"unknown"]},"custom","unknown")
 
 
 def test_scoped_conversion_and_conflict():

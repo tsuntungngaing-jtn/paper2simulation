@@ -5,14 +5,35 @@ import re
 from . import science_review, scientific_readback
 
 
-def scalar(raw, key):
+# SI report conventions for callers without a frozen signal table. A native
+# unit label is metadata, never an instruction to rescale or select a zone.
+_REPORT_UNIT = {
+    name: unit for unit, names in (
+        ("K", "tin tout tw tarea"), ("Pa", "pin pout pmin pmout ptotin ptotout"),
+        ("m/s", "uspeed uminimum umaximum"), ("Pa*s", "muin"), ("kg/m^3", "rhoin"),
+        ("W", "hin hout qcell eextin eextout eheat qheater"), ("m^2", "heatarea"),
+        ("kg/s", "massin massout mextin mextout"), ("W/(m^2 K)", "hconv"),
+        ("1", "nusselt"),
+    ) for name in names.split()
+}
+_SI_UNITS = set(_REPORT_UNIT.values()) | {"m", "m^3/s", "N", "A", "W/m^2"}
+_UNIT_ALIAS = {"kg/(m s)": "Pa*s", "": "1"}
+
+
+def scalar(raw, key, unit=None):
     rows = raw if isinstance(raw, list) else [raw]
     values = [r[key] for r in rows if isinstance(r, dict) and key in r]
     if len(values) != 1:
         raise ValueError("missing or duplicate report " + key)
     v = values[0]
     if isinstance(v, list):
-        if len(v) != 1 and not (len(v) == 2 and type(v[1]) is int and v[1] == 0):
+        if len(v) == 2 and isinstance(v[1], str):
+            expected = _REPORT_UNIT.get(key) if unit is None else unit
+            actual = _UNIT_ALIAS.get(v[1], v[1])
+            if (not expected or actual not in _SI_UNITS or actual != _UNIT_ALIAS.get(expected, expected)
+                    or actual != _REPORT_UNIT.get(key, actual)):
+                raise ValueError("unexpected report unit " + key)
+        elif len(v) != 1 and not (len(v) == 2 and type(v[1]) is int and v[1] == 0):
             raise ValueError("ambiguous report " + key)
         v = v[0]
     return float(science_review.number(v))
