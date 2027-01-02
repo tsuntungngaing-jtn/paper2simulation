@@ -80,7 +80,7 @@ def acquisition(X,Y,C,rng):
     return vol.mean(axis=1),ref
 
 
-def choose(valid,best,bounds,history,policy=None):
+def choose(valid,best,bounds,history,policy=None,*,ranked=None):
     keys=sorted(set(bounds)-{KEY})
     metrics=sorted(best["residuals"])
     center=best["point"]
@@ -160,6 +160,9 @@ def choose(valid,best,bounds,history,policy=None):
         if updated is not None:
             rank=updated
     ids=np.argsort(-rank)
+    if ranked is not None:
+        # The display shortlist must not cap native geometry checks.
+        ranked.extend(pool[i] for i in ids)
     evidence=books({"pareto","ehvi","gp","review","identifiability"}|({"peak"} if turns else set())|({"plateau"} if stale else set()))
     info=dict(metrics=metrics,method="MC_EHVI",observations=len(valid),stage=stage,plateau=bool(stale),
               front=archive(valid),reference=ref.tolist(),samples=256,turns=turns[:6],

@@ -37,8 +37,10 @@ def route(question):
     return sorted(allowed,key=lambda k:k.startswith('PC9')) if ids or 'fluent' in s else None
 
 def curated(question):
+    from .review_knowledge import manuals
+    extra=manuals(question)
     keys=route(question)
-    if keys is None:return None
+    if not keys:return extra or keys
     folder=Path(__file__).resolve().parents[1]/'agent-knowledge/packs/PortableCFD'
     g=json.loads((folder/'knowledge-graph.json').read_text(encoding='utf8'))
     sources={s['id']:s for s in json.loads((folder/'source-index.json').read_text(encoding='utf8'))['sources']}
@@ -48,4 +50,4 @@ def curated(question):
         source=sources[e['source_id']]
         if source not in g['sources'] or e['status']=='blocked':continue
         result.append(dict(e,pack=folder.name,book=source['title'],source_sha256=source['sha256'],relation='direct',path=[],use='review_only'))
-    return result
+    return result + extra

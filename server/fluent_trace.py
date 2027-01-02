@@ -84,7 +84,7 @@ def bind(row):
         "pid": row["ready"]["pid"], "output": row["returned"]["output_sha256"]}
 
 
-def verified(row):
+def verified(row, *, complete_limit=False):
     try:
         ret = row["returned"]
         root = Path(row["folder"])
@@ -110,8 +110,21 @@ def verified(row):
         stream = Stream(limit,plan.get("checkpoint_interval"))
         for line in e["lines"]:
             stream.feed(line)
+        if complete_limit and not stream.end:
+            # A sampled transcript is useful for diagnostics but cannot account
+            # for a release without a native convergence line. Published lines
+            # are already stripped of checkpoint echoes. Strictly increasing
+            # indices in [1, limit] cover every step only with limit entries.
+            t=ret["telemetry"]
+            if not (type(limit) is type(plan["iterations"]) is int
+                    and len(stream.lines)==stream.last==limit and stream.lines==e["lines"]
+                    and t["subscription"]=="REGISTERED" and t["terminal_line"] is None
+                    and type(t["residual_rows"]) is type(t["last_step"]) is int
+                    and t["residual_rows"]==t["last_step"]==limit and not t.get("missing")
+                    and all(v is None or type(v) is int for v in (e["before"],e["after"]))):
+                return None
         return stream.result(e["before"], e["after"])
-    except (OSError, KeyError, ValueError, TypeError, AttributeError):
+    except (OSError, KeyError, ValueError, TypeError, AttributeError, ArithmeticError):
         return None
 
 

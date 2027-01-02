@@ -42,6 +42,10 @@ def discover(root=None):
                 candidates.append(path)
     if not candidates:
         raise FileNotFoundError("use --root for a custom COMSOL installation")
+    from .vendor_connect import previous, java_route
+    for path in candidates:
+        if previous(java_route(path)):
+            return path.resolve(strict=True)
     return max(candidates, key=version).resolve(strict=True)
 
 

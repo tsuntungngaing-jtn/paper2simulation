@@ -69,40 +69,73 @@ def launch(duct=False):
 
 def iteration_count(session, observations=None, checkpoint_read=False):
     """Optional observation. Never convert missing vendor telemetry to a measured zero."""
-    try:
-        count = session.rp_vars("iteration")
-    except Exception as exc:
-        count, reason = None, type(exc).__name__
-    else:
-        reason = "MEASURED" if type(count) is int and count >= 0 else "UNAVAILABLE_OR_INVALID"
-    value = count if reason == "MEASURED" else None
-    if observations is not None:
-        observations.append(dict(source="rp_vars(iteration)", value=value, status=reason))
-    if value is None and hasattr(session,"monitors") and (checkpoint_read or (Path.cwd()/"saved.json").is_file()):
-        # PyFluent receives residual history asynchronously after read_case_data.
-        # Require the complete x-axis up to the saved native solution point.
-        import re
+    def counter(source, read_value):
         try:
-            point=session.scheme_eval.string_eval("(rpgetvar 'autosave/solution-points)")
-            expected=int(re.match(r"\s*\(\((\d+)\s",point)[1])
-            end=time.monotonic()+6
-            while time.monotonic()<end:
-                try:
-                    steps,curves=session.monitors.get_monitor_set_data("residual")
-                except KeyError:
-                    reason="MONITOR_PENDING"
-                    time.sleep(.1)
-                    continue
-                if ({"continuity","energy"}<=set(curves) and len(steps)==expected>0
-                    and list(steps)==list(range(1,expected+1))):
-                    value,reason=expected,"MEASURED"
-                    break
-                time.sleep(.1)
+            count = read_value()
         except Exception as exc:
-            reason=type(exc).__name__
+            count, reason = None, type(exc).__name__
+        else:
+            reason = "MEASURED" if type(count) is int and count >= 0 else "UNAVAILABLE_OR_INVALID"
+        value = count if reason == "MEASURED" else None
         if observations is not None:
-            observations.append(dict(source="residual-history",value=value,status=reason))
+            observations.append(dict(source=source, value=value, status=reason))
+        return value
+
+    value = counter("rp_vars(iteration)", lambda: session.rp_vars("iteration"))
+    if value is not None or not (checkpoint_read or (Path.cwd()/"saved.json").is_file()):
+        return value
+
+    # PyFluent's run-control guide uses this synchronous, live Scheme query.
+    # It works independently of the asynchronous DATA_LOADED monitor refresh.
+    value = counter("scheme(get-current-iteration)", lambda: session.scheme.eval("(get-current-iteration)"))
+    if value is not None:
+        return value
+    try:
+        value, reason = _residual_count(session)
+    except Exception as exc:
+        value, reason = None, type(exc).__name__
+    if observations is not None:
+        observations.append(dict(source="residual-history",value=value,status=reason))
     return value
+
+
+def _residual_count(session):
+    """Corroborate the measured x-axis against the saved point, never the reverse."""
+    from numbers import Real
+    import re
+    scheme = getattr(session,"scheme_eval",None) or session.scheme
+    point = scheme.string_eval("(rpgetvar 'autosave/solution-points)")
+    match = re.match(r"\s*\(\((\d+)\s",point) if isinstance(point,str) else None
+    if not match or int(match[1])<=0:
+        return None, "INVALID_SAVED_POINT"
+    expected = int(match[1])
+    end = time.monotonic()+6
+    while True:
+        try:
+            steps, curves = session.monitors.get_monitor_set_data("residual")
+        except KeyError:
+            reason = "MONITOR_PENDING"
+        else:
+            if not len(steps):
+                reason = "MONITOR_EMPTY"
+            elif not {"continuity","energy"}<=set(curves):
+                reason = "MISSING_CURVES"
+            elif len(steps)>expected:
+                return None, "SAVED_POINT_MISMATCH"
+            elif len(steps)<expected:
+                reason = "PARTIAL_HISTORY"
+            else:
+                for index, step in enumerate(steps,1):
+                    if (isinstance(step,bool) or not isinstance(step,Real)
+                            or not math.isfinite(step) or int(step)!=step):
+                        return None, "NONINTEGER_STEP"
+                    if step!=index:
+                        return None, "NONCONTIGUOUS_STEPS"
+                return int(steps[-1]), "MEASURED"
+        remaining = end-time.monotonic()
+        if remaining<=0:
+            return None, reason
+        time.sleep(min(.1,remaining))
 
 
 def worker(mode):
@@ -115,14 +148,19 @@ def worker(mode):
     session = launch(duct)
     try:
         settings = session.settings
-        identity = dict(pid=os.getpid(), version=str(session.get_fluent_version()))
-        from .clinic_urf import ALIASES
-        if identity["version"] not in ALIASES["23.1.0"]:
+        from .clinic_urf import ALIASES,release as canonical_release
+        observed=session.get_fluent_version()
+        version=str(observed)
+        identity=dict(pid=os.getpid(),version=version)
+        vendor_231=canonical_release(observed)!=version
+        if canonical_release(observed) not in ALIASES["23.1.0"]:
             raise ValueError("unexpected Fluent version")
         publish(root/(mode+"-session.json"), identity)
         case = root/"result.cas.h5"
         data = root/"result.dat.h5"
         if mode == "reopen":
+            if vendor_231:
+                identity.update(version_display=identity["version"], version="23.1.0")
             pair = _read_receipt(root/"saved.json")
             with lock_input(case), lock_input(data):
                 if pair != {p.name: _hash(p) for p in (case, data)}:
@@ -131,8 +169,13 @@ def worker(mode):
                 settings.file.read_case_data(file_name=str(case))
                 observation = []
                 before = iteration_count(session, observation)
+                if (root/"contrast.json").exists():
+                    from .fluent_contrast import verify_methods
+                    identity["contrast"] = verify_methods(settings, read(root/"contrast.json"))
                 if duct:
                     duct231.endpoint_reports(settings)
+                from .native_reports import verify
+                verify(settings,plan)
                 values = settings.solution.report_definitions.compute(report_defs=plan["reports"])
                 from .fluent_trace import extraction
                 extraction(root, plan, pair, values)
@@ -157,6 +200,11 @@ def worker(mode):
                 session.tui.file.read_case(str(root/"current.cas.h5"))
             else:
                 settings.file.read_case(file_name=str(root/"current.cas.h5"))
+            if (root/"contrast.json").exists():
+                from .fluent_contrast import verify_methods
+                identity["contrast"] = verify_methods(settings, read(root/"contrast.json"))
+            from .native_reports import verify
+            verify(settings,plan)
         if "urf" in plan:
             from .clinic_urf import verify_loaded
             import ansys.fluent.core as api
@@ -238,9 +286,30 @@ def observe_reopen(job, folder, solve_pid):
     return dict(data, created_at=birth, iteration_evidence="UNKNOWN" if delta is None else "MEASURED_ZERO")
 
 
+def _wall_clock():
+    """UTC nanoseconds for both deadline sampling and the actual stop receipt."""
+    import sys
+    if sys.platform != "win32" or sys.version_info >= (3, 13):
+        return time.time_ns
+    # Older Windows Python uses a tick-quantized wall clock. Pairing it
+    # with QPC can misdate a stop even when QPC measured the full interval.
+    import ctypes
+    read = ctypes.WinDLL("kernel32").GetSystemTimePreciseAsFileTime
+    read.argtypes = [ctypes.POINTER(ctypes.c_uint64)]
+    read.restype = None
+
+    def utc_ns():
+        ticks = ctypes.c_uint64()
+        read(ctypes.byref(ticks))
+        return (ticks.value - 116444736000000000) * 100
+
+    return utc_ns
+
+
 def supervise(bridge, scope, run, job, folder, record, binding):
     """External to the solver. Native timer ends on return. Wall timer does not."""
-    owner = NativeOwnedController(job, job_id=binding["job_id"],
+    utc_ns = _wall_clock()
+    owner = NativeOwnedController(job, job_id=binding["job_id"], now_ns=utc_ns,
                                   operation_id=scope["operation_id"], native_run_id=run)
     bridge.owned_stop = owner.owned_stop
     bridge.verify_terminal = owner.verify_terminal
@@ -255,11 +324,18 @@ def supervise(bridge, scope, run, job, folder, record, binding):
     bridge.observe_phase = phase_event
     stop = threading.Event()
     limit = scope["expires_ns"]
-    monotonic_limit = time.monotonic_ns() + limit - time.time_ns()
+    # On Windows before Python 3.13 monotonic_ns can tick in ~16 ms
+    # steps. Sample wall time first so pairing the clocks cannot shorten
+    # the interval. The independent absolute limit remains in force.
+    def ceiling(deadline):
+        remaining = deadline - utc_ns()
+        return time.perf_counter_ns() + remaining
+
+    monotonic_limit = ceiling(limit)
 
     def expire():
         while not stop.is_set():
-            left = min(limit-time.time_ns(), monotonic_limit-time.monotonic_ns())
+            left = min(limit-utc_ns(), monotonic_limit-time.perf_counter_ns())
             if left <= 0:
                 owner.owned_stop(binding["job_id"], run)
                 return
@@ -284,11 +360,11 @@ def supervise(bridge, scope, run, job, folder, record, binding):
                 _, attempt = bridge.clock.attempt(scope["operation_id"])
                 first = attempt["start"]["at_ns"]
                 limit = min(limit, first + FOUR_HOURS_NS)
-                monotonic_limit = min(monotonic_limit, time.monotonic_ns()+limit-time.time_ns())
+                monotonic_limit = min(monotonic_limit, ceiling(limit))
                 binding.update(first_submit_ns=first, deadline_ns=limit)
                 binding["state"] = "SUBMISSION_BARRIER"
                 publish(record, binding)
-                if time.time_ns() >= limit or owner.stop_requested_ns is not None:
+                if utc_ns() >= limit or owner.stop_requested_ns is not None:
                     raise TimeoutError("expired at start barrier")
                 publish(folder/"release.json", dict(operation_id=scope["operation_id"], deadline_ns=limit))
                 started = True
@@ -312,7 +388,7 @@ def supervise(bridge, scope, run, job, folder, record, binding):
         if settlement_error is not None:
             raise settlement_error
         if (not ended or job.exit_code() != 0 or owner.stop_requested_ns is not None
-                or time.time_ns() >= limit or time.monotonic_ns() >= monotonic_limit):
+                or utc_ns() >= limit or time.perf_counter_ns() >= monotonic_limit):
             raise RuntimeError("owned job stopped or incomplete; reconcile original operation")
         saved = read(folder/"saved.json")
         if (fresh is None or saved != {n: _hash(folder/n) for n in ("result.cas.h5","result.dat.h5")}):

@@ -10,7 +10,8 @@ from . import __version__
 def native(argv=None, *, resource=None):
     parser = argparse.ArgumentParser(prog="paper2simu native")
     commands = parser.add_subparsers(dest="action", required=True)
-    connect = commands.add_parser("connect", help="show local vendor route; --open DIR opens and closes without solving")
+    connect = commands.add_parser("connect", help="reuse a verified route; --open DIR checks new routes without solving")
+    connect.add_argument("--refresh", action="store_true", help="with --open, explicitly repeat a connection diagnostic")
     connect.add_argument("--open", metavar="NEW_DIR")
     connect.add_argument("--root", help="selected COMSOL Multiphysics installation")
     research = commands.add_parser("research", help="one local paper case using a trusted NativeRecipe.java")

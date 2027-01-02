@@ -35,7 +35,7 @@ with p("prompt.txt").open("rb") as data:
     try:
         result=subprocess.run([sys.argv[1],"exec","--ignore-user-config","--ephemeral",
       "--skip-git-repo-check","--sandbox","read-only","-c","features.shell_tool=false",
-      *[arg for file in sorted(p(".").glob("page*.png")) for arg in ("-i",str(file))],"--output-schema","schema.json","-o","answer.json","-"],stdin=data,
+      *[arg for file in sorted(p(".").glob("page*.png"),key=lambda f:int(f.stem[4:])) for arg in ("-i",str(file))],"--output-schema","schema.json","-o","answer.json","-"],stdin=data,
       stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
     except OSError as err:
         p("child.error").write_text("CLI start: "+str(err),encoding="utf8")
@@ -46,9 +46,9 @@ with p("prompt.txt").open("rb") as data:
 """
 
 
-def consult(payload, until, *, prompt=PROMPT, schema=SCHEMA, images=()):
+def consult(payload, until, *, prompt=PROMPT, schema=SCHEMA, images=(), watch_end_tick=None):
     try:
-        return _consult(payload,until,prompt=prompt,schema=schema,images=images)
+        return _consult(payload,until,prompt=prompt,schema=schema,images=images,watch_end_tick=watch_end_tick)
     except Exception as exc:
         # A Windows sharing failure during TemporaryDirectory cleanup can mask the
         # original research deadline. Keep both failures; never consume a late answer.
@@ -67,8 +67,10 @@ def consult(payload, until, *, prompt=PROMPT, schema=SCHEMA, images=()):
             exc.add_note(context)
         raise
 
-def _consult(payload, until, *, prompt=PROMPT, schema=SCHEMA, images=()):
+def _consult(payload, until, *, prompt=PROMPT, schema=SCHEMA, images=(), watch_end_tick=None):
     """Keep the agent and its children separate from the native Job and inside the deadline."""
+    from .managed_job import check_open
+    check_open()
     from .windows_job import OwnedJob
     from .case_revision import RemainingWatch
     from .codex_location import locate
@@ -90,21 +92,28 @@ def _consult(payload, until, *, prompt=PROMPT, schema=SCHEMA, images=()):
             (path/("page%d.png"%i)).write_bytes(data)
         job = OwnedJob([sys.executable,"-I","-B","-c",WORKER,exe],tmp,before_create=lambda:None)
         try:
-            watch = RemainingWatch(job,dict(deadline_ns=until))
+            timer=dict(deadline_ns=until)
+            if watch_end_tick is not None:
+                timer["watch_end_tick"]=watch_end_tick
+            watch = RemainingWatch(job,timer) if until is not None else None
             try:
-                if watch.remaining()<=0:
+                check_open()
+                if watch and watch.remaining()<=0:
                     raise TimeoutError("no agent time")
                 job.resume()
-                while job.active() and watch.remaining()>0:
+                while job.active() and (not watch or watch.remaining()>0):
+                    check_open()
                     time.sleep(.05)
-                if watch.stopped or watch.remaining()<=0:
+                check_open()
+                if watch and (watch.stopped or watch.remaining()<=0):
                     raise TimeoutError("research deadline")
                 if job.exit_code()!=0:
                     diag=path/"child.error"
                     raise RuntimeError(diag.read_text("utf8") if diag.exists() else "Owned Python worker exit "+str(job.exit_code()))
                 return wf.read(path/"answer.json")
             finally:
-                watch.close()
+                if watch:
+                    watch.close()
         finally:
             job.close()
 
@@ -116,6 +125,10 @@ def validate_answer(answer):
         or not 0<len(answer["query"].strip())<=512 or not answer["reason"].strip()
         or answer["action"] not in ("default","trial")):
         raise ValueError("invalid agent response")
+
+class ConsultationFailed(RuntimeError):
+    """A required consultation did not produce a validated response."""
+
 
 def respond(root,doc,folder,outcome_report,note,out,point,method,contract,until,replay):
     latest = out["history"][-1]
@@ -177,6 +190,31 @@ def respond(root,doc,folder,outcome_report,note,out,point,method,contract,until,
             data['iteration_review']['previous_scores']=rows[-2].get('scores')
 
     key = wf.digest([contract,note["asset"],note["submission_ns"],data])
+    cfg=doc.get("improvement",{})
+    study=("design" in note and cfg.get("trial_policy")=="response-v1"
+           and cfg.get("parameter_learning")=="study-v3" and cfg.get("research_agent",True) is True)
+    if study:
+        # Give the stricter review its own receipt identity. Historical submissions
+        # still reconstruct from the original payload, without a fresh consultation.
+        from .numerical_verification import supported
+        request=dict(data,study_protocol="Review the exact design against the observed response. "
+                     "Use a physical evidence query. Keep numerical failures out of calibration.")
+        request["observed_changes"]=[dict(point=t["point"],signed=t["residuals"])
+                                     for t in rows if "residuals" in t and supported(t)]
+        if not allow and note.get("numerical_redirect"):
+            request.update(design=note["design"],numerical_redirect=note["numerical_redirect"])
+        if out.get("decisions"):
+            if not allow:
+                previous=wf.read(Path(out["decisions"][-1]))
+            if previous.get("study_review"):
+                request["previous_hypothesis"]=dict(previous["study_review"],applied=previous["point"],
+                    actual=latest.get("residuals"),decision=latest.get("decision"),
+                    action="Check the previous prediction against actual observations, if available.")
+        new_key=wf.digest([contract,note["asset"],note["submission_ns"],request])
+        if replay and not (folder/("agent-"+new_key+".json")).exists():
+            study=False
+        else:
+            data,key=request,new_key
     cache = folder/("agent-"+key+".json")
     legacy=replay and not cache.exists() and (folder/("agent-"+old_key+".json")).is_file()
     if legacy:
@@ -184,6 +222,13 @@ def respond(root,doc,folder,outcome_report,note,out,point,method,contract,until,
         cache=folder/("agent-"+key+".json")
     else:
         note['round_review']=review
+    from .managed_job import recovery
+    clock=recovery()
+    tick=clock["end_tick"] if clock else outcome_report.get("watch_end_tick")
+    def consult_case(payload,deadline,**kwargs):
+        if tick is not None:
+            kwargs["watch_end_tick"]=tick
+        return consult(payload,deadline,**kwargs)
     if cache.exists():
         record = wf.read(cache)
         if record["request"]!=key:
@@ -197,7 +242,7 @@ def respond(root,doc,folder,outcome_report,note,out,point,method,contract,until,
         try:
             if doc["improvement"].get("research_agent",True) is not True:
                 raise OSError("offline task")
-            deadline=min(until,time.time_ns()+120_000_000_000)
+            deadline=until
             if r4.enabled():
                 ask=PROMPT+" Compare prior prediction to actual evidence and selected asset, state what changed, whether the previous hypothesis held, and the next discriminating check in reason. Do not treat a suggestion as execution. "
                 if scoped:
@@ -205,13 +250,13 @@ def respond(root,doc,folder,outcome_report,note,out,point,method,contract,until,
                     schema=dict(SCHEMA,required=SCHEMA["required"]+["controller_decision"],
                         properties=dict(SCHEMA["properties"],controller_decision=dict(type="string",enum=choices)))
                     ask+=" Explicit controller_decision overrides default. USE_PROPOSAL only for a supported suggested action which should run now. If extraction, window, units or weighting need checking first use CHECK_MEASUREMENT, otherwise HOLD when unsupported. Use ALTERNATIVE only with action trial and a supported replacement. For all others use action default. "
-                    answer=dict(consult(data,deadline,prompt=ask,schema=schema))
+                    answer=dict(consult_case(data,deadline,prompt=ask,schema=schema))
                     record["controller_decision"]=answer.pop("controller_decision","HOLD")
                 else:
-                    answer=consult(data,deadline,prompt=ask)
+                    answer=consult_case(data,deadline,prompt=ask)
                 record["iteration_review"]=data["iteration_review"]
             else:
-                answer=consult(data,deadline)
+                answer=consult_case(data,deadline)
             validate_answer(answer)
             record["answer"] = answer
         except (OSError,ValueError,RuntimeError,OverflowError) as exc:
@@ -220,7 +265,7 @@ def respond(root,doc,folder,outcome_report,note,out,point,method,contract,until,
                     out["research_failure"]=dict(kind=type(exc).__name__,
                         detail=str(exc)[:400] if isinstance(exc,(TimeoutError,PermissionError)) else type(exc).__name__,
                         deadline_ns=until)
-                raise RuntimeError("Required Codex consultation failed") from exc
+                raise ConsultationFailed("Required Codex consultation failed") from exc
             record.update(mode="LOCAL_RULES",error=str(exc)[:160],
                           answer=dict(action="default",field="",value=0,
                                       query=review["query"],
@@ -248,11 +293,28 @@ def respond(root,doc,folder,outcome_report,note,out,point,method,contract,until,
         if not ((disposition=="USE_PROPOSAL" and reply["action"]=="default" and not reply["field"] and reply["value"]==0)
                 or (disposition=="ALTERNATIVE" and reply["action"]=="trial")):
             return None,"HOLD_AGENT_REVIEW"
-    if allow and "design" in note:
+    if study and (not point or note["unresolved"] or not out["best"]
+                  or not supported(out["best"]) or not supported(latest)
+                  or not (allow or note.get("numerical_redirect"))):
+        note["agent"]["review_block"]="no verified response supporting this design"
+        return None,"HOLD_AGENT_REVIEW"
+    if study or (allow and "design" in note):
         from .evidence_review import reconsider
-        critique,reply = reconsider(folder,record,follow,data,until,replay,consult)
+        critique,reply = reconsider(folder,record,follow,data,until,replay,consult_case)
         note["agent"]["critique"] = critique
         note["agent"]["effective"] = reply
+        if study:
+            if reply["action"]=="hold":
+                note["agent"]["review_block"]=critique.get("error","no supported review of this point")
+                return None,"HOLD_AGENT_REVIEW"
+            answer=critique["answer"]
+            cited_source=critique["evidence"][answer["citation"]]
+            assessment={k:answer[k] for k in ("hypothesis","alternative","prediction","falsifier","next_check")}
+            assessment["evidence"]=cited_source
+            if reply["action"]=="design":
+                note["study_review"]=assessment
+                note["agent"]["applied"]=True
+                return point,method
     if reply["action"]=="trial":
         k,v = reply["field"],reply["value"]
         planned=note.get("design",{})
@@ -262,23 +324,36 @@ def respond(root,doc,folder,outcome_report,note,out,point,method,contract,until,
               and type(v) in (int,float) and math.isfinite(v)
               and fields[k]["bounds"][0]<=v<=fields[k]["bounds"][1])
         if ok and not legacy:
-            import re
-            cited={h['id'] for h in review['references'] if h.get('id') and h.get('locator')
-                   and re.search(r'(?<![A-Za-z0-9_])'+re.escape(h['id'])+r'(?![A-Za-z0-9_])',reply['reason'])}
-            overlap=cited & {h.get('id') for h in follow['hits']}
+            if study:
+                # The reviewer cites the excerpt key, not necessarily the card ID
+                # in free prose. Link that exact excerpt back to the round brief.
+                overlap={h["id"] for h in review["references"] if h.get("locator")
+                         and h.get("id")==cited_source["id"] and h["locator"]==cited_source["locator"]
+                         and h.get("source_sha256")==cited_source["source_sha256"]}
+            else:
+                import re
+                cited={h['id'] for h in review['references'] if h.get('id') and h.get('locator')
+                       and re.search(r'(?<![A-Za-z0-9_])'+re.escape(h['id'])+r'(?![A-Za-z0-9_])',reply['reason'])}
+                overlap=cited & {h.get('id') for h in follow['hits']}
             ok=review['mode']=='TEST_HYPOTHESIS' and bool(overlap)
             note['agent']['linked_evidence']=sorted(overlap)
             if not ok:note['agent']['review_block']='unverified evidence, missing input or unresolved diagnosis'
         if ok:
             candidate = dict(out["best"]["point"],**{k:v})
             ok = not any(t["point"]==candidate for t in out["history"])
+            if study:
+                ok=ok and all(candidate.get(k)==v for k,v in note.get("locked",{}).items())
         if ok:
             note["field"] = k
             if "design" in note:
                 note["changed_fields"] = [k]
             note["agent"]["applied"] = True
+            if study:
+                note["study_review"]=assessment
             return candidate,"AGENT_TRIAL"
         note["agent"]["excluded"] = "invalid, locked, out-of-range or previously evaluated"
+        if study:
+            return None,"HOLD_AGENT_REVIEW"
     if scoped and record.get("controller_decision")=="ALTERNATIVE":
         return None,"HOLD_AGENT_REVIEW"
     if not point and note["unresolved"]:
