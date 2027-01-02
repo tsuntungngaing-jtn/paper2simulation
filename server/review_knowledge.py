@@ -51,6 +51,45 @@ def manuals(question):
             and re.search(pattern, text)]
 
 
+def _fluent_242(*records):
+    """Check only supplied solver metadata. Never open a plan path from a task."""
+    solvers = set()
+    versions = set()
+    for row in records:
+        if not isinstance(row, dict):
+            continue
+        if row.get("solver"):
+            solvers.add(str(row["solver"]).strip().lower())
+        if row.get("version") not in (None, ""):
+            match = re.fullmatch(r"(?:fluent\s+)?24\.2(?:\.(\d+))?", str(row["version"]).strip(), re.I)
+            if not match:
+                return False
+            versions.add(match[1])
+    return solvers == {"fluent"} and bool(versions) and len(versions - {None}) <= 1
+
+
+def _water(*records):
+    names = []
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        for scope in (record, record.get("built"), record.get("materials"), record.get("flow")):
+            if not isinstance(scope, dict):
+                continue
+            for key in ("fluid", "fluid_material", "medium", "coolant"):
+                value = scope.get(key)
+                if isinstance(value, dict):
+                    labels = [value[k] for k in ("material", "material_name") if k in value]
+                    if not labels:
+                        continue
+                else:
+                    labels = [value]
+                for label in labels:
+                    if isinstance(label, str) and label.strip():
+                        names.append(label.strip().casefold())
+    return bool(names) and set(names) <= {"water", "water-liquid", "liquid water", "水", "液态水"}
+
+
 def leads(doc, packet, base=None):
     """Match physical observables, not paper identifiers or answer text."""
     from .portable_cards import curated
@@ -64,10 +103,10 @@ def leads(doc, packet, base=None):
         queries += ["pressure drop", "manifold"]
     if re.search(r"\bheat w\b|\bnet h w\b|热量|heat (rate|balance)", text):
         queries.append("bulk temperature")
-    if re.search(r"water viscosity|水[黏粘]度", text) or (
-            "pressure drop" in queries and re.search(r"\bwater\b|水", str(doc.get("physics", "")), re.I)):
-        queries.append("water viscosity")
     plan = doc.get("numerical_verification")
+    if ("pressure drop" in queries or re.search(r"water viscosity|水[黏粘]度", text)) and _water(
+            doc.get("model"), plan, doc.get("physics")):
+        queries.append("water viscosity")
     version = (base or {}).get("version") or (plan.get("version") if isinstance(plan, dict) else None)
     solver = str((base or {}).get("solver") or doc.get("solver") or "").lower()
     trace = packet.get("solver_trace")
@@ -75,7 +114,7 @@ def leads(doc, packet, base=None):
         queries.append("COMSOL 6.3 segterm subntolfact CFLCMP")
     if "bulk temperature" in queries and solver in ("", "comsol"):
         queries.append("COMSOL 6.3 heat balance")
-    if "pressure drop" in queries and solver in ("", "fluent") and re.fullmatch(r"24\.2(?:\.\d+)*", str(version)):
+    if "pressure drop" in queries and _fluent_242(doc, base, doc.get("plan"), plan):
         queries.append("Fluent 24.2 SV_FLUX")
     result = []
     for query in queries:

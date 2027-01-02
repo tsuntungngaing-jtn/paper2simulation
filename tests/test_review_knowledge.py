@@ -67,3 +67,84 @@ def test_pressure_diagnosis(monkeypatch):
     result = next_review.dispatch(packet,dict(metrics={"dp":{"reference":42,"unit":"Pa"}}))
     assert result["state"] == "REVIEWED" and seen == ["propose","review"]
     assert wf.digest(packet) == before
+
+
+def fluent_doc():
+    # Version spelling and metric names from the redacted report. Synthetic material fields.
+    return dict(solver="fluent", metrics={"dp":{}, "rtot":{}}, plan="plan.json",
+                model={"built":{"fluid":"water-liquid"}},
+                numerical_verification={"version":"Fluent 24.2.0"})
+
+
+def test_bound_fluent_leads(monkeypatch, tmp_path):
+    from server import portable_cards
+    queries, calls = [], []
+    def lookup(query):
+        queries.append(query)
+        return curated(query)
+    monkeypatch.setattr(portable_cards, "curated", lookup)
+    doc = fluent_doc()
+    base = dict(solver="fluent", version=None, deadline_ns=time.time_ns()+10**11,
+                watch_end_tick=time.perf_counter_ns()+10**11)
+    def consult(payload, *args, **kwargs):
+        calls.append(payload["role"])
+        refs = payload["review_only"]
+        assert [r["id"] for r in refs] == ["PC9K2E","PC9K3E","WaterViscosity","FaceFlux"]
+        assert all(r["use"] == "review_only" and len(r["source_sha256"]) == 64 for r in refs)
+        if "diagnosis" in payload:
+            return dict.fromkeys(kwargs["schema"]["required"], "check stations")
+        if payload["role"] == "review":
+            return dict(asset="a", decision="HOLD", reason="unverified")
+        return dict(asset="a", hypothesis="split", alternative="taps", prediction="lower",
+                    falsifier="unchanged", evidence="ports", next_check="distribution")
+    monkeypatch.setattr(research_agent,"consult",consult)
+    assert next_review.dispatch(base,doc)["state"] == "REVIEWED"
+    assert queries == ["pressure drop","manifold","water viscosity","Fluent 24.2 SV_FLUX"]
+    trial = dict(asset="b", decision="VERIFY", selected_after=None, elapsed_s=1, events={},
+                 verification={"checks":{}})
+    args = (tmp_path,doc,"contract",base,[trial],{"a":({"source":"test"},1)}, {}, {})
+    saved = prepared_review.choose(*args)
+    assert saved["review"]["decision"] == "HOLD"
+    packet = wf.read(tmp_path / ("options-"+saved["request"]+".json"))
+    assert wf.digest(packet) == saved["request"] and len(packet["review_only"]) == 4
+    assert prepared_review.choose(*args) == saved
+    assert calls == ["propose","review"] * 2
+
+
+@pytest.mark.parametrize("version,solver,base", [
+    (None,"fluent",{}), ("Fluent 24.2.0","fluent",{"version":"23.1"}),
+    ("Fluent 24.2.0","comsol",{"solver":"fluent"}), ("Fluent 24.2.0","",{}),
+    ("note Fluent 24.2.0","fluent",{}), ("Fluent 24.2.0","fluent",{"version":"24.2.1"}),
+])
+def test_conflict_or_unknown(version,solver,base):
+    doc = fluent_doc()
+    doc["solver"] = solver
+    doc["numerical_verification"]["version"] = version
+    assert "FaceFlux" not in {r["id"] for r in leads(doc,{},base)}
+
+
+def test_water_is_a_material_not_a_mention():
+    doc = fluent_doc()
+    doc["physics"] = {"comment":"water reference"}
+    doc["model"] = {"fluid":"air"}
+    plan = doc["numerical_verification"]
+    plan["fluid"] = {"material":"water"}
+    for model in ({"fluid":"air"}, {"fluid":"water-glycol"}):
+        doc["model"] = model
+        assert "WaterViscosity" not in {r["id"] for r in leads(doc,{})}
+    doc["model"] = {}
+    assert "WaterViscosity" in {r["id"] for r in leads(doc,{})}
+    plan["fluid"]["material_name"] = "air"
+    assert "WaterViscosity" not in {r["id"] for r in leads(doc,{})}
+    del plan["fluid"]
+    assert "WaterViscosity" not in {r["id"] for r in leads(doc,{})}
+
+
+def test_plan_version_and_material_identity():
+    doc = fluent_doc()
+    doc["plan"] = {"version":"24.2"}
+    assert "FaceFlux" in {r["id"] for r in leads(doc,{},{"version":"24.2.0"})}
+    doc["plan"]["version"] = "23.1"
+    assert "FaceFlux" not in {r["id"] for r in leads(doc,{})}
+    doc["model"] = {"fluid":{"name":"water","material":"air"}}
+    assert "WaterViscosity" not in {r["id"] for r in leads(doc,{})}
